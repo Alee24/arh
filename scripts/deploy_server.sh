@@ -98,7 +98,7 @@ install_base_packages() {
   log "Installing base system packages (Git, curl, openssl, Apache, Certbot)..."
   if [[ "$PKG_MGR" == "apt" ]]; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -y
+    apt-get update -y || true
     apt-get install -y ca-certificates curl git gnupg lsb-release openssl apache2 certbot python3-certbot-apache
     a2enmod proxy proxy_http proxy_wstunnel headers rewrite ssl deflate expires
     systemctl enable --now apache2
@@ -200,22 +200,28 @@ configure_env_file() {
   fi
 }
 
+read_env_var() {
+  local key="$1"
+  local file="${2:-${INSTALL_DIR}/.env}"
+  awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/, ""); gsub(/^["'\'']|["'\'']$/, ""); print; exit}' "$file" 2>/dev/null || true
+}
+
 deploy_docker_mode() {
   install_docker_if_missing
   cd "${INSTALL_DIR}"
 
-  # Load ports from .env so Apache and Docker always match
-  set -a
-  source "${INSTALL_DIR}/.env"
-  set +a
-  API_PORT="${ARH_API_PORT:-8900}"
-  WEB_PORT="${ARH_WEB_PORT:-8901}"
+  # Read ports from .env safely (without bash-sourcing unquoted values with spaces)
+  local env_api env_web
+  env_api="$(read_env_var ARH_API_PORT)"
+  env_web="$(read_env_var ARH_WEB_PORT)"
+  API_PORT="${env_api:-${API_PORT}}"
+  WEB_PORT="${env_web:-${WEB_PORT}}"
 
   log "Building ARH Docker images cleanly (backend, then frontend)..."
   DOCKER_BUILDKIT=1 docker compose build backend
   DOCKER_BUILDKIT=1 docker compose build frontend
 
-  log "Starting ARH Docker Compose stack..."
+  log "Starting ARH Docker Compose stack on 127.0.0.1:${API_PORT} (API) & 127.0.0.1:${WEB_PORT} (Web)..."
   docker compose up -d --no-build --remove-orphans
 
   log "Waiting for backend API health check on http://127.0.0.1:${API_PORT}/api/health ..."
@@ -253,13 +259,13 @@ deploy_native_mode() {
   id -u arh >/dev/null 2>&1 || useradd --system --home-dir "${INSTALL_DIR}" --shell /usr/sbin/nologin arh
   chown -R arh:arh "${INSTALL_DIR}"
 
-  # Read DB credentials from .env and provision PostgreSQL role/db idempotently
-  set -a
-  source "${INSTALL_DIR}/.env"
-  set +a
-  local db_user="${POSTGRES_USER:-arh_user}"
-  local db_name="${POSTGRES_DB:-arh}"
-  local db_pass="${POSTGRES_PASSWORD}"
+  # Read DB credentials from .env safely without bash-sourcing values with spaces
+  local db_user db_name db_pass
+  db_user="$(read_env_var POSTGRES_USER)"
+  db_user="${db_user:-arh_user}"
+  db_name="$(read_env_var POSTGRES_DB)"
+  db_name="${db_name:-arh}"
+  db_pass="$(read_env_var POSTGRES_PASSWORD)"
   sed -i "s|@postgres:5432/|@127.0.0.1:5432/|g" "${INSTALL_DIR}/.env"
   sed -i "s|redis://redis:6379|redis://127.0.0.1:6379|g" "${INSTALL_DIR}/.env"
   sed -i "s|^ARH_DATA_DIR=.*|ARH_DATA_DIR=${INSTALL_DIR}/datasets|g" "${INSTALL_DIR}/.env"
@@ -276,9 +282,10 @@ deploy_native_mode() {
   "${INSTALL_DIR}/.venv/bin/pip" install -r "${INSTALL_DIR}/backend/requirements.txt"
 
   cd "${INSTALL_DIR}"
-  set -a; source "${INSTALL_DIR}/.env"; set +a
-  "${INSTALL_DIR}/.venv/bin/alembic" -c backend/alembic.ini upgrade head
-  "${INSTALL_DIR}/.venv/bin/python" scripts/init_db.py
+  local db_url
+  db_url="$(read_env_var DATABASE_URL)"
+  DATABASE_URL="${db_url}" "${INSTALL_DIR}/.venv/bin/alembic" -c backend/alembic.ini upgrade head
+  DATABASE_URL="${db_url}" "${INSTALL_DIR}/.venv/bin/python" scripts/init_db.py
 
   log "Building production React frontend bundle..."
   (cd "${INSTALL_DIR}/frontend" && npm install --no-audit --no-fund && npm run build)
