@@ -47,6 +47,8 @@ while [[ $# -gt 0 ]]; do
     --branch) GIT_BRANCH="$2"; shift 2 ;;
     --dir) INSTALL_DIR="$2"; shift 2 ;;
     --mode) DEPLOY_MODE="$2"; shift 2 ;;
+    --api-port) API_PORT="$2"; shift 2 ;;
+    --web-port) WEB_PORT="$2"; shift 2 ;;
     --skip-ssl) SKIP_SSL="true"; shift ;;
     --self-signed) SELF_SIGNED="true"; shift ;;
     -h|--help)
@@ -201,9 +203,20 @@ configure_env_file() {
 deploy_docker_mode() {
   install_docker_if_missing
   cd "${INSTALL_DIR}"
-  log "Building and starting ARH Docker Compose stack..."
-  docker compose pull --ignore-pull-failures || true
-  docker compose up -d --build --remove-orphans
+
+  # Load ports from .env so Apache and Docker always match
+  set -a
+  source "${INSTALL_DIR}/.env"
+  set +a
+  API_PORT="${ARH_API_PORT:-8000}"
+  WEB_PORT="${ARH_WEB_PORT:-8080}"
+
+  log "Building ARH Docker images cleanly (backend, then frontend)..."
+  DOCKER_BUILDKIT=1 docker compose build backend
+  DOCKER_BUILDKIT=1 docker compose build frontend
+
+  log "Starting ARH Docker Compose stack..."
+  docker compose up -d --no-build --remove-orphans
 
   log "Waiting for backend API health check on http://127.0.0.1:${API_PORT}/api/health ..."
   local ok="false"
