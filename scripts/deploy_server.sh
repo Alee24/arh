@@ -36,8 +36,8 @@ INSTALL_DIR="${ARH_INSTALL_DIR:-/opt/arh}"
 DEPLOY_MODE="${ARH_DEPLOY_MODE:-docker}"
 SKIP_SSL="false"
 SELF_SIGNED="false"
-API_PORT="${ARH_API_PORT:-8000}"
-WEB_PORT="${ARH_WEB_PORT:-8080}"
+API_PORT="${ARH_API_PORT:-8900}"
+WEB_PORT="${ARH_WEB_PORT:-8901}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -193,9 +193,9 @@ configure_env_file() {
     else
       echo "ARH_ALLOWED_ORIGINS=https://${DOMAIN},http://${DOMAIN}" >> .env
     fi
-    grep -q '^ARH_BIND_HOST=' .env || echo "ARH_BIND_HOST=127.0.0.1" >> .env
-    grep -q '^ARH_API_PORT=' .env || echo "ARH_API_PORT=${API_PORT}" >> .env
-    grep -q '^ARH_WEB_PORT=' .env || echo "ARH_WEB_PORT=${WEB_PORT}" >> .env
+    grep -q '^ARH_BIND_HOST=' .env && sed -i "s|^ARH_BIND_HOST=.*|ARH_BIND_HOST=127.0.0.1|g" .env || echo "ARH_BIND_HOST=127.0.0.1" >> .env
+    grep -q '^ARH_API_PORT=' .env && sed -i "s|^ARH_API_PORT=.*|ARH_API_PORT=${API_PORT}|g" .env || echo "ARH_API_PORT=${API_PORT}" >> .env
+    grep -q '^ARH_WEB_PORT=' .env && sed -i "s|^ARH_WEB_PORT=.*|ARH_WEB_PORT=${WEB_PORT}|g" .env || echo "ARH_WEB_PORT=${WEB_PORT}" >> .env
     chmod 600 .env
   fi
 }
@@ -208,8 +208,8 @@ deploy_docker_mode() {
   set -a
   source "${INSTALL_DIR}/.env"
   set +a
-  API_PORT="${ARH_API_PORT:-8000}"
-  WEB_PORT="${ARH_WEB_PORT:-8080}"
+  API_PORT="${ARH_API_PORT:-8900}"
+  WEB_PORT="${ARH_WEB_PORT:-8901}"
 
   log "Building ARH Docker images cleanly (backend, then frontend)..."
   DOCKER_BUILDKIT=1 docker compose build backend
