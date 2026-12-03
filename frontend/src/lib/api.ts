@@ -1,0 +1,134 @@
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+const TOKEN_KEY = 'arh_access_token';
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setToken(token: string | null): void {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token);
+  } else {
+    localStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+export async function apiRequest<T = any>(
+  path: string,
+  options: RequestInit = {}
+): Promise<T> {
+  const token = getToken();
+  const headers: Record<string, string> = {
+    ...(options.body && !(options.body instanceof FormData)
+      ? { 'Content-Type': 'application/json' }
+      : {}),
+    ...(options.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const resp = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+
+  if (resp.status === 401) {
+    setToken(null);
+    window.dispatchEvent(new Event('arh:unauthorized'));
+  }
+
+  if (!resp.ok) {
+    let detail = `Request failed (${resp.status})`;
+    try {
+      const rawText = await resp.text();
+      if (rawText) {
+        try {
+          const data = JSON.parse(rawText);
+          if (typeof data.detail === 'string') {
+            detail = data.detail;
+          } else if (Array.isArray(data.detail)) {
+            detail = data.detail
+              .map((item: any) => {
+                const loc = Array.isArray(item.loc) ? item.loc.slice(1).join('.') : '';
+                const msg = item.msg || JSON.stringify(item);
+                return loc ? `${loc}: ${msg}` : msg;
+              })
+              .join('; ');
+          } else if (data.detail && typeof data.detail === 'object') {
+            detail = JSON.stringify(data.detail);
+          } else {
+            detail = rawText;
+          }
+        } catch {
+          detail = rawText.slice(0, 300);
+        }
+      }
+    } catch {
+      // Keep default HTTP status message
+    }
+    throw new Error(detail);
+  }
+
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+
+  return resp.json() as Promise<T>;
+}
+
+export async function apiDownloadBlob(
+  path: string,
+  filename: string,
+  options: RequestInit = {}
+): Promise<void> {
+  const token = getToken();
+  const headers: Record<string, string> = {
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(options.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const resp = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers,
+  });
+  if (!resp.ok) {
+    throw new Error(`Download failed (${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export function formatBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i += 1;
+  }
+  return `${val.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+export function formatDuration(seconds?: number | null): string {
+  if (seconds === null || seconds === undefined || seconds < 0) return 'Calculating';
+  if (seconds === 0) return '0s';
+  const h = Math.floor(seconds / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  const s = Math.floor(seconds % 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from typing import Any, Dict, Optional
+
+from backend.app.core.config import get_settings
+from backend.app.db.session import SessionLocal
+from backend.app.models.models import HarvestingJob, Repository
+from backend.app.services.dataset_service import build_research_dataset
+from backend.app.services.download_engine import execute_harvesting_job
+from workers.celery_app import celery_app
+
+logger = logging.getLogger(__name__)
+
+
+@celery_app.task(name="workers.tasks.run_harvest_job", bind=True)
+def run_harvest_job(self, job_id: int, skip_discovery: bool = False) -> Dict[str, Any]:
+    logger.info("Celery task executing harvesting job %s", job_id)
+    return execute_harvesting_job(job_id, skip_discovery=skip_discovery)
+
+
+@celery_app.task(name="workers.tasks.run_dataset_build_job", bind=True)
+def run_dataset_build_job(self, dataset_id: int, processing_job_id: Optional[int] = None) -> Dict[str, Any]:
+    logger.info("Celery task building research dataset %s", dataset_id)
+    return build_research_dataset(dataset_id, processing_job_id=processing_job_id)
+
+
+@celery_app.task(name="workers.tasks.run_scheduled_syncs")
+def run_scheduled_syncs() -> Dict[str, Any]:
+    """Trigger incremental harvesting for repositories with sync_schedule_cron configured."""
+    triggered = []
+    with SessionLocal() as db:
+        repos = db.query(Repository).filter(
+            Repository.status == "active",
+            Repository.sync_schedule_cron.isnot(None),
+            Repository.sync_schedule_cron != "",
+        ).all()
+        for repo in repos:
+            job = HarvestingJob(
+                repository_id=repo.id,
+                job_type="incremental_sync",
+                status="queued",
+                concurrency=repo.concurrency_limit,
+                rate_limit_rps=repo.rate_limit_rps,
+                output_directory=repo.output_directory,
+                format_filter_config={
+                    "formats": repo.allowed_formats,
+                    "include_supplementary": repo.include_supplementary,
+                },
+            )
+            db.add(job)
+            db.commit()
+            dispatch_harvest_job(job.id)
+            triggered.append(job.id)
+    return {"triggered_jobs": triggered}
+
+
+def dispatch_harvest_job(job_id: int, skip_discovery: bool = False) -> str:
+    """Enqueue harvesting job onto Celery/Redis, or run immediately in a local worker thread."""
+    settings = get_settings()
+    if settings.celery_task_always_eager:
+        res = run_harvest_job.apply(args=[job_id, skip_discovery])
+        return str(res.id)
+    if os.getenv("ARH_USE_LOCAL_WORKER", "").lower() in {"1", "true", "yes"}:
+        t = threading.Thread(
+            target=execute_harvesting_job,
+            kwargs={"job_id": job_id, "skip_discovery": skip_discovery},
+            daemon=True,
+        )
+        t.start()
+        return f"local-thread-{job_id}"
+    try:
+        res = run_harvest_job.apply_async(args=[job_id, skip_discovery], retry=False)
+        return str(res.id)
+    except Exception as exc:
+        logger.warning("Celery broker unavailable (%s); launching local background thread for job %s", exc, job_id)
+        t = threading.Thread(
+            target=execute_harvesting_job,
+            kwargs={"job_id": job_id, "skip_discovery": skip_discovery},
+            daemon=True,
+        )
+        t.start()
+        return f"local-thread-{job_id}"
+
+
+def dispatch_dataset_build(dataset_id: int, processing_job_id: Optional[int] = None) -> str:
+    settings = get_settings()
+    if settings.celery_task_always_eager:
+        res = run_dataset_build_job.apply(args=[dataset_id, processing_job_id])
+        return str(res.id)
+    if os.getenv("ARH_USE_LOCAL_WORKER", "").lower() in {"1", "true", "yes"}:
+        t = threading.Thread(
+            target=build_research_dataset,
+            kwargs={"dataset_id": dataset_id, "processing_job_id": processing_job_id},
+            daemon=True,
+        )
+        t.start()
+        return f"local-thread-ds-{dataset_id}"
+    try:
+        res = run_dataset_build_job.apply_async(args=[dataset_id, processing_job_id], retry=False)
+        return str(res.id)
+    except Exception as exc:
+        logger.warning("Celery broker unavailable (%s); launching local background thread for dataset %s", exc, dataset_id)
+        t = threading.Thread(
+            target=build_research_dataset,
+            kwargs={"dataset_id": dataset_id, "processing_job_id": processing_job_id},
+            daemon=True,
+        )
+        t.start()
+        return f"local-thread-ds-{dataset_id}"

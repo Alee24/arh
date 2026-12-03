@@ -1,0 +1,96 @@
+import React, { useEffect, useState } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { apiRequest, getToken, setToken } from './lib/api';
+import type { User } from './types';
+import { Layout } from './components/Layout';
+import { AuthPage } from './pages/AuthPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { AddRepositoryPage } from './pages/AddRepositoryPage';
+import { ExplorerPage } from './pages/ExplorerPage';
+import { JobsPage } from './pages/JobsPage';
+import { LibraryPage } from './pages/LibraryPage';
+import { DatasetBuilderPage } from './pages/DatasetBuilderPage';
+import { SettingsLogsPage } from './pages/SettingsLogsPage';
+
+export const App: React.FC = () => {
+  const [user, setUser] = useState<User | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    return localStorage.getItem('arh_theme') === 'dark';
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+      localStorage.setItem('arh_theme', 'dark');
+    } else {
+      root.classList.remove('dark');
+      localStorage.setItem('arh_theme', 'light');
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    const onUnauthorized = () => setUser(null);
+    window.addEventListener('arh:unauthorized', onUnauthorized);
+
+    if (getToken()) {
+      apiRequest<User>('/api/auth/me')
+        .then(setUser)
+        .catch(() => {
+          setToken(null);
+          setUser(null);
+        })
+        .finally(() => setCheckingAuth(false));
+    } else {
+      setCheckingAuth(false);
+    }
+
+    return () => window.removeEventListener('arh:unauthorized', onUnauthorized);
+  }, []);
+
+  const handleLogout = () => {
+    setToken(null);
+    setUser(null);
+  };
+
+  if (checkingAuth) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-950">
+        Initializing Academic Repository Harvester...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthPage onAuthenticated={setUser} />;
+  }
+
+  return (
+    <BrowserRouter>
+      <Routes>
+        <Route
+          element={
+            <Layout
+              user={user}
+              darkMode={darkMode}
+              onToggleDarkMode={() => setDarkMode((d) => !d)}
+              onLogout={handleLogout}
+            />
+          }
+        >
+          <Route index element={<DashboardPage />} />
+          <Route path="/repositories/add" element={<AddRepositoryPage />} />
+          <Route path="/explorer" element={<ExplorerPage />} />
+          <Route path="/jobs" element={<JobsPage />} />
+          <Route path="/library" element={<LibraryPage />} />
+          <Route path="/datasets" element={<DatasetBuilderPage />} />
+          <Route path="/settings" element={<SettingsLogsPage currentUser={user} />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+      </Routes>
+    </BrowserRouter>
+  );
+};
+
+export default App;

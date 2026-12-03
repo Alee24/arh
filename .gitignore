@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend
+frontend/node_modules
+frontend/dist/
+frontend/.vite/
+frontend/.npm-cache/
+playwright-report/
+test-results/
+
+# Runtime & secrets
+.env
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite3
+backups/
+datasets/*
+!datasets/.gitkeep
+logs/*
+!logs/.gitkeep
+
+# OS
+.DS_Store
+Thumbs.db

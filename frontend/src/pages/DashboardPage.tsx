@@ -1,0 +1,252 @@
+import React, { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  Database,
+  FileText,
+  HardDrive,
+  Library,
+  PlusCircle,
+  RefreshCw,
+} from 'lucide-react';
+import { apiRequest, formatBytes, formatDuration } from '../lib/api';
+import { SimpleBarChart } from '../components/SimpleBarChart';
+import { StatusBadge } from '../components/StatusBadge';
+
+interface DashboardSummary {
+  metrics: {
+    registered_repositories: number;
+    discovered_submissions: number;
+    eligible_documents: number;
+    downloaded_documents: number;
+    failed_downloads: number;
+    duplicate_documents: number;
+    total_storage_bytes: number;
+    active_harvesting_jobs: number;
+    research_datasets: number;
+  };
+  disk: {
+    data_dir: string;
+    total_bytes: number;
+    used_bytes: number;
+    free_bytes: number;
+  };
+  documents_by_year: { year: string; count: number }[];
+  documents_by_institution: { institution: string; count: number }[];
+  documents_by_format: { format: string; count: number }[];
+  recent_jobs: any[];
+}
+
+export const DashboardPage: React.FC = () => {
+  const [data, setData] = useState<DashboardSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await apiRequest<DashboardSummary>('/api/dashboard/summary');
+      setData(res);
+    } catch (err: any) {
+      setError(err.message || 'Failed to load dashboard.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+    const timer = setInterval(load, 10000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const m = data?.metrics;
+  const statCards = [
+    { label: 'Registered Repositories', value: m?.registered_repositories ?? 0, icon: Library, tone: 'text-brand-600' },
+    { label: 'Discovered Submissions', value: m?.discovered_submissions ?? 0, icon: FileText, tone: 'text-indigo-600' },
+    { label: 'Eligible Documents', value: m?.eligible_documents ?? 0, icon: Database, tone: 'text-sky-600' },
+    { label: 'Downloaded Documents', value: m?.downloaded_documents ?? 0, icon: CheckCircle2, tone: 'text-emerald-600' },
+    { label: 'Failed Downloads', value: m?.failed_downloads ?? 0, icon: AlertTriangle, tone: 'text-red-600' },
+    { label: 'Duplicate Documents', value: m?.duplicate_documents ?? 0, icon: Copy, tone: 'text-purple-600' },
+    { label: 'Storage Consumed', value: formatBytes(m?.total_storage_bytes), icon: HardDrive, tone: 'text-slate-700 dark:text-slate-300' },
+    { label: 'Active Harvesting Jobs', value: m?.active_harvesting_jobs ?? 0, icon: Activity, tone: 'text-amber-600' },
+  ];
+
+  const diskPct = data?.disk.total_bytes
+    ? Math.round((data.disk.used_bytes / data.disk.total_bytes) * 100)
+    : 0;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">Dashboard</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Overview of university repository discovery, verified downloads, and corpus readiness.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={load} className="btn-secondary">
+            <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+          <Link to="/repositories/add" className="btn-primary">
+            <PlusCircle className="h-4 w-4" />
+            Add Repository
+          </Link>
+        </div>
+      </div>
+
+      {error && (
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300">
+          {error}
+        </div>
+      )}
+
+      {/* KPI Grid */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        {statCards.map((card) => {
+          const Icon = card.icon;
+          return (
+            <div key={card.label} className="card p-5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {card.label}
+                </span>
+                <Icon className={`h-4 w-4 ${card.tone}`} />
+              </div>
+              <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">
+                {typeof card.value === 'number' ? card.value.toLocaleString() : card.value}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Analytics Charts */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <SimpleBarChart
+          title="Documents by Year"
+          subtitle="Grouped by original publication date"
+          data={(data?.documents_by_year || []).map((x) => ({ label: x.year, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Documents by Institution"
+          subtitle="Top contributing university repositories"
+          data={(data?.documents_by_institution || []).map((x) => ({ label: x.institution, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Documents by Format"
+          subtitle="Verified academic document types"
+          data={(data?.documents_by_format || []).map((x) => ({ label: x.format, value: x.count }))}
+        />
+      </div>
+
+      {/* Active & Recent Jobs + Storage Health */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <div className="card overflow-hidden lg:col-span-2">
+          <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Recent Harvesting Jobs</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Live progress across active and completed runs</p>
+            </div>
+            <Link to="/jobs" className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-400">
+              View all jobs
+            </Link>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
+              <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
+                <tr>
+                  <th className="px-5 py-3">Repository</th>
+                  <th className="px-4 py-3">Type</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Progress</th>
+                  <th className="px-4 py-3">ETA</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {(data?.recent_jobs || []).length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-5 py-8 text-center text-xs text-slate-400">
+                      No harvesting jobs launched yet. Register a repository to begin.
+                    </td>
+                  </tr>
+                ) : (
+                  data!.recent_jobs.map((job) => (
+                    <tr key={job.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">
+                        {job.repository_name}
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
+                        {job.job_type.replace(/_/g, ' ')}
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusBadge status={job.status} />
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
+                        {job.downloads_completed}/{job.total_eligible} ({job.downloads_failed} failed)
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+                        {job.status === 'running' ? formatDuration(job.eta_seconds) : '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div className="card flex flex-col justify-between p-5">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Storage Volume Health</h2>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Data root: <span className="font-mono">{data?.disk.data_dir || 'datasets/'}</span>
+            </p>
+            <div className="mt-5">
+              <div className="mb-1.5 flex justify-between text-xs">
+                <span className="font-medium text-slate-700 dark:text-slate-300">Disk utilization</span>
+                <span className="font-mono text-slate-500">{diskPct}%</span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                <div
+                  className={`h-full rounded-full ${diskPct > 85 ? 'bg-red-600' : 'bg-brand-600'}`}
+                  style={{ width: `${Math.min(diskPct, 100)}%` }}
+                />
+              </div>
+              <dl className="mt-4 space-y-2 text-xs">
+                <div className="flex justify-between">
+                  <dt className="text-slate-500 dark:text-slate-400">Available space</dt>
+                  <dd className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                    {formatBytes(data?.disk.free_bytes)}
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-slate-500 dark:text-slate-400">Total volume</dt>
+                  <dd className="font-mono text-slate-700 dark:text-slate-300">
+                    {formatBytes(data?.disk.total_bytes)}
+                  </dd>
+                </div>
+                <div className="flex justify-between">
+                  <dt className="text-slate-500 dark:text-slate-400">Prepared datasets</dt>
+                  <dd className="font-mono font-medium text-slate-900 dark:text-slate-100">
+                    {m?.research_datasets ?? 0}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </div>
+
+          <div className="mt-6 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
+            Responsible harvesting defaults are active: robots.txt compliance is enabled and conservative rate limits protect university infrastructure.
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
