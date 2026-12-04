@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import os
+import tempfile
+import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -19,7 +24,7 @@ from backend.app.models.models import (
     Repository,
     User,
 )
-from backend.app.schemas.schemas import BulkExportRequest
+from backend.app.schemas.schemas import BulkDownloadFilesRequest, BulkExportRequest
 from backend.app.services.export_service import (
     collect_document_metadata_rows,
     export_metadata,
@@ -29,8 +34,9 @@ from backend.app.services.export_service import (
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 
-@router.get("")
-def list_documents(
+def _build_filtered_documents_query(
+    db: Session,
+    *,
     search: Optional[str] = None,
     repository_id: Optional[int] = None,
     institution_id: Optional[int] = None,
@@ -38,21 +44,13 @@ def list_documents(
     detected_format: Optional[str] = None,
     year: Optional[int] = None,
     ml_compatible_only: bool = False,
-    page: int = 1,
-    page_size: int = 25,
-    _user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> Dict[str, Any]:
-    page = max(page, 1)
-    page_size = max(1, min(page_size, 200))
-
+):
     q = (
         db.query(DocumentFile)
         .join(AcademicSubmission, AcademicSubmission.id == DocumentFile.submission_id)
         .join(Repository, Repository.id == DocumentFile.repository_id)
         .join(Institution, Institution.id == Repository.institution_id)
     )
-
     if search:
         term = f"%{search.strip()}%"
         q = q.filter(
@@ -79,8 +77,66 @@ def list_documents(
             DateMetadata.date_role == "publication",
             DateMetadata.year == year,
         )
+    return q
+
+
+def _resolve_verified_file_path(doc: DocumentFile) -> Path:
+    if not doc or not doc.local_path:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Downloaded file not available.")
+    settings = get_settings()
+    file_path = Path(doc.local_path).resolve()
+    try:
+        file_path.relative_to(settings.data_dir.resolve())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="File resides outside configured data directory.",
+        ) from exc
+    if not file_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found on disk.")
+    return file_path
+
+
+def _unlink_safe(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+@router.get("")
+def list_documents(
+    search: Optional[str] = None,
+    repository_id: Optional[int] = None,
+    institution_id: Optional[int] = None,
+    download_status: Optional[str] = None,
+    detected_format: Optional[str] = None,
+    year: Optional[int] = None,
+    ml_compatible_only: bool = False,
+    page: int = 1,
+    page_size: int = 25,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    page = max(page, 1)
+    page_size = max(1, min(page_size, 200))
+
+    q = _build_filtered_documents_query(
+        db,
+        search=search,
+        repository_id=repository_id,
+        institution_id=institution_id,
+        download_status=download_status,
+        detected_format=detected_format,
+        year=year,
+        ml_compatible_only=ml_compatible_only,
+    )
 
     total = q.count()
+    completed_total = q.filter(
+        DocumentFile.download_status == "completed",
+        DocumentFile.local_path.isnot(None),
+    ).count()
     items = (
         q.order_by(DocumentFile.updated_at.desc(), DocumentFile.id.desc())
         .offset((page - 1) * page_size)
@@ -96,6 +152,7 @@ def list_documents(
 
     return {
         "total": total,
+        "completed_total": completed_total,
         "page": page,
         "page_size": page_size,
         "total_pages": max((total + page_size - 1) // page_size, 1),
@@ -143,21 +200,174 @@ def preview_document_file(
     db: Session = Depends(get_db),
 ):
     doc = db.get(DocumentFile, doc_id)
-    if not doc or not doc.local_path:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Downloaded file not available.")
-    settings = get_settings()
-    file_path = Path(doc.local_path).resolve()
-    try:
-        file_path.relative_to(settings.data_dir.resolve())
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="File resides outside configured data directory.") from exc
-    if not file_path.exists():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found on disk.")
+    file_path = _resolve_verified_file_path(doc)
     return FileResponse(
         path=str(file_path),
         media_type=doc.mime_type or "application/octet-stream",
         filename=file_path.name,
         content_disposition_type="inline",
+    )
+
+
+@router.get("/{doc_id}/download")
+def download_single_document_file(
+    doc_id: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = db.get(DocumentFile, doc_id)
+    file_path = _resolve_verified_file_path(doc)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="documents.file_downloaded",
+        resource_type="document_file",
+        resource_id=str(doc.id),
+        request=request,
+        details={"filename": file_path.name, "size_bytes": doc.file_size_bytes},
+    )
+    db.commit()
+    return FileResponse(
+        path=str(file_path),
+        media_type=doc.mime_type or "application/octet-stream",
+        filename=file_path.name,
+        content_disposition_type="attachment",
+    )
+
+
+@router.post("/download-files")
+def download_bulk_document_files(
+    payload: BulkDownloadFilesRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Package actual harvested document files into a disk-backed streaming ZIP archive.
+    Uses ZIP_STORED (zero redundant re-compression of PDFs/DOCXs) and streams from a
+    temporary file so large corpora never exhaust server RAM.
+    """
+    settings = get_settings()
+    data_root = settings.data_dir.resolve()
+
+    if payload.document_ids and not payload.download_all_matching:
+        docs = (
+            db.query(DocumentFile)
+            .filter(
+                DocumentFile.id.in_(payload.document_ids),
+                DocumentFile.download_status == "completed",
+                DocumentFile.local_path.isnot(None),
+            )
+            .order_by(DocumentFile.id.asc())
+            .all()
+        )
+    else:
+        q = _build_filtered_documents_query(
+            db,
+            search=payload.search,
+            repository_id=payload.repository_id,
+            institution_id=payload.institution_id,
+            download_status="completed",
+            detected_format=payload.detected_format,
+            year=payload.year,
+            ml_compatible_only=payload.ml_compatible_only,
+        ).filter(DocumentFile.local_path.isnot(None))
+        docs = q.order_by(DocumentFile.id.asc()).all()
+
+    if not docs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No successfully downloaded document files match your selection.",
+        )
+
+    tmp_fd, tmp_zip_path = tempfile.mkstemp(prefix="arh_files_", suffix=".zip")
+    os.close(tmp_fd)
+
+    included_count = 0
+    total_bytes = 0
+    manifest_lines = [
+        f"Academic Repository Harvester (ARH) — Harvested Documents Archive",
+        f"Generated (UTC): {datetime.now(timezone.utc).isoformat()}",
+        f"Requested by: {user.email}",
+        "",
+        "Files Included (SHA-256 | Size Bytes | Archive Path):",
+        "-" * 78,
+    ]
+    seen_arcnames: set[str] = set()
+    seen_realpaths: set[str] = set()
+
+    try:
+        with zipfile.ZipFile(tmp_zip_path, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+            for doc in docs:
+                if not doc.local_path:
+                    continue
+                real_path = Path(doc.local_path).resolve()
+                try:
+                    rel_path = real_path.relative_to(data_root)
+                except ValueError:
+                    continue
+                if not real_path.is_file():
+                    continue
+                real_key = str(real_path)
+                if real_key in seen_realpaths:
+                    continue
+                seen_realpaths.add(real_key)
+
+                arcname = rel_path.as_posix() if payload.preserve_folders else real_path.name
+                if arcname in seen_arcnames:
+                    stem = Path(arcname).stem
+                    suffix = Path(arcname).suffix
+                    parent = Path(arcname).parent.as_posix()
+                    candidate = f"{stem}_{doc.id}{suffix}"
+                    arcname = f"{parent}/{candidate}" if parent and parent != "." else candidate
+                seen_arcnames.add(arcname)
+
+                zf.write(real_path, arcname=arcname)
+                fsize = real_path.stat().st_size
+                total_bytes += fsize
+                included_count += 1
+                manifest_lines.append(
+                    f"{doc.sha256_checksum or 'unverified'} | {fsize} | {arcname}"
+                )
+
+            if included_count == 0:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Selected documents were not found on server storage.",
+                )
+
+            manifest_lines.append("-" * 78)
+            manifest_lines.append(f"Total Files: {included_count} | Total Bytes: {total_bytes}")
+            zf.writestr("DOWNLOAD_MANIFEST.txt", "\n".join(manifest_lines) + "\n")
+    except Exception:
+        _unlink_safe(tmp_zip_path)
+        raise
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="documents.bulk_files_downloaded",
+        resource_type="document_file",
+        request=request,
+        details={
+            "file_count": included_count,
+            "total_bytes": total_bytes,
+            "repository_id": payload.repository_id,
+            "download_all_matching": payload.download_all_matching,
+        },
+    )
+    db.commit()
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    scope_tag = f"repo_{payload.repository_id}" if payload.repository_id else "all"
+    download_name = f"arh_documents_{scope_tag}_{ts}.zip"
+
+    return FileResponse(
+        path=tmp_zip_path,
+        media_type="application/zip",
+        filename=download_name,
+        content_disposition_type="attachment",
+        background=BackgroundTask(_unlink_safe, tmp_zip_path),
     )
 
 

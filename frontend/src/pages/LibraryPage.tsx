@@ -3,7 +3,10 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FileDown,
   FileSearch,
+  FolderArchive,
+  Loader2,
   RefreshCw,
   Search,
   X,
@@ -16,6 +19,7 @@ export const LibraryPage: React.FC = () => {
   const [items, setItems] = useState<DocumentRow[]>([]);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [total, setTotal] = useState(0);
+  const [completedTotal, setCompletedTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
@@ -28,6 +32,9 @@ export const LibraryPage: React.FC = () => {
   const [mlOnly, setMlOnly] = useState(false);
 
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
+  const [downloadingDocId, setDownloadingDocId] = useState<number | null>(null);
   const [inspectDoc, setInspectDoc] = useState<DocumentRow | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -54,6 +61,7 @@ export const LibraryPage: React.FC = () => {
       const res = await apiRequest<any>(`/api/documents?${qs.toString()}`);
       setItems(res.items || []);
       setTotal(res.total || 0);
+      setCompletedTotal(res.completed_total ?? 0);
       setTotalPages(res.total_pages || 1);
     } catch (err: any) {
       setError(err.message);
@@ -63,12 +71,14 @@ export const LibraryPage: React.FC = () => {
   };
 
   useEffect(() => {
+    setSelectAllMatching(false);
     loadDocuments();
   }, [page, pageSize, repoFilter, statusFilter, formatFilter, yearFilter, mlOnly]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setPage(1);
+    setSelectAllMatching(false);
     loadDocuments();
   };
 
@@ -87,12 +97,52 @@ export const LibraryPage: React.FC = () => {
         method: 'POST',
         body: JSON.stringify({
           format: fmt,
-          document_ids: selectedIds.size > 0 ? Array.from(selectedIds) : null,
+          document_ids: !selectAllMatching && selectedIds.size > 0 ? Array.from(selectedIds) : null,
           repository_id: repoFilter ? Number(repoFilter) : null,
         }),
       });
     } catch (err: any) {
       setError(err.message);
+    }
+  };
+
+  const handleDownloadSingleFile = async (doc: DocumentRow) => {
+    setError(null);
+    setDownloadingDocId(doc.document_file_id);
+    try {
+      const fallbackName = doc.local_path
+        ? doc.local_path.split('/').pop() || `document_${doc.document_file_id}.pdf`
+        : `document_${doc.document_file_id}.${doc.file_format || 'pdf'}`;
+      await apiDownloadBlob(`/api/documents/${doc.document_file_id}/download`, fallbackName);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDownloadingDocId(null);
+    }
+  };
+
+  const handleDownloadBulkFiles = async (downloadAll: boolean) => {
+    setError(null);
+    setDownloadingZip(true);
+    try {
+      const useAll = downloadAll || selectAllMatching;
+      await apiDownloadBlob('/api/documents/download-files', 'arh_harvested_documents.zip', {
+        method: 'POST',
+        body: JSON.stringify({
+          document_ids: useAll ? null : Array.from(selectedIds),
+          download_all_matching: useAll,
+          repository_id: repoFilter ? Number(repoFilter) : null,
+          detected_format: formatFilter || null,
+          year: yearFilter ? Number(yearFilter) : null,
+          search: search.trim() || null,
+          ml_compatible_only: mlOnly,
+          preserve_folders: true,
+        }),
+      });
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDownloadingZip(false);
     }
   };
 
@@ -111,7 +161,26 @@ export const LibraryPage: React.FC = () => {
     }
   };
 
+  const downloadableOnPage = items.filter((d) => d.download_status === 'completed' && d.local_path);
+  const allPageDownloadableSelected =
+    downloadableOnPage.length > 0 &&
+    downloadableOnPage.every((d) => selectedIds.has(d.document_file_id));
+
+  const toggleSelectAllOnPage = () => {
+    setSelectAllMatching(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allPageDownloadableSelected) {
+        downloadableOnPage.forEach((d) => next.delete(d.document_file_id));
+      } else {
+        downloadableOnPage.forEach((d) => next.add(d.document_file_id));
+      }
+      return next;
+    });
+  };
+
   const toggleSelect = (id: number) => {
+    setSelectAllMatching(false);
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -120,29 +189,59 @@ export const LibraryPage: React.FC = () => {
     });
   };
 
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setSelectAllMatching(false);
+  };
+
+  const effectiveSelectedCount = selectAllMatching ? completedTotal : selectedIds.size;
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
             Document Library
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Search harvested documents, inspect full academic metadata & date provenance, preview files, and export in CSV/JSON/JSONL.
+            Select harvested academic documents to download the actual files (PDF/DOCX/TXT) to your computer in bulk or individually.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={downloadingZip || effectiveSelectedCount === 0}
+            onClick={() => handleDownloadBulkFiles(false)}
+            className="btn-primary text-xs"
+          >
+            {downloadingZip ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Download className="h-4 w-4" />
+            )}
+            {downloadingZip
+              ? 'Preparing ZIP...'
+              : `Download Selected Files (${effectiveSelectedCount})`}
+          </button>
+          <button
+            type="button"
+            disabled={downloadingZip || completedTotal === 0}
+            onClick={() => handleDownloadBulkFiles(true)}
+            className="btn-secondary text-xs"
+            title="Download all successfully harvested files matching current filters as a ZIP archive"
+          >
+            <FolderArchive className="h-4 w-4" />
+            Download All Harvested ({completedTotal.toLocaleString()})
+          </button>
+          <div className="hidden h-6 w-px bg-slate-200 dark:bg-slate-800 sm:block" />
           <button type="button" onClick={() => handleBulkExport('csv')} className="btn-secondary text-xs">
-            <Download className="h-3.5 w-3.5" />
-            Export CSV
+            Metadata CSV
           </button>
           <button type="button" onClick={() => handleBulkExport('json')} className="btn-secondary text-xs">
-            <Download className="h-3.5 w-3.5" />
-            Export JSON
+            JSON
           </button>
           <button type="button" onClick={() => handleBulkExport('jsonl')} className="btn-secondary text-xs">
-            <Download className="h-3.5 w-3.5" />
-            Export JSONL
+            JSONL
           </button>
         </div>
       </div>
@@ -210,7 +309,9 @@ export const LibraryPage: React.FC = () => {
             Only explicitly ML-compatible open licenses
           </label>
           <div className="flex items-center gap-3">
-            <span>{total.toLocaleString()} documents found ({selectedIds.size} selected)</span>
+            <span>
+              {total.toLocaleString()} total ({completedTotal.toLocaleString()} downloaded · {effectiveSelectedCount.toLocaleString()} selected)
+            </span>
             <select
               value={pageSize}
               onChange={(e) => { setPageSize(Number(e.target.value)); setPage(1); }}
@@ -228,13 +329,53 @@ export const LibraryPage: React.FC = () => {
         </div>
       </form>
 
+      {/* Select All Matching Banner */}
+      {(allPageDownloadableSelected || selectAllMatching) && completedTotal > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-brand-200 bg-brand-50 px-4 py-2.5 text-xs text-brand-900 dark:border-brand-900 dark:bg-brand-950/60 dark:text-brand-200">
+          {selectAllMatching ? (
+            <span>
+              All <strong>{completedTotal.toLocaleString()}</strong> successfully harvested documents matching your current filters are selected for bulk download.
+            </span>
+          ) : (
+            <span>
+              All <strong>{downloadableOnPage.length}</strong> harvested documents on this page are selected.
+              {completedTotal > downloadableOnPage.length && (
+                <>
+                  {' '}
+                  <button
+                    type="button"
+                    onClick={() => setSelectAllMatching(true)}
+                    className="font-semibold underline hover:text-brand-700 dark:hover:text-white"
+                  >
+                    Select all {completedTotal.toLocaleString()} harvested documents across all pages
+                  </button>
+                </>
+              )}
+            </span>
+          )}
+          <button type="button" onClick={clearSelection} className="font-medium underline">
+            Clear selection
+          </button>
+        </div>
+      )}
+
       {/* Responsive Table */}
       <div className="card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
             <thead className="bg-slate-50 text-left font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
               <tr>
-                <th className="w-10 px-4 py-3">Sel</th>
+                <th className="w-12 px-4 py-3">
+                  <input
+                    type="checkbox"
+                    checked={allPageDownloadableSelected || selectAllMatching}
+                    disabled={downloadableOnPage.length === 0}
+                    onChange={toggleSelectAllOnPage}
+                    title="Select all downloaded documents on this page"
+                    aria-label="Select all downloaded documents on this page"
+                    className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                  />
+                </th>
                 <th className="px-4 py-3">Document Title</th>
                 <th className="px-4 py-3">Institution</th>
                 <th className="px-4 py-3">Dates</th>
@@ -253,14 +394,18 @@ export const LibraryPage: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                items.map((doc) => (
+                items.map((doc) => {
+                  const isDownloadable = doc.download_status === 'completed' && Boolean(doc.local_path);
+                  return (
                   <tr key={doc.document_file_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-3">
                       <input
                         type="checkbox"
-                        checked={selectedIds.has(doc.document_file_id)}
+                        checked={selectAllMatching ? isDownloadable : selectedIds.has(doc.document_file_id)}
+                        disabled={!isDownloadable}
                         onChange={() => toggleSelect(doc.document_file_id)}
-                        className="rounded border-slate-300 text-brand-600"
+                        title={isDownloadable ? 'Select file for bulk download' : 'File not yet downloaded'}
+                        className="rounded border-slate-300 text-brand-600 disabled:opacity-40"
                       />
                     </td>
                     <td className="max-w-xs px-4 py-3">
@@ -292,6 +437,21 @@ export const LibraryPage: React.FC = () => {
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5">
+                        {isDownloadable && (
+                          <button
+                            type="button"
+                            disabled={downloadingDocId === doc.document_file_id}
+                            onClick={() => handleDownloadSingleFile(doc)}
+                            className="rounded p-1.5 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950"
+                            title="Download actual file to computer"
+                          >
+                            {downloadingDocId === doc.document_file_id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <FileDown className="h-4 w-4" />
+                            )}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openInspector(doc.document_file_id)}
@@ -300,7 +460,7 @@ export const LibraryPage: React.FC = () => {
                         >
                           <FileSearch className="h-4 w-4" />
                         </button>
-                        {doc.download_status === 'completed' && doc.local_path && (
+                        {isDownloadable && (
                           <button
                             type="button"
                             onClick={() => openFilePreview(doc.document_file_id)}
@@ -313,7 +473,8 @@ export const LibraryPage: React.FC = () => {
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

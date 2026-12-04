@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ChevronDown,
   ChevronRight,
+  Download,
   Eye,
   FileText,
   Folder,
@@ -10,7 +11,7 @@ import {
   Play,
   RefreshCw,
 } from 'lucide-react';
-import { apiRequest, formatBytes } from '../lib/api';
+import { apiDownloadBlob, apiRequest, formatBytes } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
 import type { Repository } from '../types';
 
@@ -308,6 +309,31 @@ export const ExplorerPage: React.FC = () => {
             className="btn-secondary"
           >
             Incremental Sync
+          </button>
+          <button
+            type="button"
+            disabled={!selectedRepoId}
+            onClick={async () => {
+              if (!selectedRepoId) return;
+              setError(null);
+              try {
+                await apiDownloadBlob('/api/documents/download-files', `arh_repo_${selectedRepoId}_files.zip`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    download_all_matching: true,
+                    repository_id: selectedRepoId,
+                    preserve_folders: true,
+                  }),
+                });
+              } catch (err: any) {
+                setError(err.message);
+              }
+            }}
+            className="btn-primary"
+            title="Download all harvested documents from this repository as a ZIP archive"
+          >
+            <Download className="h-4 w-4" />
+            Download Repo Files (ZIP)
           </button>
         </div>
       </div>

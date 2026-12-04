@@ -97,13 +97,31 @@ export async function apiDownloadBlob(
     headers,
   });
   if (!resp.ok) {
-    throw new Error(`Download failed (${resp.status})`);
+    let detail = `Download failed (${resp.status})`;
+    try {
+      const raw = await resp.text();
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (typeof parsed.detail === 'string') detail = parsed.detail;
+        } catch {
+          detail = raw.slice(0, 200);
+        }
+      }
+    } catch {
+      // keep default
+    }
+    throw new Error(detail);
   }
+  const cd = resp.headers.get('content-disposition') || '';
+  const match = cd.match(/filename="?([^"]+)"?/i);
+  const resolvedName = match?.[1] || filename;
+
   const blob = await resp.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = resolvedName;
   document.body.appendChild(a);
   a.click();
   a.remove();

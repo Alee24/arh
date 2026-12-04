@@ -126,6 +126,18 @@ class BulkExportRequest(BaseModel):
     repository_id: Optional[int] = None
 
 
+class BulkDownloadFilesRequest(BaseModel):
+    document_ids: Optional[List[int]] = None
+    download_all_matching: bool = False
+    repository_id: Optional[int] = None
+    institution_id: Optional[int] = None
+    detected_format: Optional[str] = None
+    year: Optional[int] = None
+    search: Optional[str] = None
+    ml_compatible_only: bool = False
+    preserve_folders: bool = True
+
+
 class CreateDatasetRequest(BaseModel):
     name: str = Field(min_length=2, max_length=255)
     version: str = Field(default="1.0.0", max_length=64)
