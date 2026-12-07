@@ -24,6 +24,7 @@ export const ExplorerPage: React.FC = () => {
   const [hierarchy, setHierarchy] = useState<any | null>(null);
   const [loading, setLoading] = useState(false);
   const [discovering, setDiscovering] = useState(false);
+  const [downloadingRepoZip, setDownloadingRepoZip] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [expandedNodes, setExpandedNodes] = useState<Set<string>>(new Set());
@@ -312,12 +313,13 @@ export const ExplorerPage: React.FC = () => {
           </button>
           <button
             type="button"
-            disabled={!selectedRepoId}
+            disabled={!selectedRepoId || downloadingRepoZip}
             onClick={async () => {
               if (!selectedRepoId) return;
               setError(null);
+              setDownloadingRepoZip(true);
               try {
-                await apiDownloadBlob('/api/documents/download-files', `arh_repo_${selectedRepoId}_files.zip`, {
+                await apiDownloadBlob('/api/documents/download-files', `arh_repo_${selectedRepoId}_documents.zip`, {
                   method: 'POST',
                   body: JSON.stringify({
                     download_all_matching: true,
@@ -327,13 +329,15 @@ export const ExplorerPage: React.FC = () => {
                 });
               } catch (err: any) {
                 setError(err.message);
+              } finally {
+                setDownloadingRepoZip(false);
               }
             }}
             className="btn-primary"
-            title="Download all harvested documents from this repository as a ZIP archive"
+            title="Download all harvested academic documents (actual files only, no images or metadata) from this repository as a ZIP"
           >
-            <Download className="h-4 w-4" />
-            Download Repo Files (ZIP)
+            <Download className={`h-4 w-4 ${downloadingRepoZip ? 'animate-bounce' : ''}`} />
+            {downloadingRepoZip ? 'Packaging Documents...' : 'Download All Documents (ZIP)'}
           </button>
         </div>
       </div>

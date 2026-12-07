@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import zipfile
 from datetime import datetime, timezone
@@ -10,7 +11,7 @@ from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
-from sqlalchemy import or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import get_current_user, record_audit_log
@@ -30,8 +31,32 @@ from backend.app.services.export_service import (
     export_metadata,
     serialize_submission_metadata,
 )
+from repository_adapters.base import ACADEMIC_DOCUMENT_FORMATS, is_non_document_asset
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
+
+
+def _apply_document_only_filter(q):
+    """Restrict queries strictly to actual research documents (PDF, DOCX, DOC, TXT, RTF, ODT, EPUB, TEX).
+    Always excludes images, thumbnails, DSpace license files, and extracted-text artifacts."""
+    return q.filter(
+        DocumentFile.is_supplementary == False,  # noqa: E712
+        DocumentFile.detected_format.in_(ACADEMIC_DOCUMENT_FORMATS),
+        or_(
+            DocumentFile.mime_type.is_(None),
+            ~func.lower(DocumentFile.mime_type).like("image/%"),
+        ),
+        ~func.lower(DocumentFile.original_filename).like("%.jpg"),
+        ~func.lower(DocumentFile.original_filename).like("%.jpeg"),
+        ~func.lower(DocumentFile.original_filename).like("%.png"),
+        ~func.lower(DocumentFile.original_filename).like("%.gif"),
+        ~func.lower(DocumentFile.original_filename).like("%.webp"),
+        ~func.lower(DocumentFile.original_filename).like("%.svg"),
+        ~func.lower(DocumentFile.original_filename).like("%.pdf.txt"),
+        func.lower(DocumentFile.original_filename) != "license.txt",
+        func.lower(DocumentFile.original_filename) != "licence.txt",
+        func.lower(DocumentFile.original_filename) != "license_rdf",
+    )
 
 
 def _build_filtered_documents_query(
@@ -51,6 +76,7 @@ def _build_filtered_documents_query(
         .join(Repository, Repository.id == DocumentFile.repository_id)
         .join(Institution, Institution.id == Repository.institution_id)
     )
+    q = _apply_document_only_filter(q)
     if search:
         term = f"%{search.strip()}%"
         q = q.filter(
@@ -137,8 +163,9 @@ def list_documents(
         DocumentFile.download_status == "completed",
         DocumentFile.local_path.isnot(None),
     ).count()
+    status_priority = case((DocumentFile.download_status == "completed", 0), else_=1)
     items = (
-        q.order_by(DocumentFile.updated_at.desc(), DocumentFile.id.desc())
+        q.order_by(status_priority.asc(), DocumentFile.updated_at.desc(), DocumentFile.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
@@ -243,7 +270,8 @@ def download_bulk_document_files(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Package actual harvested document files into a disk-backed streaming ZIP archive.
+    """Package actual harvested academic document files (PDF, DOCX, DOC, TXT, RTF, ODT, EPUB)
+    into a disk-backed streaming ZIP archive. Never includes images, thumbnails, or metadata files.
     Uses ZIP_STORED (zero redundant re-compression of PDFs/DOCXs) and streams from a
     temporary file so large corpora never exhaust server RAM.
     """
@@ -252,7 +280,7 @@ def download_bulk_document_files(
 
     if payload.document_ids and not payload.download_all_matching:
         docs = (
-            db.query(DocumentFile)
+            _apply_document_only_filter(db.query(DocumentFile))
             .filter(
                 DocumentFile.id.in_(payload.document_ids),
                 DocumentFile.download_status == "completed",
@@ -285,14 +313,6 @@ def download_bulk_document_files(
 
     included_count = 0
     total_bytes = 0
-    manifest_lines = [
-        f"Academic Repository Harvester (ARH) — Harvested Documents Archive",
-        f"Generated (UTC): {datetime.now(timezone.utc).isoformat()}",
-        f"Requested by: {user.email}",
-        "",
-        "Files Included (SHA-256 | Size Bytes | Archive Path):",
-        "-" * 78,
-    ]
     seen_arcnames: set[str] = set()
     seen_realpaths: set[str] = set()
 
@@ -307,6 +327,8 @@ def download_bulk_document_files(
                 except ValueError:
                     continue
                 if not real_path.is_file():
+                    continue
+                if is_non_document_asset(real_path.name, None, doc.mime_type):
                     continue
                 real_key = str(real_path)
                 if real_key in seen_realpaths:
@@ -326,19 +348,12 @@ def download_bulk_document_files(
                 fsize = real_path.stat().st_size
                 total_bytes += fsize
                 included_count += 1
-                manifest_lines.append(
-                    f"{doc.sha256_checksum or 'unverified'} | {fsize} | {arcname}"
-                )
 
             if included_count == 0:
                 raise HTTPException(
                     status_code=status.HTTP_404_NOT_FOUND,
                     detail="Selected documents were not found on server storage.",
                 )
-
-            manifest_lines.append("-" * 78)
-            manifest_lines.append(f"Total Files: {included_count} | Total Bytes: {total_bytes}")
-            zf.writestr("DOWNLOAD_MANIFEST.txt", "\n".join(manifest_lines) + "\n")
     except Exception:
         _unlink_safe(tmp_zip_path)
         raise
@@ -359,8 +374,15 @@ def download_bulk_document_files(
     db.commit()
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    scope_tag = f"repo_{payload.repository_id}" if payload.repository_id else "all"
-    download_name = f"arh_documents_{scope_tag}_{ts}.zip"
+    scope_tag = "all"
+    if payload.repository_id:
+        repo = db.get(Repository, payload.repository_id)
+        if repo and repo.name:
+            slug = re.sub(r"[^A-Za-z0-9]+", "_", repo.name).strip("_")[:48]
+            scope_tag = slug or f"repo_{payload.repository_id}"
+        else:
+            scope_tag = f"repo_{payload.repository_id}"
+    download_name = f"{scope_tag}_documents_{ts}.zip"
 
     return FileResponse(
         path=tmp_zip_path,

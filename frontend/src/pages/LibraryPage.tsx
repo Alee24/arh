@@ -204,7 +204,7 @@ export const LibraryPage: React.FC = () => {
             Document Library
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Select harvested academic documents to download the actual files (PDF/DOCX/TXT) to your computer in bulk or individually.
+            Actual academic documents only (PDF, DOCX, DOC, TXT, RTF, ODT) — images, thumbnails, and license files are automatically excluded. Check documents or download an entire repository to your computer as a ZIP of actual files.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -21,6 +21,7 @@ from repository_adapters.base import (
     extract_dublin_core_dates,
     infer_format_from_name_or_mime,
     is_likely_supplementary,
+    is_non_document_asset,
 )
 
 logger = logging.getLogger(__name__)
@@ -94,6 +95,8 @@ def parse_structured_html_submission(
                 continue
             seen_file_urls.add(abs_u)
             fname = abs_u.split("?")[0].rstrip("/").split("/")[-1] or "document.pdf"
+            if is_non_document_asset(fname):
+                continue
             fmt = infer_format_from_name_or_mime(fname)
             files.append(
                 DiscoveredFile(

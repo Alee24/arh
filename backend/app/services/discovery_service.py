@@ -25,6 +25,7 @@ from repository_adapters.base import (
     PlatformDetectionResult,
     SafeHttpClient,
     classify_ml_license,
+    is_non_document_asset,
 )
 from repository_adapters.detector import detect_repository_platform
 from repository_adapters.registry import get_adapter
@@ -335,8 +336,10 @@ def upsert_submission(
             dm.provenance_note = pd.provenance_note
             dm.is_ambiguous = pd.is_ambiguous
 
-    # Upsert DocumentFiles idempotently
+    # Upsert DocumentFiles idempotently (skip images, thumbnails, license/text artifacts)
     for df in dsub.files:
+        if is_non_document_asset(df.original_filename or "", None, df.mime_type):
+            continue
         existing_file = (
             db.query(DocumentFile)
             .filter(

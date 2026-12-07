@@ -20,6 +20,49 @@ from backend.app.services.date_service import ParsedDate, parse_academic_date
 logger = logging.getLogger(__name__)
 
 
+ACADEMIC_DOCUMENT_FORMATS = ("pdf", "docx", "doc", "txt", "rtf", "odt", "epub", "tex")
+
+NON_DOCUMENT_EXTENSIONS = (
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".webp",
+    ".svg",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".ico",
+    ".heic",
+    ".avif",
+    ".css",
+    ".js",
+    ".html",
+    ".htm",
+    ".rdf",
+    ".xml",
+    ".json",
+    ".mp3",
+    ".mp4",
+    ".wav",
+    ".avi",
+    ".mov",
+    ".zip",
+    ".tar",
+    ".gz",
+)
+
+NON_DOCUMENT_BUNDLES = {
+    "THUMBNAIL",
+    "LICENSE",
+    "TEXT",
+    "CC-LICENSE",
+    "BRANDED_PREVIEW",
+    "METADATA",
+    "SWF",
+    "SWORD",
+}
+
 SUPPLEMENTARY_FILENAME_MARKERS = (
     "license",
     "licence",
@@ -33,10 +76,19 @@ SUPPLEMENTARY_FILENAME_MARKERS = (
     "readme",
     "extracted_text",
     ".txt.txt",
+    ".pdf.txt",
+    ".pdf.jpg",
+    ".pdf.png",
+    ".doc.txt",
+    ".docx.txt",
     ".jpg",
     ".jpeg",
     ".png",
     ".gif",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
     ".svg",
     ".ico",
     ".css",
@@ -44,15 +96,41 @@ SUPPLEMENTARY_FILENAME_MARKERS = (
 )
 
 
-def is_likely_supplementary(filename: str, bundle_name: Optional[str] = None, mime_type: Optional[str] = None) -> bool:
-    if bundle_name:
-        b = bundle_name.upper()
-        if b in {"THUMBNAIL", "LICENSE", "TEXT", "CC-LICENSE", "BRANDED_PREVIEW", "METADATA"}:
-            return True
+def is_non_document_asset(
+    filename: str,
+    bundle_name: Optional[str] = None,
+    mime_type: Optional[str] = None,
+) -> bool:
+    """Return True if this file is an image, thumbnail, license, extracted-text artifact,
+    or web asset rather than an actual research document."""
+    if bundle_name and bundle_name.strip().upper() in NON_DOCUMENT_BUNDLES:
+        return True
     if mime_type:
-        m = mime_type.lower()
-        if m.startswith("image/") or m in {"text/css", "application/javascript", "text/html"}:
+        m = mime_type.lower().split(";")[0].strip()
+        if (
+            m.startswith("image/")
+            or m.startswith("video/")
+            or m.startswith("audio/")
+            or m in {"text/css", "application/javascript", "text/javascript", "text/html", "application/rdf+xml"}
+        ):
             return True
+    lower = (filename or "").strip().lower()
+    if not lower:
+        return False
+    if lower in {"license", "license.txt", "licence.txt", "license_rdf", "license.rdf", "readme", "readme.txt"}:
+        return True
+    if lower.endswith((".pdf.txt", ".doc.txt", ".docx.txt", ".txt.txt", ".pdf.jpg", ".pdf.jpeg", ".pdf.png")):
+        return True
+    if any(lower.endswith(ext) for ext in NON_DOCUMENT_EXTENSIONS):
+        return True
+    if "license_rdf" in lower or "thumbnail" in lower:
+        return True
+    return False
+
+
+def is_likely_supplementary(filename: str, bundle_name: Optional[str] = None, mime_type: Optional[str] = None) -> bool:
+    if is_non_document_asset(filename, bundle_name, mime_type):
+        return True
     lower = (filename or "").lower()
     if any(marker in lower for marker in SUPPLEMENTARY_FILENAME_MARKERS):
         return True

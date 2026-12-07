@@ -1,9 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   Folder,
   Globe,
   Loader2,
@@ -13,6 +15,16 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+
+interface DirectoryRepo {
+  name: string;
+  institution: string;
+  country: string;
+  url: string;
+  platform_hint: string;
+  works_count?: number | null;
+  source: string;
+}
 
 const FORMAT_OPTIONS = ['pdf', 'docx', 'doc', 'txt', 'rtf', 'odt'];
 const DATE_FIELDS = [
@@ -31,6 +43,30 @@ export const AddRepositoryPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [probeResult, setProbeResult] = useState<any | null>(null);
+
+  // Built-in academic repository search
+  const [dirQuery, setDirQuery] = useState('');
+  const [dirLoading, setDirLoading] = useState(false);
+  const [dirResults, setDirResults] = useState<DirectoryRepo[]>([]);
+  const [showDirectory, setShowDirectory] = useState(true);
+
+  const searchDirectory = async (q: string) => {
+    setDirLoading(true);
+    try {
+      const res = await apiRequest<{ results: DirectoryRepo[] }>(
+        `/api/repositories/directory-search?q=${encodeURIComponent(q.trim())}&limit=12`
+      );
+      setDirResults(res.results || []);
+    } catch {
+      setDirResults([]);
+    } finally {
+      setDirLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    searchDirectory('');
+  }, []);
 
   // Form fields populated after probe
   const [repoName, setRepoName] = useState('');
@@ -59,8 +95,7 @@ export const AddRepositoryPage: React.FC = () => {
   const [uploadedBefore, setUploadedBefore] = useState('');
   const [excludeMissingDates, setExcludeMissingDates] = useState(false);
 
-  const handleProbe = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runProbeForUrl = async (targetUrl: string) => {
     setError(null);
     setProbing(true);
     setProbeResult(null);
@@ -68,7 +103,7 @@ export const AddRepositoryPage: React.FC = () => {
       const res = await apiRequest<any>('/api/repositories/probe', {
         method: 'POST',
         body: JSON.stringify({
-          url: url.trim(),
+          url: targetUrl.trim(),
           respect_robots_txt: respectRobots,
           include_hierarchy: true,
         }),
@@ -85,6 +120,11 @@ export const AddRepositoryPage: React.FC = () => {
     } finally {
       setProbing(false);
     }
+  };
+
+  const handleProbe = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runProbeForUrl(url);
   };
 
   const toggleFormat = (fmt: string) => {
@@ -282,6 +322,110 @@ export const AddRepositoryPage: React.FC = () => {
           {error}
         </div>
       )}
+
+      {/* Built-in Open Academic Repository Search */}
+      <div className="card p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Search Open Academic Repositories
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Find university and institutional repositories by name, country, or discipline, then load the link directly below.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowDirectory((v) => !v)}
+            className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-400"
+          >
+            {showDirectory ? 'Hide Directory' : 'Show Directory'}
+          </button>
+        </div>
+
+        {showDirectory && (
+          <>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                searchDirectory(dirQuery);
+              }}
+              className="flex flex-col gap-2 sm:flex-row"
+            >
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  value={dirQuery}
+                  onChange={(e) => setDirQuery(e.target.value)}
+                  placeholder="Search repositories (e.g. Kenya, Nairobi, MIT, medicine, computer science, Uganda)..."
+                  className="input-field pl-10"
+                />
+              </div>
+              <button type="submit" disabled={dirLoading} className="btn-secondary shrink-0">
+                {dirLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+                Search Repositories
+              </button>
+            </form>
+
+            {dirResults.length > 0 ? (
+              <div className="grid max-h-72 grid-cols-1 gap-2.5 overflow-y-auto pr-1 md:grid-cols-2">
+                {dirResults.map((repo) => (
+                  <div
+                    key={repo.url}
+                    className="flex items-start justify-between gap-3 rounded-lg border border-slate-200 p-3 text-xs transition hover:border-brand-300 hover:bg-slate-50 dark:border-slate-800 dark:hover:border-brand-800 dark:hover:bg-slate-900/60"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="truncate font-semibold text-slate-900 dark:text-white" title={repo.name}>
+                        {repo.name}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                        {repo.country && (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono uppercase dark:bg-slate-800">
+                            {repo.country}
+                          </span>
+                        )}
+                        <span>{repo.platform_hint}</span>
+                        {typeof repo.works_count === 'number' && repo.works_count > 0 && (
+                          <span className="font-mono">{repo.works_count.toLocaleString()} works</span>
+                        )}
+                      </div>
+                      <a
+                        href={repo.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] text-brand-600 hover:underline dark:text-brand-400"
+                      >
+                        <span className="truncate">{repo.url}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={() => {
+                        setUrl(repo.url);
+                        setShowDirectory(false);
+                        runProbeForUrl(repo.url);
+                      }}
+                      className="btn-primary shrink-0 px-2.5 py-1.5 text-[11px]"
+                    >
+                      Use Link
+                      <ArrowRight className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              !dirLoading && (
+                <p className="text-xs text-slate-400">
+                  No directory matches found. Paste any repository URL directly in the box below.
+                </p>
+              )
+            )}
+          </>
+        )}
+      </div>
 
       {/* Step 1: URL & Platform Detection */}
       <form onSubmit={handleProbe} className="card p-6">

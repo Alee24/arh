@@ -18,6 +18,7 @@ from backend.app.models.models import (
     ResearchDataset,
     User,
 )
+from repository_adapters.base import ACADEMIC_DOCUMENT_FORMATS
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
@@ -35,13 +36,20 @@ def dashboard_summary(
     sub_count = db.query(func.count(AcademicSubmission.id)).scalar() or 0
     eligible_count = (
         db.query(func.count(DocumentFile.id))
-        .filter(DocumentFile.is_supplementary == False)  # noqa: E712
+        .filter(
+            DocumentFile.is_supplementary == False,  # noqa: E712
+            DocumentFile.detected_format.in_(ACADEMIC_DOCUMENT_FORMATS),
+        )
         .scalar()
         or 0
     )
     downloaded_count = (
         db.query(func.count(DocumentFile.id))
-        .filter(DocumentFile.download_status == "completed")
+        .filter(
+            DocumentFile.download_status == "completed",
+            DocumentFile.is_supplementary == False,  # noqa: E712
+            DocumentFile.detected_format.in_(ACADEMIC_DOCUMENT_FORMATS),
+        )
         .scalar()
         or 0
     )
@@ -71,23 +79,32 @@ def dashboard_summary(
     )
     dataset_count = db.query(func.count(ResearchDataset.id)).scalar() or 0
 
-    # Documents by publication year
+    # Documents by publication year (actual academic documents only)
     year_rows = (
         db.query(DateMetadata.year, func.count(DocumentFile.id))
         .join(AcademicSubmission, AcademicSubmission.id == DateMetadata.submission_id)
         .join(DocumentFile, DocumentFile.submission_id == AcademicSubmission.id)
-        .filter(DateMetadata.date_role == "publication", DateMetadata.year.isnot(None))
+        .filter(
+            DateMetadata.date_role == "publication",
+            DateMetadata.year.isnot(None),
+            DocumentFile.is_supplementary == False,  # noqa: E712
+            DocumentFile.detected_format.in_(ACADEMIC_DOCUMENT_FORMATS),
+        )
         .group_by(DateMetadata.year)
         .order_by(DateMetadata.year.asc())
         .all()
     )
     docs_by_year = [{"year": str(y), "count": int(c)} for y, c in year_rows]
 
-    # Documents by institution
+    # Documents by institution (actual academic documents only)
     inst_rows = (
         db.query(Institution.name, func.count(DocumentFile.id))
         .join(Repository, Repository.institution_id == Institution.id)
         .join(DocumentFile, DocumentFile.repository_id == Repository.id)
+        .filter(
+            DocumentFile.is_supplementary == False,  # noqa: E712
+            DocumentFile.detected_format.in_(ACADEMIC_DOCUMENT_FORMATS),
+        )
         .group_by(Institution.name)
         .order_by(func.count(DocumentFile.id).desc())
         .limit(12)
@@ -95,9 +112,13 @@ def dashboard_summary(
     )
     docs_by_institution = [{"institution": name, "count": int(c)} for name, c in inst_rows]
 
-    # Documents by format
+    # Documents by format (actual academic documents only)
     fmt_rows = (
         db.query(func.coalesce(DocumentFile.detected_format, "unknown"), func.count(DocumentFile.id))
+        .filter(
+            DocumentFile.is_supplementary == False,  # noqa: E712
+            DocumentFile.detected_format.in_(ACADEMIC_DOCUMENT_FORMATS),
+        )
         .group_by(func.coalesce(DocumentFile.detected_format, "unknown"))
         .order_by(func.count(DocumentFile.id).desc())
         .all()

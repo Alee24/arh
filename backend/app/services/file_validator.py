@@ -65,6 +65,25 @@ def validate_downloaded_file(
             error_message="HTML page received instead of academic document (possible 403/404/login/error page).",
         )
 
+    # Reject image files explicitly (JPEG, PNG, GIF, WebP, BMP, TIFF, SVG)
+    if (
+        head.startswith(b"\xff\xd8\xff")
+        or head.startswith(b"\x89PNG\r\n\x1a\n")
+        or head.startswith((b"GIF87a", b"GIF89a"))
+        or (head.startswith(b"RIFF") and head[8:12] == b"WEBP")
+        or head.startswith((b"BM", b"II*\x00", b"MM\x00*"))
+        or stripped_head[:64].lower().startswith(b"<svg")
+    ):
+        return FileValidationResult(
+            is_valid=False,
+            validation_status="unsupported",
+            detected_format="image",
+            mime_type="image/unknown",
+            sha256_checksum=sha256,
+            file_size_bytes=size,
+            error_message="Image file rejected; only actual academic documents (PDF, DOCX, DOC, TXT, RTF, ODT, EPUB) are accepted.",
+        )
+
     detected_fmt = "unknown"
     mime = "application/octet-stream"
     page_count: Optional[int] = None

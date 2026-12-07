@@ -14,9 +14,11 @@ from repository_adapters.base import (
     DiscoveredFile,
     DiscoveredSubmission,
     HierarchyDiscoveryResult,
+    NON_DOCUMENT_BUNDLES,
     extract_dublin_core_dates,
     infer_format_from_name_or_mime,
     is_likely_supplementary,
+    is_non_document_asset,
 )
 
 logger = logging.getLogger(__name__)
@@ -289,12 +291,16 @@ class DSpace78Adapter(BaseRepositoryAdapter):
         try:
             for bundle in self._paginate_embedded(bundles_url, "bundles", page_size=20):
                 bname = str(bundle.get("name") or "ORIGINAL")
+                if bname.strip().upper() in NON_DOCUMENT_BUNDLES:
+                    continue
                 bit_url = (bundle.get("_links", {}).get("bitstreams", {}) or {}).get("href") or f"{self.api_base}/core/bundles/{bundle.get('uuid')}/bitstreams"
                 for bs in self._paginate_embedded(bit_url, "bitstreams", page_size=50):
                     bs_id = str(bs.get("uuid") or bs.get("id"))
                     fname = bs.get("name") or f"{bs_id}.bin"
                     content_href = (bs.get("_links", {}).get("content", {}) or {}).get("href") or f"{self.api_base}/core/bitstreams/{bs_id}/content"
                     mime = bs.get("mimeType") or (bs.get("_embedded", {}).get("format", {}) or {}).get("mimetype")
+                    if is_non_document_asset(fname, bname, mime):
+                        continue
                     fmt = infer_format_from_name_or_mime(fname, mime)
                     supp = is_likely_supplementary(fname, bname, mime)
                     checksum = None
@@ -803,6 +809,8 @@ class DSpace56Adapter(BaseRepositoryAdapter):
                 continue
             seen_urls.add(clean_u)
             fname = unquote(clean_u.split("?")[0].rstrip("/").split("/")[-1]) or "document.pdf"
+            if is_non_document_asset(fname):
+                continue
             fmt = infer_format_from_name_or_mime(fname)
             supp = is_likely_supplementary(fname)
             files.append(
@@ -963,6 +971,8 @@ class DSpace56Adapter(BaseRepositoryAdapter):
             fname = bs.get("name") or f"{bs_id}.bin"
             bname = bs.get("bundleName") or "ORIGINAL"
             mime = bs.get("mimeType")
+            if is_non_document_asset(fname, bname, mime):
+                continue
             retrieve = bs.get("retrieveLink") or f"/rest/bitstreams/{bs_id}/retrieve"
             files.append(
                 DiscoveredFile(

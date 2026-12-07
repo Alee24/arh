@@ -6,15 +6,19 @@ import {
   CheckCircle2,
   Copy,
   Database,
+  Download,
+  ExternalLink,
   FileText,
   HardDrive,
   Library,
+  Loader2,
   PlusCircle,
   RefreshCw,
 } from 'lucide-react';
-import { apiRequest, formatBytes, formatDuration } from '../lib/api';
+import { apiDownloadBlob, apiRequest, formatBytes, formatDuration } from '../lib/api';
 import { SimpleBarChart } from '../components/SimpleBarChart';
 import { StatusBadge } from '../components/StatusBadge';
+import type { Repository } from '../types';
 
 interface DashboardSummary {
   metrics: {
@@ -42,6 +46,8 @@ interface DashboardSummary {
 
 export const DashboardPage: React.FC = () => {
   const [data, setData] = useState<DashboardSummary | null>(null);
+  const [repos, setRepos] = useState<Repository[]>([]);
+  const [downloadingRepoId, setDownloadingRepoId] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,12 +55,35 @@ export const DashboardPage: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await apiRequest<DashboardSummary>('/api/dashboard/summary');
+      const [res, repoList] = await Promise.all([
+        apiRequest<DashboardSummary>('/api/dashboard/summary'),
+        apiRequest<Repository[]>('/api/repositories'),
+      ]);
       setData(res);
+      setRepos(repoList || []);
     } catch (err: any) {
       setError(err.message || 'Failed to load dashboard.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleDownloadRepoDocuments = async (repo: Repository) => {
+    setError(null);
+    setDownloadingRepoId(repo.id);
+    try {
+      await apiDownloadBlob('/api/documents/download-files', `repo_${repo.id}_documents.zip`, {
+        method: 'POST',
+        body: JSON.stringify({
+          download_all_matching: true,
+          repository_id: repo.id,
+          preserve_folders: true,
+        }),
+      });
+    } catch (err: any) {
+      setError(err.message || 'Failed to download repository documents.');
+    } finally {
+      setDownloadingRepoId(null);
     }
   };
 
@@ -126,6 +155,88 @@ export const DashboardPage: React.FC = () => {
           );
         })}
       </div>
+
+      {/* Registered Repositories — Quick Document Download */}
+      {repos.length > 0 && (
+        <div className="card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                Scanned Repositories & Direct Document Downloads
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Download all harvested academic documents (PDF, DOCX, DOC, TXT — no images or metadata files) from any scanned repository.
+              </p>
+            </div>
+            <Link to="/library" className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-400">
+              Open Document Library
+            </Link>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="min-w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
+              <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
+                <tr>
+                  <th className="px-5 py-3">Repository</th>
+                  <th className="px-4 py-3">Platform</th>
+                  <th className="px-4 py-3">Downloaded Documents</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {repos.map((repo) => {
+                  const dlCount = repo.stats?.downloaded_files ?? 0;
+                  const isBusy = downloadingRepoId === repo.id;
+                  return (
+                    <tr key={repo.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-5 py-3">
+                        <div className="font-medium text-slate-900 dark:text-slate-100">{repo.name}</div>
+                        <a
+                          href={repo.entry_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-mono text-[11px] text-brand-600 hover:underline dark:text-brand-400"
+                        >
+                          {repo.entry_url}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
+                        {repo.platform_type}
+                      </td>
+                      <td className="px-4 py-3 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                        {dlCount.toLocaleString()} ready
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-2">
+                          <Link
+                            to={`/explorer?repoId=${repo.id}`}
+                            className="btn-secondary py-1.5 text-xs"
+                          >
+                            Explore
+                          </Link>
+                          <button
+                            type="button"
+                            disabled={dlCount === 0 || isBusy}
+                            onClick={() => handleDownloadRepoDocuments(repo)}
+                            className="btn-primary py-1.5 text-xs"
+                          >
+                            {isBusy ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                            {isBusy ? 'Packaging ZIP...' : `Download All (${dlCount})`}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       {/* Analytics Charts */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">

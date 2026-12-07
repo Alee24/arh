@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -80,6 +81,200 @@ def _serialize_repo(repo: Repository, db: Session) -> Dict[str, Any]:
         },
         "created_at": repo.created_at.isoformat(),
     }
+
+
+CURATED_ACADEMIC_REPOSITORIES: List[Dict[str, Any]] = [
+    {
+        "name": "University of Nairobi Digital Repository",
+        "institution": "University of Nairobi",
+        "country": "KE",
+        "url": "https://erepository.uonbi.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa multidisciplinary theses dissertations science medicine law",
+    },
+    {
+        "name": "Kenyatta University Institutional Repository",
+        "institution": "Kenyatta University",
+        "country": "KE",
+        "url": "https://ir-library.ku.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa education health agriculture humanities theses dissertations",
+    },
+    {
+        "name": "JKUAT Digital Repository",
+        "institution": "Jomo Kenyatta University of Agriculture and Technology",
+        "country": "KE",
+        "url": "https://ir.jkuat.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa engineering computer science agriculture technology theses",
+    },
+    {
+        "name": "Strathmore University SU+ Repository",
+        "institution": "Strathmore University",
+        "country": "KE",
+        "url": "https://su-plus.strathmore.edu/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa business computing law finance ethics theses",
+    },
+    {
+        "name": "Moi University Institutional Repository",
+        "institution": "Moi University",
+        "country": "KE",
+        "url": "https://ir.mu.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa medicine information science engineering education theses",
+    },
+    {
+        "name": "Egerton University Institutional Repository",
+        "institution": "Egerton University",
+        "country": "KE",
+        "url": "http://ir-library.egerton.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa agriculture natural resources veterinary science theses",
+    },
+    {
+        "name": "Makerere University Institutional Repository",
+        "institution": "Makerere University",
+        "country": "UG",
+        "url": "http://makir.mak.ac.ug/",
+        "platform_hint": "DSpace",
+        "topics": "uganda east africa medicine public health computing agriculture theses",
+    },
+    {
+        "name": "University of Cape Town OpenUCT",
+        "institution": "University of Cape Town",
+        "country": "ZA",
+        "url": "https://open.uct.ac.za/",
+        "platform_hint": "DSpace",
+        "topics": "south africa science engineering humanities health climate theses",
+    },
+    {
+        "name": "University of Pretoria UPSpace",
+        "institution": "University of Pretoria",
+        "country": "ZA",
+        "url": "https://repository.up.ac.za/",
+        "platform_hint": "DSpace",
+        "topics": "south africa engineering veterinary medicine economics law theses",
+    },
+    {
+        "name": "MIT DSpace Repository",
+        "institution": "Massachusetts Institute of Technology",
+        "country": "US",
+        "url": "https://dspace.mit.edu/",
+        "platform_hint": "DSpace",
+        "topics": "usa computer science ai engineering physics economics theses",
+    },
+    {
+        "name": "Harvard DASH Repository",
+        "institution": "Harvard University",
+        "country": "US",
+        "url": "https://dash.harvard.edu/",
+        "platform_hint": "DSpace",
+        "topics": "usa multidisciplinary science law medicine humanities dissertations",
+    },
+    {
+        "name": "University of Cambridge Apollo",
+        "institution": "University of Cambridge",
+        "country": "GB",
+        "url": "https://www.repository.cam.ac.uk/",
+        "platform_hint": "DSpace",
+        "topics": "uk europe science engineering mathematics medicine humanities theses",
+    },
+    {
+        "name": "University of Oxford ORA",
+        "institution": "University of Oxford",
+        "country": "GB",
+        "url": "https://ora.ox.ac.uk/",
+        "platform_hint": "Custom / OAI-PMH",
+        "topics": "uk europe multidisciplinary science social sciences theses",
+    },
+    {
+        "name": "Zenodo Open Research Repository",
+        "institution": "CERN / OpenAIRE",
+        "country": "CH",
+        "url": "https://zenodo.org/",
+        "platform_hint": "InvenioRDM",
+        "topics": "global open access research papers datasets theses software",
+    },
+]
+
+
+@router.get("/directory-search")
+def search_repository_directory(
+    q: str = "",
+    limit: int = 12,
+    _user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Search global & institutional open-access academic repositories (curated + OpenAlex directory)
+    and return verified direct repository links that can be registered and harvested."""
+    query = (q or "").strip()
+    limit = max(1, min(limit, 25))
+    results: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    def _add_result(item: Dict[str, Any]) -> None:
+        raw_url = (item.get("url") or "").strip()
+        if not raw_url.startswith(("http://", "https://")):
+            return
+        norm_url = raw_url.rstrip("/").lower()
+        if norm_url in seen_urls:
+            return
+        seen_urls.add(norm_url)
+        results.append(item)
+
+    tokens = [t for t in query.lower().split() if t]
+    for entry in CURATED_ACADEMIC_REPOSITORIES:
+        haystack = " ".join(
+            [entry["name"], entry["institution"], entry["country"], entry["platform_hint"], entry["topics"], entry["url"]]
+        ).lower()
+        if not tokens or all(tok in haystack for tok in tokens):
+            _add_result(
+                {
+                    "name": entry["name"],
+                    "institution": entry["institution"],
+                    "country": entry["country"],
+                    "url": entry["url"],
+                    "platform_hint": entry["platform_hint"],
+                    "works_count": None,
+                    "source": "curated",
+                }
+            )
+
+    if query and len(results) < limit:
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=True) as client:
+                resp = client.get(
+                    "https://api.openalex.org/sources",
+                    params={
+                        "search": query,
+                        "filter": "type:repository",
+                        "per-page": min(25, limit * 2),
+                    },
+                    headers={"User-Agent": "ARH-Academic-Repository-Harvester/1.0"},
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    for src in data.get("results") or []:
+                        homepage = (src.get("homepage_url") or "").strip()
+                        if not homepage.startswith(("http://", "https://")):
+                            continue
+                        _add_result(
+                            {
+                                "name": src.get("display_name") or homepage,
+                                "institution": src.get("host_organization_name") or src.get("display_name") or "",
+                                "country": src.get("country_code") or "",
+                                "url": homepage,
+                                "platform_hint": "Open Repository",
+                                "works_count": src.get("works_count"),
+                                "source": "openalex",
+                            }
+                        )
+                        if len(results) >= limit:
+                            break
+        except Exception:
+            pass
+
+    return {"query": query, "count": len(results[:limit]), "results": results[:limit]}
 
 
 @router.post("/probe")
