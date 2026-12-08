@@ -34,7 +34,7 @@ from backend.app.services.content_exclusion import (
     anonymize_pii_text,
     apply_content_exclusion,
 )
-from backend.app.services.date_service import compare_dates_before, parse_academic_date
+from backend.app.services.date_service import check_historical_cutoff, parse_academic_date
 from backend.app.services.discovery_service import get_submission_dates_map
 from backend.app.services.document_parser import parse_academic_document
 from backend.app.services.excerpt_engine import (
@@ -182,39 +182,27 @@ def _determine_historical_authorship_label(
     """Assign conservative authorship label with transparent provenance.
     Historical documents before cutoff are ALWAYS labeled 'candidate_human', never automatically 'verified_human'."""
     dates_map = get_submission_dates_map(sub)
-    pub = dates_map.get("publication")
-    acc = dates_map.get("accession") or dates_map.get("submission") or dates_map.get("availability")
-
     if not cutoff_date:
         return "unlabelled", "no_historical_cutoff_configured"
 
-    # Prefer publication date; if unavailable, check repository accession/submission date with explicit distinction
-    if pub and pub.normalized_iso:
-        before = compare_dates_before(pub, cutoff_date)
-        if before is True:
+    is_before, evidence = check_historical_cutoff(dates_map, cutoff_date)
+    if is_before:
+        roles = evidence.get("qualifying_roles") or []
+        first_role = roles[0] if roles else "historical"
+        rec = next((r for r in (evidence.get("date_records") or []) if r.get("role") == first_role), None)
+        if rec:
             return (
                 "candidate_human",
-                f"publication_date ({pub.normalized_iso}, precision={pub.precision}, source={pub.source_field or 'metadata'}) < {cutoff_date}",
+                f"{first_role}_date ({rec.get('normalized_iso')}, precision={rec.get('precision')}, source={rec.get('source_field') or 'metadata'}) < {cutoff_date}",
             )
-        if before is False:
-            return (
-                "uncertain",
-                f"publication_date ({pub.normalized_iso}) >= {cutoff_date} (post-cutoff)",
-            )
+        return "candidate_human", f"historical_date ({','.join(roles)}) < {cutoff_date}"
 
-    if acc and acc.normalized_iso:
-        before_acc = compare_dates_before(acc, cutoff_date)
-        if before_acc is True:
-            return (
-                "candidate_human",
-                f"repository_deposit_date ({acc.normalized_iso}, source={acc.source_field or 'metadata'}) < {cutoff_date} (publication_date missing)",
-            )
-        if before_acc is False:
-            return (
-                "uncertain",
-                f"repository_deposit_date ({acc.normalized_iso}) >= {cutoff_date}",
-            )
-
+    if evidence.get("date_records"):
+        rec = evidence["date_records"][0]
+        return (
+            "uncertain",
+            f"{rec.get('role')}_date ({rec.get('normalized_iso')}) not strictly before {cutoff_date}",
+        )
     return "uncertain", "missing_or_ambiguous_date_metadata"
 
 
