@@ -55,7 +55,11 @@ from backend.app.services.discovery_service import get_or_create_institution
 from backend.app.services.excerpt_engine import count_words
 from backend.app.services.file_validator import validate_downloaded_file
 from backend.app.services.quality_dedup_service import compute_simhash64, compute_text_sha256, evaluate_excerpt_quality
-from backend.app.services.stylometrics_service import extract_linguistic_features
+from backend.app.services.stylometrics_service import (
+    extract_linguistic_features,
+    extract_linguistic_features_batch,
+    is_current_feature_schema,
+)
 
 router = APIRouter(prefix="/api/excerpts", tags=["excerpts"])
 
@@ -73,6 +77,11 @@ def _unlink_path(p: str) -> None:
 
 def _serialize_excerpt(ex: ExtractedExcerpt, *, include_detail: bool = False) -> Dict[str, Any]:
     row = serialize_excerpt_to_csv_row(ex)
+    feats = ex.linguistic_features if isinstance(ex.linguistic_features, dict) else {}
+    ai_info = feats.get("ai_predictability") if isinstance(feats.get("ai_predictability"), dict) else {}
+    burst_info = feats.get("sentence_length_burstiness") if isinstance(feats.get("sentence_length_burstiness"), dict) else {}
+    read_info = feats.get("readability_scores") if isinstance(feats.get("readability_scores"), dict) else {}
+
     payload: Dict[str, Any] = {
         "id": ex.id,
         **row,
@@ -90,6 +99,12 @@ def _serialize_excerpt(ex: ExtractedExcerpt, *, include_detail: bool = False) ->
         "dataset_id": ex.dataset_id,
         "repository_id": ex.repository_id,
         "has_linguistic_features": bool(ex.linguistic_features),
+        "ai_predictability_score": ai_info.get("ai_predictability_score"),
+        "ai_predictability_pct": ai_info.get("ai_predictability_pct"),
+        "ai_predictability_band": ai_info.get("ai_predictability_band"),
+        "stylo_mattr": feats.get("mattr"),
+        "ling_burstiness_index": burst_info.get("burstiness_index"),
+        "ling_flesch_reading_ease": read_info.get("flesch_reading_ease"),
     }
     if include_detail:
         payload["quality_metrics"] = ex.quality_metrics or {}
@@ -731,6 +746,39 @@ def extract_excerpts_from_existing_documents(
     }
 
 
+@router.post("/compute-all-features")
+def compute_all_stylometrics_and_ai_scores(
+    repository_id: Optional[int] = None,
+    force_recompute: bool = False,
+    request: Request = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+):
+    """Batch-compute and persist v2.0 stylometric, linguistic & AI predictability features
+    for all extracted excerpts (or a single repository)."""
+    q = db.query(ExtractedExcerpt)
+    if repository_id:
+        q = q.filter(ExtractedExcerpt.repository_id == repository_id)
+    rows = q.order_by(ExtractedExcerpt.id.asc()).all()
+    to_compute = rows if force_recompute else [r for r in rows if not is_current_feature_schema(r.linguistic_features)]
+    if to_compute:
+        batch_feats = extract_linguistic_features_batch([r.excerpt_text for r in to_compute])
+        for ex, feats in zip(to_compute, batch_feats):
+            ex.linguistic_features = feats
+        db.commit()
+    if request is not None:
+        record_audit_log(
+            db,
+            user_id=user.id,
+            action="excerpts.features_backfilled",
+            resource_type="extracted_excerpt",
+            request=request,
+            details={"repository_id": repository_id, "computed": len(to_compute), "total": len(rows)},
+        )
+        db.commit()
+    return {"total_excerpts": len(rows), "computed_count": len(to_compute), "already_current": len(rows) - len(to_compute)}
+
+
 @router.post("/export")
 def export_excerpts_endpoint(
     payload: ExportExcerptsRequest,
@@ -822,10 +870,11 @@ def export_excerpts_endpoint(
             detail="No extracted excerpts found for the selected repositories yet. Harvest or download documents first.",
         )
 
-    # Skip heavy spaCy feature calculation for plain CSV/JSONL/Parquet exports so downloads stay instantaneous
+    # Include full stylometric, linguistic & AI predictability columns by default (features are cached
+    # in PostgreSQL and batched via spaCy nlp.pipe() so exports stay fast and cleanly laid out).
     compute_features = (
-        payload.format == "features_csv"
-        or (payload.format == "zip" and payload.include_linguistic_features)
+        payload.include_linguistic_features
+        or payload.format in {"features_csv", "document_summary_csv"}
     )
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="arh_export_"))
@@ -888,6 +937,16 @@ def export_excerpts_endpoint(
                 path=str(target),
                 media_type="application/octet-stream",
                 filename=f"{slug}_v{payload.dataset_version}_{ts}.parquet",
+                background=BackgroundTask(_unlink_path, str(tmp_dir)),
+            )
+        if payload.format == "document_summary_csv":
+            target = tmp_dir / "human_candidates" / "document_level_stylometrics_ai.csv"
+            if not target.exists():
+                raise HTTPException(status_code=404, detail="No document-level stylometric summary available for selected repositories.")
+            return FileResponse(
+                path=str(target),
+                media_type="text/csv; charset=utf-8",
+                filename=f"{slug}_per_document_stylometrics_ai_{ts}.csv",
                 background=BackgroundTask(_unlink_path, str(tmp_dir)),
             )
         if payload.format == "features_csv":

@@ -223,12 +223,25 @@ export const ExcerptReviewPage: React.FC = () => {
     }
   };
 
-  const handleExport = async (fmt: 'csv' | 'jsonl' | 'parquet' | 'zip' | 'features_csv') => {
+  const handleExport = async (fmt: 'csv' | 'jsonl' | 'parquet' | 'zip' | 'features_csv' | 'document_summary_csv') => {
     setExporting(true);
     setError(null);
     try {
-      const extMap = { csv: 'csv', jsonl: 'jsonl', parquet: 'parquet', zip: 'zip', features_csv: 'csv' };
-      await apiDownloadBlob('/api/excerpts/export', `academic_corpus_excerpts.${extMap[fmt]}`, {
+      const extMap: Record<string, string> = {
+        csv: 'csv',
+        jsonl: 'jsonl',
+        parquet: 'parquet',
+        zip: 'zip',
+        features_csv: 'csv',
+        document_summary_csv: 'csv',
+      };
+      const namePrefix =
+        fmt === 'document_summary_csv'
+          ? 'per_document_stylometrics_ai'
+          : fmt === 'features_csv'
+          ? 'linguistic_features_matrix'
+          : 'academic_corpus_excerpts_stylometrics_ai';
+      await apiDownloadBlob('/api/excerpts/export', `${namePrefix}.${extMap[fmt]}`, {
         method: 'POST',
         body: JSON.stringify({
           format: fmt,
@@ -280,7 +293,10 @@ export const ExcerptReviewPage: React.FC = () => {
             Export Dataset Bundle (ZIP)
           </button>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('csv')} className="btn-secondary text-xs">
-            CSV (46-col)
+            Full CSV (96 cols)
+          </button>
+          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('document_summary_csv')} className="btn-secondary text-xs">
+            Per-File AI CSV
           </button>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('jsonl')} className="btn-secondary text-xs">
             JSONL
@@ -289,7 +305,7 @@ export const ExcerptReviewPage: React.FC = () => {
             Parquet
           </button>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('features_csv')} className="btn-secondary text-xs">
-            Features CSV
+            Features Matrix CSV
           </button>
         </div>
       </div>
@@ -397,7 +413,7 @@ export const ExcerptReviewPage: React.FC = () => {
                 <th className="px-4 py-3">Excerpt Preview</th>
                 <th className="px-4 py-3">Section & Pages</th>
                 <th className="px-4 py-3">Words</th>
-                <th className="px-4 py-3">Quality & Lang</th>
+                <th className="px-4 py-3">Quality & AI Score</th>
                 <th className="px-4 py-3">Authorship</th>
                 <th className="px-4 py-3">Review</th>
                 <th className="px-4 py-3 text-right">Actions</th>
@@ -450,11 +466,24 @@ export const ExcerptReviewPage: React.FC = () => {
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 font-mono">
                       <div className={ex.quality_score >= 0.75 ? 'text-emerald-600 font-semibold' : ex.quality_score >= 0.55 ? 'text-amber-600' : 'text-red-600 font-semibold'}>
-                        {(ex.quality_score * 100).toFixed(0)}% ({ex.validation_status})
+                        Q: {(ex.quality_score * 100).toFixed(0)}% ({ex.language.toUpperCase()})
                       </div>
-                      <div className="text-[10px] text-slate-400">
-                        {ex.language.toUpperCase()} ({(ex.language_confidence * 100).toFixed(0)}%)
-                      </div>
+                      {ex.ai_predictability_pct !== undefined && ex.ai_predictability_pct !== null ? (
+                        <div
+                          className={`text-[10px] font-semibold ${
+                            ex.ai_predictability_pct >= 72
+                              ? 'text-red-600 dark:text-red-400'
+                              : ex.ai_predictability_pct >= 55
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-sky-700 dark:text-sky-400'
+                          }`}
+                          title={`Statistical AI Predictability (${ex.ai_predictability_band || ''})`}
+                        >
+                          AI Pred: {ex.ai_predictability_pct.toFixed(1)}%
+                        </div>
+                      ) : (
+                        <div className="text-[10px] text-slate-400">AI Pred: pending</div>
+                      )}
                     </td>
                     <td className="whitespace-nowrap px-4 py-3">
                       <StatusBadge status={ex.authorship_label} />
@@ -650,7 +679,7 @@ export const ExcerptReviewPage: React.FC = () => {
                     className="btn-secondary text-xs"
                   >
                     {computingFeatures ? <Loader2 className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}
-                    Compute 20 Stylometric Features
+                    Recompute Stylometrics & AI Score
                   </button>
                 </div>
               </div>
@@ -693,11 +722,70 @@ export const ExcerptReviewPage: React.FC = () => {
               )}
 
               {active.linguistic_features && (
-                <div>
-                  <h4 className="mb-1.5 font-semibold uppercase text-slate-500">Stylometric & Linguistic Features</h4>
-                  <pre className="max-h-60 overflow-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
-                    {JSON.stringify(active.linguistic_features, null, 2)}
-                  </pre>
+                <div className="space-y-3">
+                  {active.linguistic_features.ai_predictability && (
+                    <div>
+                      <h4 className="mb-1.5 font-semibold uppercase text-slate-500">
+                        Statistical AI Predictability Profile ({active.linguistic_features.ai_predictability.scoring_method})
+                      </h4>
+                      <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-[11px] dark:border-slate-800 dark:bg-slate-950 sm:grid-cols-4">
+                        <div>
+                          <span className="text-slate-400">AI Score:</span>{' '}
+                          <span className="font-bold text-brand-600 dark:text-brand-400">
+                            {active.linguistic_features.ai_predictability.ai_predictability_pct}%
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">Band:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.ai_predictability_band}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">Perplexity Proxy:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.local_perplexity_proxy}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">LZ Predictability:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.lz_predictability_index}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">Token Entropy:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.shannon_token_entropy}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">Sent Uniformity:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.sentence_uniformity_score}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">N-gram Rep Rate:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.ngram_repetition_rate}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-400">LLM Markers/1k:</span>{' '}
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {active.linguistic_features.ai_predictability.discourse_marker_per_1k}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <h4 className="mb-1.5 font-semibold uppercase text-slate-500">Full Stylometric, Linguistic & AI Feature JSON</h4>
+                    <pre className="max-h-60 overflow-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
+                      {JSON.stringify(active.linguistic_features, null, 2)}
+                    </pre>
+                  </div>
                 </div>
               )}
 

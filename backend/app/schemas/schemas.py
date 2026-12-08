@@ -197,7 +197,7 @@ class ExtractFromDocumentsRequest(BaseModel):
 
 
 class ExportExcerptsRequest(BaseModel):
-    format: str = Field(default="zip", pattern="^(csv|jsonl|parquet|zip|features_csv)$")
+    format: str = Field(default="zip", pattern="^(csv|jsonl|parquet|zip|features_csv|document_summary_csv)$")
     dataset_name: str = Field(default="academic_corpus", max_length=128)
     dataset_version: str = Field(default="1.0.0", max_length=64)
     repository_id: Optional[int] = None

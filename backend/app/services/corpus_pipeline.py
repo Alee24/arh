@@ -53,7 +53,17 @@ from backend.app.services.quality_dedup_service import (
     find_duplicate_match,
 )
 from backend.app.services.segmentation_engine import segment_academic_document
-from backend.app.services.stylometrics_service import extract_linguistic_features
+from backend.app.services.stylometrics_service import (
+    AI_PREDICTABILITY_CSV_COLUMNS,
+    FEATURE_SCHEMA_VERSION,
+    LINGUISTIC_CSV_COLUMNS,
+    STYLOMETRIC_AI_CSV_COLUMNS,
+    STYLOMETRIC_CSV_COLUMNS,
+    extract_linguistic_features,
+    extract_linguistic_features_batch,
+    flatten_stylometric_and_ai_columns,
+    is_current_feature_schema,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +116,48 @@ EXCERPT_CSV_COLUMNS: List[str] = [
     "dataset_version",
     "dataset_split",
 ]
+
+# Properly laid-out unified Master Dataset CSV schema (96 columns in 5 clean thematic blocks):
+#   Block 1: Identification & Provenance (19 cols)
+#   Block 2: Passage & Extraction Metadata (27 cols)
+#   Block 3: Stylometric & Lexical Diversity Features (19 cols, stylo_*)
+#   Block 4: Syntactic, Punctuation, POS & Readability Linguistic Features (19 cols, ling_*)
+#   Block 5: Statistical AI Predictability & Forensics Scores (12 cols, ai_*)
+FULL_DATASET_CSV_COLUMNS: List[str] = EXCERPT_CSV_COLUMNS + STYLOMETRIC_AI_CSV_COLUMNS
+
+# Per-Document (1 row per downloaded file) Stylometrics, Linguistics & AI Predictability CSV schema
+DOCUMENT_SUMMARY_CSV_COLUMNS: List[str] = [
+    "document_id",
+    "document_filename",
+    "document_title",
+    "author",
+    "institution",
+    "country",
+    "faculty",
+    "department",
+    "academic_discipline",
+    "document_type",
+    "publication_date",
+    "accession_date",
+    "availability_date",
+    "date_precision",
+    "repository_url",
+    "submission_url",
+    "source_file_url",
+    "source_file_sha256",
+    "detected_format",
+    "page_count",
+    "eligible_body_word_count",
+    "excerpts_count",
+    "total_excerpt_words",
+    "mean_quality_score",
+    "language",
+    "authorship_label",
+    "dataset_split",
+    "doc_mean_ai_predictability_score",
+    "doc_min_ai_predictability_score",
+    "doc_max_ai_predictability_score",
+] + STYLOMETRIC_AI_CSV_COLUMNS
 
 DEFAULT_EXTRACTION_CONFIG: Dict[str, Any] = {
     "word_lengths": [100, 250, 500, 1000],
@@ -403,6 +455,7 @@ def process_local_file_for_excerpts(
                 rejected_count += 1
 
             sample_id = f"ARH-{uuid.uuid4().hex[:12].upper()}"
+            ling_feats = extract_linguistic_features(cand.excerpt_text)
             ex_row = ExtractedExcerpt(
                 sample_id=sample_id,
                 document_file_id=doc_file.id,
@@ -446,6 +499,7 @@ def process_local_file_for_excerpts(
                 label_provenance=label_provenance,
                 verification_status="unreviewed",
                 dataset_version=dataset_version,
+                linguistic_features=ling_feats,
                 extraction_date=datetime.now(timezone.utc),
             )
             db.add(ex_row)
@@ -708,7 +762,19 @@ def _write_parquet(path: Path, columns: List[str], rows: List[Dict[str, Any]]) -
         path.parent.mkdir(parents=True, exist_ok=True)
         df = pd.DataFrame(rows, columns=columns) if rows else pd.DataFrame(columns=columns)
         # Coerce mixed optional numeric columns cleanly for Arrow serialization
-        for col in ("start_page", "end_page", "ocr_confidence"):
+        optional_numeric_cols = (
+            "start_page",
+            "end_page",
+            "ocr_confidence",
+            "ling_mean_dependency_distance",
+            "page_count",
+            "eligible_body_word_count",
+        ) + tuple(
+            c
+            for c in STYLOMETRIC_AI_CSV_COLUMNS
+            if c not in {"ai_predictability_band", "ai_scoring_method"}
+        )
+        for col in optional_numeric_cols:
             if col in df.columns:
                 df[col] = pd.to_numeric(df[col], errors="coerce")
         df.to_parquet(path, index=False, engine="pyarrow")
@@ -763,18 +829,62 @@ def export_excerpts_dataset_bundle(
         ex.dataset_split = split_map.get(ex.id, "train")
         ex.dataset_version = dataset_version
 
+    # Ensure all excerpts have current v2.0 stylometric, linguistic & AI predictability features
+    # using a single fast batched spaCy pass ONLY for uncached/outdated rows, then persist to DB.
+    if include_linguistic_features and excerpts:
+        stale_excerpts = [ex for ex in excerpts if not is_current_feature_schema(ex.linguistic_features)]
+        if stale_excerpts:
+            batch_feats = extract_linguistic_features_batch([ex.excerpt_text for ex in stale_excerpts])
+            for ex, feats in zip(stale_excerpts, batch_feats):
+                ex.linguistic_features = feats
+
+    active_columns = FULL_DATASET_CSV_COLUMNS if include_linguistic_features else EXCERPT_CSV_COLUMNS
+
     combined_rows: List[Dict[str, Any]] = []
     by_length: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
     dup_rows: List[Dict[str, Any]] = []
     quality_rows: List[Dict[str, Any]] = []
     feature_rows: List[Dict[str, Any]] = []
+    excerpts_by_doc: Dict[int, List[ExtractedExcerpt]] = defaultdict(list)
 
     for ex in excerpts:
+        excerpts_by_doc[ex.document_file_id].append(ex)
         row = serialize_excerpt_to_csv_row(ex, anonymize=anonymize, dataset_version_override=dataset_version)
+        feats: Optional[Dict[str, Any]] = ex.linguistic_features if include_linguistic_features else None
+        if include_linguistic_features:
+            if not is_current_feature_schema(feats):
+                feats = extract_linguistic_features(ex.excerpt_text)
+                ex.linguistic_features = feats
+            flat_cols = flatten_stylometric_and_ai_columns(feats)
+            row = {**row, **flat_cols}
+            flat_feat = {
+                "sample_id": ex.sample_id,
+                "document_id": ex.document_file_id,
+                "document_title": row.get("document_title", ""),
+                "institution": row.get("institution", ""),
+                "publication_date": row.get("publication_date", ""),
+                "section_name": ex.section_name,
+                "target_word_count": ex.target_word_count,
+                "actual_word_count": ex.actual_word_count,
+                "authorship_label": ex.authorship_label,
+                "dataset_split": ex.dataset_split or "",
+                **flat_cols,
+                "pos_distribution_json": json.dumps(feats.get("pos_distribution", {})),
+                "dependency_distribution_json": json.dumps(feats.get("dependency_distribution", {})),
+                "top_bigrams_json": json.dumps((feats.get("ngram_distributions") or {}).get("top_bigrams", {})),
+                "top_trigrams_json": json.dumps((feats.get("ngram_distributions") or {}).get("top_trigrams", {})),
+                "extractor_library": (feats.get("extractor_metadata") or {}).get("library", ""),
+                "spacy_version": (feats.get("extractor_metadata") or {}).get("spacy_version", ""),
+                "spacy_model": (feats.get("extractor_metadata") or {}).get("model_name", ""),
+                "feature_schema_version": feats.get("feature_schema_version", FEATURE_SCHEMA_VERSION),
+            }
+            feature_rows.append(flat_feat)
+
         combined_rows.append(row)
         by_length[int(ex.target_word_count)].append(row)
         if ex.is_duplicate:
             dup_rows.append(row)
+        ai_info = (feats or {}).get("ai_predictability") or {}
         quality_rows.append(
             {
                 "sample_id": ex.sample_id,
@@ -785,70 +895,30 @@ def export_excerpts_dataset_bundle(
                 "language": ex.language,
                 "language_confidence": ex.language_confidence,
                 "quality_score": ex.quality_score,
+                "ai_predictability_score": ai_info.get("ai_predictability_score", ""),
+                "ai_predictability_band": ai_info.get("ai_predictability_band", ""),
                 "validation_status": ex.validation_status,
                 "contamination_flags": ";".join(ex.contamination_flags or []),
                 "rejection_reasons": ";".join(ex.rejection_reasons or []),
                 "dataset_split": ex.dataset_split or "",
             }
         )
-        if include_linguistic_features:
-            feats = ex.linguistic_features or extract_linguistic_features(ex.excerpt_text)
-            ex.linguistic_features = feats
-            flat_feat = {
-                "sample_id": ex.sample_id,
-                "document_id": ex.document_file_id,
-                "target_word_count": ex.target_word_count,
-                "actual_word_count": ex.actual_word_count,
-                "word_count": feats["word_count"],
-                "sentence_count": feats["sentence_count"],
-                "char_count": feats["char_count"],
-                "avg_sentence_length": feats["avg_sentence_length"],
-                "sentence_length_variance": feats["sentence_length_variance"],
-                "avg_word_length": feats["avg_word_length"],
-                "type_token_ratio": feats["type_token_ratio"],
-                "mattr": feats["mattr"],
-                "guiraud_r": feats["lexical_diversity"]["guiraud_r"],
-                "yules_k": feats["lexical_diversity"]["yules_k"],
-                "punctuation_per_100_words": feats["punctuation_frequency"]["per_100_words"],
-                "punctuation_entropy": feats["punctuation_entropy"],
-                "vocab_size": feats["vocabulary_richness"]["vocab_size"],
-                "honores_r": feats["vocabulary_richness"]["honores_r"],
-                "hapax_count": feats["hapax_legomena"]["count"],
-                "hapax_ratio": feats["hapax_legomena"]["ratio"],
-                "subordinators_per_sentence": feats["syntactic_complexity"]["subordinators_per_sentence"],
-                "mean_dependency_distance": feats["syntactic_complexity"]["mean_dependency_distance"],
-                "burstiness_index": feats["sentence_length_burstiness"]["burstiness_index"],
-                "burstiness_cv": feats["sentence_length_burstiness"]["coefficient_of_variation"],
-                "flesch_reading_ease": feats["readability_scores"]["flesch_reading_ease"],
-                "flesch_kincaid_grade": feats["readability_scores"]["flesch_kincaid_grade"],
-                "automated_readability_index": feats["readability_scores"]["automated_readability_index"],
-                "gunning_fog": feats["readability_scores"]["gunning_fog"],
-                "function_word_ratio": feats["function_word_frequency"]["ratio"],
-                "pos_distribution_json": json.dumps(feats["pos_distribution"]),
-                "dependency_distribution_json": json.dumps(feats["dependency_distribution"]),
-                "top_bigrams_json": json.dumps(feats["ngram_distributions"]["top_bigrams"]),
-                "top_trigrams_json": json.dumps(feats["ngram_distributions"]["top_trigrams"]),
-                "extractor_library": feats["extractor_metadata"].get("library", ""),
-                "spacy_version": feats["extractor_metadata"].get("spacy_version", ""),
-                "spacy_model": feats["extractor_metadata"].get("model_name", ""),
-            }
-            feature_rows.append(flat_feat)
 
     # Write per-length CSVs (always create the 4 standard files + any custom lengths)
     written_files: List[str] = []
     standard_lengths = {100, 250, 500, 1000} | set(by_length.keys())
     for length in sorted(standard_lengths):
         p = hc_dir / f"{length}_words.csv"
-        _write_csv_utf8(p, EXCERPT_CSV_COLUMNS, by_length.get(length, []))
+        _write_csv_utf8(p, active_columns, by_length.get(length, []))
         written_files.append(str(p.relative_to(export_dir)))
 
     # Write combined CSV, JSONL, Parquet
     comb_csv = hc_dir / "combined_dataset.csv"
     comb_jsonl = hc_dir / "combined_dataset.jsonl"
     comb_parquet = hc_dir / "combined_dataset.parquet"
-    _write_csv_utf8(comb_csv, EXCERPT_CSV_COLUMNS, combined_rows)
+    _write_csv_utf8(comb_csv, active_columns, combined_rows)
     _write_jsonl_utf8(comb_jsonl, combined_rows)
-    parquet_ok = _write_parquet(comb_parquet, EXCERPT_CSV_COLUMNS, combined_rows)
+    parquet_ok = _write_parquet(comb_parquet, active_columns, combined_rows)
     written_files.extend(["human_candidates/combined_dataset.csv", "human_candidates/combined_dataset.jsonl"])
     if parquet_ok:
         written_files.append("human_candidates/combined_dataset.parquet")
@@ -873,14 +943,78 @@ def export_excerpts_dataset_bundle(
             groups[sanitize_path_segment(val) or "unknown"].append(r)
         for gname, grows in groups.items():
             gp = grp_dir / f"{gname}.csv"
-            _write_csv_utf8(gp, EXCERPT_CSV_COLUMNS, grows)
+            _write_csv_utf8(gp, active_columns, grows)
             written_files.append(str(gp.relative_to(export_dir)))
 
-    # Optional linguistic features export (linked via sample_id)
+    # Dedicated linguistic features matrix & Per-Document (1-row-per-file) Stylometrics + AI Summary CSV
+    doc_summary_rows: List[Dict[str, Any]] = []
     if include_linguistic_features and feature_rows:
         feat_csv = hc_dir / "linguistic_features.csv"
         _write_csv_utf8(feat_csv, list(feature_rows[0].keys()), feature_rows)
         written_files.append("human_candidates/linguistic_features.csv")
+
+        # Build 1-row-per-document summary combining each file's extracted prose
+        doc_ids_ordered = sorted(excerpts_by_doc.keys())
+        doc_combined_texts: List[str] = []
+        for did in doc_ids_ordered:
+            doc_exs = sorted(excerpts_by_doc[did], key=lambda e: (e.start_word_offset, e.target_word_count))
+            # Avoid duplicating nested text if present; prefer unique non-nested passages
+            non_nested = [e for e in doc_exs if not e.is_nested] or doc_exs
+            doc_combined_texts.append("\n\n".join(e.excerpt_text for e in non_nested if e.excerpt_text))
+
+        doc_feats_batch = extract_linguistic_features_batch(doc_combined_texts)
+        for did, doc_feats in zip(doc_ids_ordered, doc_feats_batch):
+            doc_exs = excerpts_by_doc[did]
+            rep_ex = doc_exs[0]
+            base_row = serialize_excerpt_to_csv_row(rep_ex, anonymize=anonymize, dataset_version_override=dataset_version)
+            df_obj = rep_ex.document_file
+            ex_ai_scores = [
+                float(((e.linguistic_features or {}).get("ai_predictability") or {}).get("ai_predictability_score", 0.0))
+                for e in doc_exs
+                if isinstance(e.linguistic_features, dict) and isinstance(e.linguistic_features.get("ai_predictability"), dict)
+            ]
+            mean_ai = round(sum(ex_ai_scores) / len(ex_ai_scores), 4) if ex_ai_scores else doc_feats["ai_predictability"]["ai_predictability_score"]
+            min_ai = round(min(ex_ai_scores), 4) if ex_ai_scores else mean_ai
+            max_ai = round(max(ex_ai_scores), 4) if ex_ai_scores else mean_ai
+            mean_q = round(sum(float(e.quality_score or 0.0) for e in doc_exs) / len(doc_exs), 4)
+            doc_summary_rows.append(
+                {
+                    "document_id": did,
+                    "document_filename": df_obj.original_filename if df_obj else "",
+                    "document_title": base_row["document_title"],
+                    "author": base_row["author"],
+                    "institution": base_row["institution"],
+                    "country": base_row["country"],
+                    "faculty": base_row["faculty"],
+                    "department": base_row["department"],
+                    "academic_discipline": base_row["academic_discipline"],
+                    "document_type": base_row["document_type"],
+                    "publication_date": base_row["publication_date"],
+                    "accession_date": base_row["accession_date"],
+                    "availability_date": base_row["availability_date"],
+                    "date_precision": base_row["date_precision"],
+                    "repository_url": base_row["repository_url"],
+                    "submission_url": base_row["submission_url"],
+                    "source_file_url": base_row["source_file_url"],
+                    "source_file_sha256": base_row["source_file_sha256"],
+                    "detected_format": df_obj.detected_format if df_obj and df_obj.detected_format else "",
+                    "page_count": df_obj.page_count if df_obj and df_obj.page_count is not None else "",
+                    "eligible_body_word_count": df_obj.word_count if df_obj and df_obj.word_count is not None else "",
+                    "excerpts_count": len(doc_exs),
+                    "total_excerpt_words": sum(int(e.actual_word_count or 0) for e in doc_exs),
+                    "mean_quality_score": mean_q,
+                    "language": rep_ex.language,
+                    "authorship_label": rep_ex.authorship_label,
+                    "dataset_split": rep_ex.dataset_split or "",
+                    "doc_mean_ai_predictability_score": mean_ai,
+                    "doc_min_ai_predictability_score": min_ai,
+                    "doc_max_ai_predictability_score": max_ai,
+                    **flatten_stylometric_and_ai_columns(doc_feats),
+                }
+            )
+        doc_sum_csv = hc_dir / "document_level_stylometrics_ai.csv"
+        _write_csv_utf8(doc_sum_csv, DOCUMENT_SUMMARY_CSV_COLUMNS, doc_summary_rows)
+        written_files.append("human_candidates/document_level_stylometrics_ai.csv")
 
     # Reports
     rej_rows = [
@@ -901,8 +1035,8 @@ def export_excerpts_dataset_bundle(
         rep_dir / "quality_report.csv",
         [
             "sample_id", "document_id", "target_word_count", "actual_word_count", "section_name",
-            "language", "language_confidence", "quality_score", "validation_status",
-            "contamination_flags", "rejection_reasons", "dataset_split",
+            "language", "language_confidence", "quality_score", "ai_predictability_score", "ai_predictability_band",
+            "validation_status", "contamination_flags", "rejection_reasons", "dataset_split",
         ],
         quality_rows,
     )

@@ -140,24 +140,33 @@ export const DashboardPage: React.FC = () => {
     }
   };
 
-  const handleDownloadExcerptsCsv = async (repoIds: number[] | null, key: string, nameTag: string) => {
+  const handleDownloadExcerptsCsv = async (
+    repoIds: number[] | null,
+    key: string,
+    nameTag: string,
+    exportFormat: 'csv' | 'document_summary_csv' = 'csv'
+  ) => {
     setError(null);
     setDownloadingCsvKey(key);
     try {
-      await apiDownloadBlob('/api/excerpts/export', `${nameTag}_thesis_excerpts.csv`, {
+      const suffix =
+        exportFormat === 'document_summary_csv'
+          ? 'per_document_stylometrics_ai.csv'
+          : 'thesis_excerpts_stylometrics_ai.csv';
+      await apiDownloadBlob('/api/excerpts/export', `${nameTag}_${suffix}`, {
         method: 'POST',
         body: JSON.stringify({
-          format: 'csv',
+          format: exportFormat,
           dataset_name: nameTag,
           repository_ids: repoIds && repoIds.length > 0 ? repoIds : null,
           auto_extract_missing: true,
           validation_status: 'accepted',
-          include_linguistic_features: false,
+          include_linguistic_features: true,
         }),
       });
       await load();
     } catch (err: any) {
-      setError(err.message || 'Failed to export thesis excerpts CSV.');
+      setError(err.message || 'Failed to export stylometric & AI predictability CSV.');
     } finally {
       setDownloadingCsvKey(null);
     }
@@ -294,10 +303,10 @@ export const DashboardPage: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Scanned Repositories — Bulk Thesis Excerpts (CSV) & Document Downloads
+                Scanned Repositories — Stylometric, Linguistic & AI Predictability CSV Downloads
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Check one, several, or all repositories to download all extracted thesis excerpts in a single 46-column CSV (automatically extracting any unextracted documents) or download the original PDF/DOCX files as a ZIP.
+                Check one, several, or all repositories to export the complete 96-column dataset CSV (metadata, verbatim excerpts, 19 stylometric metrics, 19 linguistic/POS/readability metrics, and 12 AI predictability scores), a 1-row-per-file Document Summary CSV, or raw PDF/DOCX files as a ZIP.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -308,11 +317,12 @@ export const DashboardPage: React.FC = () => {
                   handleDownloadExcerptsCsv(
                     Array.from(selectedRepoIds),
                     'selected_csv',
-                    `selected_${selectedRepoIds.size}_repos`
+                    `selected_${selectedRepoIds.size}_repos`,
+                    'csv'
                   )
                 }
                 className="btn-primary py-1.5 text-xs"
-                title="Download all extracted thesis excerpts for checked repositories in CSV"
+                title="Download 96-column CSV with excerpts, stylometrics, linguistics & AI predictability scores for checked repositories"
               >
                 {downloadingCsvKey === 'selected_csv' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -321,7 +331,7 @@ export const DashboardPage: React.FC = () => {
                 )}
                 {downloadingCsvKey === 'selected_csv'
                   ? 'Building CSV...'
-                  : `Selected Excerpts CSV (${selectedRepoIds.size} repos · ${selectedExcerptsCount.toLocaleString()})`}
+                  : `Selected Excerpts + AI CSV (${selectedRepoIds.size} repos · ${selectedExcerptsCount.toLocaleString()})`}
               </button>
               <button
                 type="button"
@@ -329,9 +339,9 @@ export const DashboardPage: React.FC = () => {
                   (totalExcerptsAcrossRepos === 0 && totalFilesAcrossRepos === 0) ||
                   downloadingCsvKey !== null
                 }
-                onClick={() => handleDownloadExcerptsCsv(null, 'all_csv', 'all_repositories')}
+                onClick={() => handleDownloadExcerptsCsv(null, 'all_csv', 'all_repositories', 'csv')}
                 className="btn-secondary py-1.5 text-xs"
-                title="Download extracted thesis excerpts from ALL repositories in a single CSV"
+                title="Download 96-column CSV with excerpts, stylometrics, linguistics & AI predictability scores from ALL repositories"
               >
                 {downloadingCsvKey === 'all_csv' ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -340,7 +350,35 @@ export const DashboardPage: React.FC = () => {
                 )}
                 {downloadingCsvKey === 'all_csv'
                   ? 'Building All CSV...'
-                  : `All Repositories Excerpts CSV (${totalExcerptsAcrossRepos.toLocaleString()})`}
+                  : `All Excerpts + AI CSV (${totalExcerptsAcrossRepos.toLocaleString()})`}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  (totalExcerptsAcrossRepos === 0 && totalFilesAcrossRepos === 0) ||
+                  downloadingCsvKey !== null
+                }
+                onClick={() =>
+                  handleDownloadExcerptsCsv(
+                    selectedRepoIds.size > 0 ? Array.from(selectedRepoIds) : null,
+                    'doc_summary_csv',
+                    selectedRepoIds.size > 0 ? `selected_${selectedRepoIds.size}_repos` : 'all_repositories',
+                    'document_summary_csv'
+                  )
+                }
+                className="btn-secondary py-1.5 text-xs"
+                title="Download 1-row-per-file CSV with per-document stylometric, linguistic & AI predictability scores"
+              >
+                {downloadingCsvKey === 'doc_summary_csv' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Activity className="h-3.5 w-3.5" />
+                )}
+                {downloadingCsvKey === 'doc_summary_csv'
+                  ? 'Scoring Files...'
+                  : selectedRepoIds.size > 0
+                  ? `Selected Per-File AI CSV`
+                  : `All Per-File AI CSV`}
               </button>
               <button
                 type="button"
@@ -448,18 +486,40 @@ export const DashboardPage: React.FC = () => {
                               handleDownloadExcerptsCsv(
                                 [repo.id],
                                 `repo_${repo.id}`,
-                                repo.name.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 40)
+                                repo.name.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 40),
+                                'csv'
                               )
                             }
                             className="btn-primary py-1 text-xs"
-                            title="Download all extracted thesis excerpts from this repository as CSV"
+                            title="Download 96-column CSV with excerpts, stylometrics, linguistics & AI predictability scores for this repository"
                           >
                             {isBusyCsv ? (
                               <Loader2 className="h-3.5 w-3.5 animate-spin" />
                             ) : (
                               <FileCheck2 className="h-3.5 w-3.5" />
                             )}
-                            {isBusyCsv ? 'CSV...' : `Excerpts CSV (${exCount})`}
+                            {isBusyCsv ? 'CSV...' : `Excerpts + AI CSV (${exCount})`}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={(exCount === 0 && dlCount === 0) || downloadingCsvKey === `repo_doc_${repo.id}`}
+                            onClick={() =>
+                              handleDownloadExcerptsCsv(
+                                [repo.id],
+                                `repo_doc_${repo.id}`,
+                                repo.name.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 40),
+                                'document_summary_csv'
+                              )
+                            }
+                            className="btn-secondary py-1 text-xs"
+                            title="Download 1-row-per-file stylometric, linguistic & AI predictability CSV for this repository"
+                          >
+                            {downloadingCsvKey === `repo_doc_${repo.id}` ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Activity className="h-3.5 w-3.5" />
+                            )}
+                            {downloadingCsvKey === `repo_doc_${repo.id}` ? 'Scoring...' : 'Per-File CSV'}
                           </button>
                           <button
                             type="button"

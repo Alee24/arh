@@ -26,7 +26,9 @@ from backend.app.models.models import (
 )
 from backend.app.services.content_exclusion import apply_content_exclusion
 from backend.app.services.corpus_pipeline import (
+    DOCUMENT_SUMMARY_CSV_COLUMNS,
     EXCERPT_CSV_COLUMNS,
+    FULL_DATASET_CSV_COLUMNS,
     assign_leak_free_excerpt_splits,
     cleanup_abandoned_temp_files,
     export_excerpts_dataset_bundle,
@@ -569,6 +571,7 @@ def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout
         assert (exp_dir / "human_candidates" / "combined_dataset.csv").is_file()
         assert (exp_dir / "human_candidates" / "combined_dataset.jsonl").is_file()
         assert (exp_dir / "human_candidates" / "linguistic_features.csv").is_file()
+        assert (exp_dir / "human_candidates" / "document_level_stylometrics_ai.csv").is_file()
         assert (exp_dir / "manifests" / "dataset_manifest.json").is_file()
         assert (exp_dir / "manifests" / "collection_methodology.json").is_file()
         assert (exp_dir / "manifests" / "processing_configuration.json").is_file()
@@ -578,13 +581,31 @@ def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout
         assert (exp_dir / "reports" / "quality_report.csv").is_file()
         assert not (exp_dir / "original_documents").exists()
 
-        # Verify exact 46-column CSV header & anonymization
+        # Verify exact 96-column master CSV header (46 core + 50 stylometric/linguistic/AI) & anonymization
         with (exp_dir / "human_candidates" / "combined_dataset.csv").open("r", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
-            assert reader.fieldnames == EXCERPT_CSV_COLUMNS
+            assert reader.fieldnames == FULL_DATASET_CSV_COLUMNS
+            assert len(reader.fieldnames) == 96
             rows = list(reader)
             assert len(rows) == len(created_excerpts)
             assert all(r["author"] == "[ANONYMIZED]" for r in rows)
+            for r in rows:
+                assert float(r["stylo_mattr"]) > 0.0
+                assert float(r["ling_flesch_kincaid_grade"]) != 0.0
+                ai_s = float(r["ai_predictability_score"])
+                assert 0.0 <= ai_s <= 1.0
+                assert r["ai_predictability_band"] != ""
+
+        # Verify Per-Document (1-row-per-file) Stylometrics & AI Predictability CSV
+        with (exp_dir / "human_candidates" / "document_level_stylometrics_ai.csv").open("r", encoding="utf-8") as fh:
+            dreader = csv.DictReader(fh)
+            assert dreader.fieldnames == DOCUMENT_SUMMARY_CSV_COLUMNS
+            drows = list(dreader)
+            assert len(drows) == 4  # 4 unique documents created above
+            for dr in drows:
+                assert int(dr["excerpts_count"]) == 2
+                assert 0.0 <= float(dr["ai_predictability_score"]) <= 1.0
+                assert 0.0 <= float(dr["doc_mean_ai_predictability_score"]) <= 1.0
 
         # Verify abandoned temp file cleanup
         abandoned_dir = tmp_path / ".arh_temp"
@@ -596,3 +617,33 @@ def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout
         assert not stale_f.exists()
     finally:
         db.close()
+
+
+def test_ai_predictability_separates_varied_human_prose_from_metronomic_llm_prose():
+    human_varied = (
+        "Rain fell hard in Eldoret. Nobody expected the borehole pump to seize before noon, "
+        "yet three farmers from Soy ward reported dry troughs by Tuesday morning (see field log 14b; "
+        "county technicians arrived two days later with rusted gaskets and a borrowed wrench). "
+        "Why did shallow hand-dug wells outlast motorized schemes? Local hydrologists point to siltation. "
+        "Over seventeen dry seasons between 1998 and 2015, unlined earthen pans silted up at roughly "
+        "nine centimeters per annum, forcing pastoralist households to walk eight kilometers south toward "
+        "Nzoia tributaries whenever short rains failed abruptly. Interviews with elders—conducted under "
+        "acacia shade near Chepkoilel—contradicted official ministry bulletins claiming ninety percent coverage."
+    )
+    llm_metronomic = (
+        "Furthermore, it is important to note that this comprehensive study delves into the multifaceted "
+        "tapestry of regional water management systems. Moreover, it is worth noting that sustainable "
+        "infrastructure plays a pivotal role in fostering resilient agricultural communities across diverse "
+        "landscapes. Additionally, these nuanced findings underscore the paramount importance of holistic "
+        "governance frameworks in streamlining resource allocation. Consequently, leveraging robust policy "
+        "interventions serves as a testament to transformative institutional synergy within modern water "
+        "management. Furthermore, it is important to note that meticulous planning plays a crucial role in "
+        "addressing intricate operational challenges. Ultimately, in conclusion, this comprehensive framework "
+        "sheds light on pivotal opportunities to foster unprecedented progress across regional communities."
+    )
+    f_human = extract_linguistic_features(human_varied)
+    f_llm = extract_linguistic_features(llm_metronomic)
+    ai_h = f_human["ai_predictability"]["ai_predictability_score"]
+    ai_l = f_llm["ai_predictability"]["ai_predictability_score"]
+    assert ai_l > ai_h + 0.15, f"Expected LLM-style text ({ai_l}) to score clearly higher than varied human text ({ai_h})"
+    assert f_llm["ai_predictability"]["discourse_marker_per_1k"] > f_human["ai_predictability"]["discourse_marker_per_1k"]

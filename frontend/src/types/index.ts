@@ -214,6 +214,12 @@ export interface ExtractedExcerptRow {
   dataset_version: string;
   dataset_split: string;
   has_linguistic_features: boolean;
+  ai_predictability_score?: number | null;
+  ai_predictability_pct?: number | null;
+  ai_predictability_band?: string | null;
+  stylo_mattr?: number | null;
+  ling_burstiness_index?: number | null;
+  ling_flesch_reading_ease?: number | null;
   linguistic_features?: Record<string, any> | null;
   revisions?: {
     id: number;
