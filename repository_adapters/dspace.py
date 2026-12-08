@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -383,7 +384,7 @@ class DSpace78Adapter(BaseRepositoryAdapter):
             scope_id = col_id or comm_id
             page = 0
             while True:
-                params: Dict[str, Any] = {"dsoType": "ITEM", "size": 50, "page": page}
+                params: Dict[str, Any] = {"dsoType": "ITEM", "size": 100, "page": page}
                 if scope_id:
                     params["scope"] = scope_id
                 if since_iso:
@@ -398,25 +399,36 @@ class DSpace78Adapter(BaseRepositoryAdapter):
                 objects = (sr.get("_embedded") or {}).get("objects") or []
                 if not objects:
                     break
+
+                page_items: List[Dict[str, Any]] = []
                 for obj in objects:
                     idx_obj = (obj.get("_embedded") or {}).get("indexableObject") or obj
                     uid = str(idx_obj.get("uuid") or idx_obj.get("id") or "")
                     if not uid or uid in seen_items:
                         continue
                     seen_items.add(uid)
-                    sub = self._parse_item(idx_obj, comm_id, col_id)
-                    if on_progress:
-                        on_progress(sub.title)
-                    yield sub
-                    yielded += 1
-                    if max_items and yielded >= max_items:
-                        return
+                    page_items.append(idx_obj)
+                    if max_items and (yielded + len(page_items)) >= max_items:
+                        break
+
+                # Resolve bundles/bitstreams concurrently across the entire page (~8x faster!)
+                if page_items:
+                    with ThreadPoolExecutor(max_workers=min(8, len(page_items))) as pool:
+                        parsed_subs = list(pool.map(lambda item: self._parse_item(item, comm_id, col_id), page_items))
+                    for sub in parsed_subs:
+                        if on_progress:
+                            on_progress(sub.title)
+                        yield sub
+                        yielded += 1
+                        if max_items and yielded >= max_items:
+                            return
+
                 page_info = sr.get("page") or {}
                 total_pages = page_info.get("totalPages")
                 if total_pages is not None:
                     if page + 1 >= int(total_pages):
                         break
-                elif len(objects) < 50:
+                elif len(objects) < 20:
                     break
                 page += 1
 
@@ -858,28 +870,28 @@ class DSpace56Adapter(BaseRepositoryAdapter):
         if collection_external_ids:
             for cid in collection_external_ids:
                 h = cid.replace("comm:", "")
-                targets.append((None, cid, f"{base}/handle/{h}/browse?type=dateissued&rpp=20&order=DESC"))
+                targets.append((None, cid, f"{base}/handle/{h}/browse?type=dateissued&rpp=100&order=DESC"))
         elif community_external_ids:
             for comm_h in community_external_ids:
-                targets.append((comm_h, comm_h, f"{base}/handle/{comm_h}/browse?type=dateissued&rpp=20&order=DESC"))
+                targets.append((comm_h, comm_h, f"{base}/handle/{comm_h}/browse?type=dateissued&rpp=100&order=DESC"))
         else:
             m_handle = re.search(r"/handle/([^/?#]+/[^/?#]+)", self.detection.entry_url)
             if m_handle:
                 h = m_handle.group(1)
-                targets.append((None, h, f"{base}/handle/{h}/browse?type=dateissued&rpp=20&order=DESC"))
+                targets.append((None, h, f"{base}/handle/{h}/browse?type=dateissued&rpp=100&order=DESC"))
             else:
-                targets.append((None, "repository", f"{base}/browse?type=dateissued&rpp=20&order=DESC"))
+                targets.append((None, "repository", f"{base}/browse?type=dateissued&rpp=100&order=DESC"))
 
         yielded = 0
         seen_item_handles: Set[str] = set()
-        limit_items = max_items or 200
+        limit_items = max_items  # None = unlimited full repository harvest
 
         for comm_ext, coll_ext, start_url in targets:
             page_url: Optional[str] = start_url
             pages_walked = 0
             visited_pages: Set[str] = set()
 
-            while page_url and pages_walked < 25:
+            while page_url and pages_walked < 5000:
                 if page_url in visited_pages:
                     break
                 visited_pages.add(page_url)
@@ -905,7 +917,7 @@ class DSpace56Adapter(BaseRepositoryAdapter):
                             on_progress(sub.title)
                         yield sub
                         yielded += 1
-                        if yielded >= limit_items:
+                        if limit_items and yielded >= limit_items:
                             return
                     break
 
@@ -925,22 +937,29 @@ class DSpace56Adapter(BaseRepositoryAdapter):
                         continue
                     seen_item_handles.add(h)
                     item_urls.append(urljoin(base + "/", href.split("?")[0]))
+                    if limit_items and (yielded + len(item_urls)) >= limit_items:
+                        break
 
-                for item_u in item_urls:
+                def _fetch_html_item(item_u: str) -> Optional[DiscoveredSubmission]:
                     try:
                         ir = self.client.get(item_u, timeout=20)
                         if ir.status_code != 200:
-                            continue
-                        sub = self._parse_html_item_page(item_u, ir.text, comm_ext, coll_ext)
-                        if sub:
-                            if on_progress:
-                                on_progress(sub.title)
-                            yield sub
-                            yielded += 1
-                            if yielded >= limit_items:
-                                return
+                            return None
+                        return self._parse_html_item_page(item_u, ir.text, comm_ext, coll_ext)
                     except Exception as exc:
                         logger.debug("Skipping DSpace HTML item %s: %s", item_u, exc)
+                        return None
+
+                if item_urls:
+                    with ThreadPoolExecutor(max_workers=min(8, len(item_urls))) as pool:
+                        for sub in pool.map(_fetch_html_item, item_urls):
+                            if sub:
+                                if on_progress:
+                                    on_progress(sub.title)
+                                yield sub
+                                yielded += 1
+                                if limit_items and yielded >= limit_items:
+                                    return
 
                 # Pagination: find Next link
                 next_a = soup.select_one("a.next-page-link[href], a[rel='next'][href]")
@@ -1036,7 +1055,7 @@ class DSpace56Adapter(BaseRepositoryAdapter):
         seen: Set[str] = set()
         for comm_id, col_id in target_collections:
             offset = 0
-            limit = 50
+            limit = 100
             while True:
                 items = self._get_json(
                     f"{self.api_base}/collections/{col_id}/items",

@@ -383,13 +383,16 @@ def discover_repository_full(
     max_items: Optional[int] = None,
     force_refresh_hierarchy: bool = False,
     allow_private: Optional[bool] = None,
+    rate_limit_rps: Optional[float] = None,
     on_progress: Optional[Callable[[str, int], None]] = None,
+    on_submission_persisted: Optional[Callable[[AcademicSubmission], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
     """Run hierarchy + submission discovery for a registered repository and persist to DB."""
     detection = _detection_from_repo(repo)
+    effective_rps = float(rate_limit_rps or repo.rate_limit_rps or 6.0)
     with SafeHttpClient(
-        rate_limit_rps=repo.rate_limit_rps,
+        rate_limit_rps=effective_rps,
         respect_robots_txt=repo.respect_robots_txt,
         allow_private=allow_private,
     ) as client:
@@ -426,10 +429,13 @@ def discover_repository_full(
         discovered_count = 0
         updated_count = 0
         for dsub in direct_subs:
-            _, changed = upsert_submission(db, repo, dsub, comm_by_ext, coll_by_ext)
+            sub_obj, changed = upsert_submission(db, repo, dsub, comm_by_ext, coll_by_ext)
             discovered_count += 1
             if changed:
                 updated_count += 1
+            if on_submission_persisted:
+                db.commit()
+                on_submission_persisted(sub_obj)
 
         if not direct_subs:
             for dsub in adapter.iter_submissions(
@@ -440,13 +446,16 @@ def discover_repository_full(
             ):
                 if should_stop and should_stop():
                     break
-                _, changed = upsert_submission(db, repo, dsub, comm_by_ext, coll_by_ext)
+                sub_obj, changed = upsert_submission(db, repo, dsub, comm_by_ext, coll_by_ext)
                 discovered_count += 1
                 if changed:
                     updated_count += 1
+                if on_submission_persisted:
+                    db.commit()
+                    on_submission_persisted(sub_obj)
                 if on_progress:
                     on_progress(dsub.title, discovered_count)
-                if discovered_count == 1 or discovered_count % 5 == 0:
+                if not on_submission_persisted and (discovered_count == 1 or discovered_count % 10 == 0):
                     db.commit()
 
         now_iso = datetime.now(timezone.utc).isoformat()

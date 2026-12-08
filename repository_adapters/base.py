@@ -288,18 +288,24 @@ class HierarchyDiscoveryResult:
 
 
 class RateLimiter:
-    def __init__(self, rps: float = 0.5) -> None:
+    def __init__(self, rps: float = 6.0) -> None:
         self.min_interval = 1.0 / max(rps, 0.05)
         self._lock = threading.Lock()
-        self._last_time = 0.0
+        self._next_allowed = 0.0
 
     def wait(self) -> None:
+        # Reserve the next slot inside the lock, then sleep OUTSIDE the lock so concurrent
+        # worker threads never serialize behind another thread's sleep!
         with self._lock:
             now = time.monotonic()
-            elapsed = now - self._last_time
-            if elapsed < self.min_interval:
-                time.sleep(self.min_interval - elapsed)
-            self._last_time = time.monotonic()
+            if now < self._next_allowed:
+                sleep_for = self._next_allowed - now
+                self._next_allowed += self.min_interval
+            else:
+                sleep_for = 0.0
+                self._next_allowed = now + self.min_interval
+        if sleep_for > 0:
+            time.sleep(sleep_for)
 
 
 class RobotsCache:
@@ -361,7 +367,7 @@ class SafeHttpClient:
     def __init__(
         self,
         *,
-        rate_limit_rps: float = 0.5,
+        rate_limit_rps: float = 6.0,
         timeout: Optional[int] = None,
         user_agent: Optional[str] = None,
         respect_robots_txt: bool = True,
@@ -382,9 +388,11 @@ class SafeHttpClient:
             "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
         }
+        self._pool_limits = httpx.Limits(max_connections=64, max_keepalive_connections=32)
         self._client = httpx.Client(
             headers=self._headers,
             timeout=httpx.Timeout(self.timeout),
+            limits=self._pool_limits,
             follow_redirects=False,
             verify=self.verify_ssl,
         )
@@ -395,6 +403,7 @@ class SafeHttpClient:
             self._insecure_client = httpx.Client(
                 headers=self._headers,
                 timeout=httpx.Timeout(self.timeout),
+                limits=self._pool_limits,
                 follow_redirects=False,
                 verify=False,
             )

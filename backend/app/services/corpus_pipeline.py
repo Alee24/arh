@@ -419,7 +419,10 @@ def process_local_file_for_excerpts(
         simhash_max_d = int(cfg.get("simhash_max_distance", 5))
         minhash_thr = float(cfg.get("minhash_jaccard_threshold", 0.78))
 
-        for cand in outcome.excerpts:
+        # Compute stylometric, linguistic & AI predictability features in ONE batched spaCy pass per document
+        batch_ling_feats = extract_linguistic_features_batch([c.excerpt_text for c in outcome.excerpts]) if outcome.excerpts else []
+
+        for cand, ling_feats in zip(outcome.excerpts, batch_ling_feats):
             qres = evaluate_excerpt_quality(
                 cand.excerpt_text,
                 ocr_used=parsed.ocr_used,
@@ -455,7 +458,6 @@ def process_local_file_for_excerpts(
                 rejected_count += 1
 
             sample_id = f"ARH-{uuid.uuid4().hex[:12].upper()}"
-            ling_feats = extract_linguistic_features(cand.excerpt_text)
             ex_row = ExtractedExcerpt(
                 sample_id=sample_id,
                 document_file_id=doc_file.id,

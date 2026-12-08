@@ -542,7 +542,7 @@ def delete_repository(
 def run_repository_discovery(
     repo_id: int,
     incremental: bool = False,
-    max_items: int = 200,
+    max_items: Optional[int] = None,
     request: Request = None,
     user: User = Depends(require_roles("admin", "researcher")),
     db: Session = Depends(get_db),

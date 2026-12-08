@@ -52,8 +52,8 @@ class Settings(BaseSettings):
         default="AcademicRepositoryHarvester/1.0 (+https://research.local/arh-bot)",
         alias="ARH_USER_AGENT",
     )
-    default_concurrency: int = Field(default=2, alias="ARH_DEFAULT_CONCURRENCY")
-    default_rate_limit_rps: float = Field(default=0.5, alias="ARH_DEFAULT_RATE_LIMIT_RPS")
+    default_concurrency: int = Field(default=8, alias="ARH_DEFAULT_CONCURRENCY")
+    default_rate_limit_rps: float = Field(default=6.0, alias="ARH_DEFAULT_RATE_LIMIT_RPS")
     request_timeout_seconds: int = Field(default=45, alias="ARH_REQUEST_TIMEOUT_SECONDS")
     download_timeout_seconds: int = Field(default=300, alias="ARH_DOWNLOAD_TIMEOUT_SECONDS")
     max_retries: int = Field(default=4, alias="ARH_MAX_RETRIES")

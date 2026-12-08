@@ -247,7 +247,7 @@ class CustomWebAdapter(BaseRepositoryAdapter):
         visited_sitemaps: Set[str] = set()
         queue = deque(candidates)
 
-        while queue and len(urls) < 500:
+        while queue and len(urls) < 50000:
             sm_url = queue.popleft()
             if sm_url in visited_sitemaps:
                 continue
@@ -264,7 +264,7 @@ class CustomWebAdapter(BaseRepositoryAdapter):
                             queue.append(val)
                         else:
                             urls.append(val)
-                            if len(urls) >= 500:
+                            if len(urls) >= 50000:
                                 break
             except Exception:
                 continue
@@ -353,7 +353,7 @@ class CustomWebAdapter(BaseRepositoryAdapter):
                 queue.append((self.detection.entry_url, seed, 0))
 
         yielded = 0
-        max_pages = max((max_items or 100) * 3, 60)
+        max_pages = max(max_items * 4, 200) if max_items else 5000
         pages_fetched = 0
 
         while queue and pages_fetched < max_pages:
@@ -392,7 +392,7 @@ class CustomWebAdapter(BaseRepositoryAdapter):
                 if max_items and yielded >= max_items:
                     return
 
-            if depth >= 2:
+            if depth >= 4:
                 continue
 
             soup = BeautifulSoup(html, "lxml")

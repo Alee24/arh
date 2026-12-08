@@ -65,7 +65,7 @@ services:
     image: arh-backend:latest
     container_name: arh-worker
     restart: unless-stopped
-    command: ["celery", "-A", "workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=4"]
+    command: ["celery", "-A", "workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=6"]
     env_file:
       - .env
     environment:

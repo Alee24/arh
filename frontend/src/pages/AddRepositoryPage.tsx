@@ -72,14 +72,14 @@ export const AddRepositoryPage: React.FC = () => {
   const [repoName, setRepoName] = useState('');
   const [institutionName, setInstitutionName] = useState('');
   const [outputDir, setOutputDir] = useState('');
-  const [concurrency, setConcurrency] = useState(2);
-  const [rateLimitRps, setRateLimitRps] = useState(0.5);
+  const [concurrency, setConcurrency] = useState(8);
+  const [rateLimitRps, setRateLimitRps] = useState(6.0);
   const [respectRobots, setRespectRobots] = useState(true);
   const [includeSupplementary, setIncludeSupplementary] = useState(false);
   const [excludeIncompatibleLicenses, setExcludeIncompatibleLicenses] = useState(false);
   const [allowedFormats, setAllowedFormats] = useState<string[]>(['pdf', 'docx']);
   const [scheduleCron, setScheduleCron] = useState('');
-  const [maxItems, setMaxItems] = useState<string>('50');
+  const [maxItems, setMaxItems] = useState<string>('');
 
   // Section 3 & 18: Operating Mode & Excerpt Extraction Config (Mode A is Default!)
   const [operatingMode, setOperatingMode] = useState<'excerpt_only' | 'full_download' | 'combined'>('excerpt_only');
@@ -767,15 +767,18 @@ export const AddRepositoryPage: React.FC = () => {
                 </label>
               </div>
               {(() => {
-                const targetDocs = Math.max(1, parseInt(maxItems || '50', 10) || 50);
-                const effDocs = Math.max(1, Math.round(targetDocs * 0.85));
+                const isUnlimited = !maxItems.trim();
+                const targetDocs = isUnlimited ? 0 : Math.max(1, parseInt(maxItems, 10) || 500);
+                const effDocs = isUnlimited ? 0 : Math.max(1, Math.round(targetDocs * 0.85));
                 const customLens = customLengthsText.split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => !Number.isNaN(n) && n >= 20);
                 const lens = Array.from(new Set([...wordLengths, ...customLens]));
                 const rows = effDocs * excerptsPerDoc * Math.max(lens.length, 1);
                 const estWords = lens.reduce((acc, L) => acc + effDocs * excerptsPerDoc * L, 0);
                 return (
                   <div className="rounded-lg bg-brand-50 px-3 py-1.5 font-mono text-[11px] font-semibold text-brand-800 dark:bg-brand-950 dark:text-brand-200">
-                    Est. Yield: ~{rows.toLocaleString()} dataset rows · ~{estWords.toLocaleString()} words (from {targetDocs} docs)
+                    {isUnlimited
+                      ? `Unlimited Scope: harvesting ALL eligible documents (${lens.length} excerpt length${lens.length === 1 ? '' : 's'} per doc · streaming parallel download + extraction)`
+                      : `Est. Yield: ~${rows.toLocaleString()} dataset rows · ~${estWords.toLocaleString()} words (from ${targetDocs.toLocaleString()} docs)`}
                   </div>
                 );
               })()}
@@ -840,14 +843,46 @@ export const AddRepositoryPage: React.FC = () => {
                 className="input-field font-mono"
               />
             </div>
+            <div className="sm:col-span-2">
+              <label className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Harvest Speed Profile (Streaming Discovery + Parallel Downloads)
+              </label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { label: 'Fast (8x · 6 req/s)', c: 8, r: 6.0 },
+                  { label: 'Turbo (16x · 15 req/s)', c: 16, r: 15.0 },
+                  { label: 'Max (24x · 25 req/s)', c: 24, r: 25.0 },
+                  { label: 'Polite (2x · 1 req/s)', c: 2, r: 1.0 },
+                ].map((preset) => {
+                  const active = concurrency === preset.c && rateLimitRps === preset.r;
+                  return (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => {
+                        setConcurrency(preset.c);
+                        setRateLimitRps(preset.r);
+                      }}
+                      className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
+                        active
+                          ? 'border-brand-600 bg-brand-50 text-brand-700 dark:bg-brand-900/40 dark:text-brand-200'
+                          : 'border-slate-300 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Download Concurrency (1–16)
+                Download Concurrency (1–32)
               </label>
               <input
                 type="number"
                 min={1}
-                max={16}
+                max={32}
                 value={concurrency}
                 onChange={(e) => setConcurrency(Number(e.target.value))}
                 className="input-field"
@@ -855,29 +890,53 @@ export const AddRepositoryPage: React.FC = () => {
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Request Rate Limit (req/sec)
+                Request Rate Limit (req/sec, up to 50)
               </label>
               <input
                 type="number"
-                step="0.1"
+                step="0.5"
                 min={0.1}
-                max={20}
+                max={50}
                 value={rateLimitRps}
                 onChange={(e) => setRateLimitRps(Number(e.target.value))}
                 className="input-field"
               />
             </div>
             <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Max Submissions per Harvest Batch (leave blank for entire scope)
-              </label>
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Max Submissions per Harvest Batch (blank = Unlimited / ALL documents)
+                </label>
+                <div className="flex flex-wrap gap-1">
+                  {[
+                    { label: 'Unlimited (All)', val: '' },
+                    { label: '250', val: '250' },
+                    { label: '500', val: '500' },
+                    { label: '1,000', val: '1000' },
+                    { label: '5,000', val: '5000' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => setMaxItems(opt.val)}
+                      className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                        maxItems === opt.val
+                          ? 'border-brand-600 bg-brand-50 text-brand-700 dark:bg-brand-900/40 dark:text-brand-200'
+                          : 'border-slate-300 text-slate-500 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <input
                 type="number"
                 min={1}
-                max={100000}
+                max={500000}
                 value={maxItems}
                 onChange={(e) => setMaxItems(e.target.value)}
-                placeholder="e.g. 50 for quick batch, or blank for unlimited"
+                placeholder="Blank = Unlimited (harvest ALL available documents)"
                 className="input-field font-mono"
               />
             </div>

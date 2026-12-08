@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
@@ -14,6 +14,7 @@ import {
   HardDrive,
   Library,
   Loader2,
+  Play,
   PlusCircle,
   RefreshCw,
 } from 'lucide-react';
@@ -57,12 +58,14 @@ interface DashboardSummary {
 }
 
 export const DashboardPage: React.FC = () => {
+  const navigate = useNavigate();
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [selectedRepoIds, setSelectedRepoIds] = useState<Set<number>>(new Set());
   const [downloadingRepoId, setDownloadingRepoId] = useState<number | null>(null);
   const [downloadingCsvKey, setDownloadingCsvKey] = useState<string | null>(null);
   const [downloadingBulkZip, setDownloadingBulkZip] = useState(false);
+  const [harvestingKey, setHarvestingKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -169,6 +172,42 @@ export const DashboardPage: React.FC = () => {
       setError(err.message || 'Failed to export stylometric & AI predictability CSV.');
     } finally {
       setDownloadingCsvKey(null);
+    }
+  };
+
+  const handleLaunchFastUnlimitedHarvest = async (repoIds: number[], key: string) => {
+    if (repoIds.length === 0) return;
+    setError(null);
+    setHarvestingKey(key);
+    try {
+      for (const rid of repoIds) {
+        await apiRequest('/api/jobs', {
+          method: 'POST',
+          body: JSON.stringify({
+            repository_id: rid,
+            job_type: 'harvest',
+            operating_mode: 'combined',
+            allowed_formats: ['pdf', 'docx'],
+            concurrency: 12,
+            rate_limit_rps: 10.0,
+            max_items: null,
+            extraction_config: {
+              word_lengths: [100, 250, 500, 1000],
+              excerpts_per_document: 1,
+              extraction_strategy: 'middle_body',
+              extraction_method: 'exact_word_count',
+              retain_original_documents: true,
+              random_seed: 42,
+              cutoff_date: '2021-01-01',
+            },
+          }),
+        });
+      }
+      navigate('/jobs');
+    } catch (err: any) {
+      setError(err.message || 'Failed to launch unlimited high-speed harvest.');
+    } finally {
+      setHarvestingKey(null);
     }
   };
 
@@ -310,6 +349,24 @@ export const DashboardPage: React.FC = () => {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {selectedRepoIds.size > 0 && (
+                <button
+                  type="button"
+                  disabled={harvestingKey !== null}
+                  onClick={() => handleLaunchFastUnlimitedHarvest(Array.from(selectedRepoIds), 'selected_harvest')}
+                  className="btn-primary bg-emerald-600 py-1.5 text-xs hover:bg-emerald-700"
+                  title="Launch unlimited high-speed streaming harvest (12x parallel · files + excerpts + AI scores) for checked repositories"
+                >
+                  {harvestingKey === 'selected_harvest' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  {harvestingKey === 'selected_harvest'
+                    ? 'Launching...'
+                    : `Harvest All Docs (${selectedRepoIds.size} repos)`}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={selectedRepoIds.size === 0 || downloadingCsvKey !== null}
@@ -476,6 +533,20 @@ export const DashboardPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={harvestingKey !== null}
+                            onClick={() => handleLaunchFastUnlimitedHarvest([repo.id], `harvest_${repo.id}`)}
+                            className="btn-secondary border-emerald-300 py-1 text-xs text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                            title="Scan and harvest ALL documents in this repository at high speed (unlimited · 12x concurrency)"
+                          >
+                            {harvestingKey === `harvest_${repo.id}` ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Play className="h-3.5 w-3.5" />
+                            )}
+                            Harvest All
+                          </button>
                           <Link to={`/explorer?repoId=${repo.id}`} className="btn-secondary py-1 text-xs">
                             Explore
                           </Link>

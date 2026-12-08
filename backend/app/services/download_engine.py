@@ -28,7 +28,7 @@ from backend.app.services.corpus_pipeline import (
     get_temp_root,
     process_local_file_for_excerpts,
 )
-from backend.app.services.date_service import parse_academic_date
+from backend.app.services.date_service import evaluate_date_filter, parse_academic_date
 from backend.app.services.discovery_service import (
     discover_repository_full,
     filter_eligible_files,
@@ -51,11 +51,24 @@ def check_disk_space(target_dir: Path, min_free_mb: Optional[int] = None) -> Tup
     return free_mb >= threshold, free_mb
 
 
-def _check_job_control_state(job_id: int) -> str:
-    """Read live status of a job from DB to honor pause/cancel requests immediately."""
+_CONTROL_CACHE_LOCK = threading.Lock()
+_CONTROL_CACHE: Dict[int, Tuple[float, str]] = {}
+
+
+def _check_job_control_state(job_id: int, *, max_age_sec: float = 1.5) -> str:
+    """Read live status of a job from DB (with brief 1.5s TTL cache to avoid thousands of
+    redundant DB round-trips during high-concurrency harvests while keeping pause/cancel snappy)."""
+    now = time.monotonic()
+    with _CONTROL_CACHE_LOCK:
+        cached = _CONTROL_CACHE.get(job_id)
+        if cached and (now - cached[0]) < max_age_sec:
+            return cached[1]
     with SessionLocal() as db:
         job = db.get(HarvestingJob, job_id)
-        return job.status if job else "cancelled"
+        st = job.status if job else "cancelled"
+    with _CONTROL_CACHE_LOCK:
+        _CONTROL_CACHE[job_id] = (now, st)
+    return st
 
 
 def download_single_document(
@@ -503,42 +516,233 @@ def execute_harvesting_job(
         include_supp = bool(format_cfg.get("include_supplementary", repo.include_supplementary))
         exclude_incompat_lic = bool(format_cfg.get("exclude_incompatible_licenses", False))
         max_items = format_cfg.get("max_items")
-        concurrency = max(1, min(int(job.concurrency or repo.concurrency_limit or 2), 16))
-        rate_limit_rps = float(job.rate_limit_rps or repo.rate_limit_rps or 0.5)
+        concurrency = max(1, min(int(job.concurrency or repo.concurrency_limit or 8), 32))
+        rate_limit_rps = float(job.rate_limit_rps or repo.rate_limit_rps or 6.0)
         respect_robots = bool(repo.respect_robots_txt)
         out_dir = validate_output_directory(job.output_directory or repo.output_directory)
 
     try:
-        # Phase 1: Discovery (unless resuming an already-discovered job or explicitly skipped)
+        from backend.app.db import session as session_mod
+
+        is_sqlite = session_mod.engine.dialect.name == "sqlite"
+
+        # Check if discovery was already done on a previous paused run
         with SessionLocal() as db:
             job = db.get(HarvestingJob, job_id)
             already_discovered = bool(job and (job.checkpoint_data or {}).get("discovery_done"))
+
+        date_field = date_filter_cfg.get("date_field") or "publication"
+        allowed_fmt_set = {f.lower().lstrip(".") for f in (allowed_formats or ["pdf"])}
+        lock = threading.Lock()
+        start_time = time.monotonic()
+        completed_count = 0
+        failed_count = 0
+        dup_count = 0
+        bytes_total = 0
+        excerpts_extracted_total = 0
+        excerpts_rejected_total = 0
+        words_collected_total = 0
+        processed_count = 0
+        streamed_file_ids: set[int] = set()
+        final_status = "completed"
+        last_db_flush = 0.0
+
+        def _flush_job_stats(force: bool = False, current_name: Optional[str] = None, total_eligible_override: Optional[int] = None) -> None:
+            nonlocal last_db_flush, final_status
+            now_m = time.monotonic()
+            if not force and (now_m - last_db_flush) < 1.2:
+                return
+            last_db_flush = now_m
+            elapsed = max(now_m - start_time, 0.001)
+            with lock:
+                c_ok = completed_count
+                c_fail = failed_count
+                c_dup = dup_count
+                c_ex = excerpts_extracted_total
+                c_rej = excerpts_rejected_total
+                c_w = words_collected_total
+                c_b = bytes_total
+                c_proc = processed_count
+                c_elig = total_eligible_override if total_eligible_override is not None else len(streamed_file_ids)
+            speed = c_b / elapsed
+            rem = max(c_elig - c_proc, 0)
+            eta = int((elapsed / max(c_proc, 1)) * rem) if c_proc > 0 and rem > 0 else 0
+            with SessionLocal() as db_u:
+                j = db_u.get(HarvestingJob, job_id)
+                if j:
+                    j.total_eligible = max(j.total_eligible or 0, c_elig)
+                    j.downloads_completed = c_ok
+                    j.downloads_failed = c_fail
+                    j.duplicates_skipped = c_dup
+                    j.excerpts_extracted = c_ex
+                    j.excerpts_rejected = c_rej
+                    j.words_collected = c_w
+                    j.bytes_transferred = c_b
+                    j.download_speed_bps = round(speed, 2)
+                    j.eta_seconds = eta
+                    if current_name:
+                        j.current_item = current_name[:500]
+                    if j.status in {"paused", "cancelled"}:
+                        final_status = j.status
+                    db_u.commit()
+
+        def _record_result(res: Dict[str, Any], total_elig_hint: Optional[int] = None) -> None:
+            nonlocal completed_count, failed_count, dup_count, bytes_total
+            nonlocal excerpts_extracted_total, excerpts_rejected_total, words_collected_total, processed_count, final_status
+            st = res.get("status")
+            b = int(res.get("bytes") or 0)
+            with lock:
+                bytes_total += b
+                processed_count += 1
+                excerpts_extracted_total += int(res.get("excerpts_extracted") or 0)
+                excerpts_rejected_total += int(res.get("excerpts_rejected") or 0)
+                words_collected_total += int(res.get("words_collected") or 0)
+                if st in {"completed", "skipped_existing"}:
+                    completed_count += 1
+                elif st == "duplicate":
+                    dup_count += 1
+                elif st in {"paused", "cancelled"}:
+                    final_status = st
+                else:
+                    failed_count += 1
+                    if res.get("disk_full"):
+                        final_status = "paused"
+            cur_name = Path(res["local_path"]).name if res.get("local_path") else None
+            _flush_job_stats(force=False, current_name=cur_name, total_eligible_override=total_elig_hint)
+
+        # Phase 1 (+ Streaming Pipelined Phase 3 on PostgreSQL!):
+        # On PostgreSQL, start downloading & extracting eligible files IMMEDIATELY as discovery yields them!
+        use_streaming = (
+            not is_sqlite
+            and job_type != "discovery"
+            and not skip_discovery
+            and not already_discovered
+            and not selected_sub_ids
+        )
 
         if not skip_discovery and not already_discovered and not selected_sub_ids:
             with SessionLocal() as db:
                 repo = db.get(Repository, repo_id)
                 incremental = job_type == "incremental_sync"
+                last_disc_commit = 0.0
 
                 def _on_disc_progress(title: str, count: int) -> None:
-                    # Update on the SAME db session to avoid nested SQLite write locks!
-                    pj = db.get(HarvestingJob, job_id)
-                    if pj:
-                        pj.total_discovered = count
-                        pj.current_item = title[:500]
-                    db.commit()
+                    nonlocal last_disc_commit
+                    now_m = time.monotonic()
+                    if count == 1 or count % 10 == 0 or (now_m - last_disc_commit) >= 1.5:
+                        last_disc_commit = now_m
+                        pj = db.get(HarvestingJob, job_id)
+                        if pj:
+                            pj.total_discovered = count
+                            if not use_streaming:
+                                pj.current_item = title[:500]
+                        db.commit()
 
-                disc_res = discover_repository_full(
-                    db,
-                    repo,
-                    selected_community_ids=selected_comm_ids or None,
-                    selected_collection_ids=selected_coll_ids or None,
-                    incremental=incremental,
-                    max_items=int(max_items) if max_items else None,
-                    force_refresh_hierarchy=(job_type == "full_rescan"),
-                    allow_private=allow_private,
-                    on_progress=_on_disc_progress,
-                    should_stop=lambda: _check_job_control_state(job_id) in {"paused", "cancelled"},
-                )
+                if use_streaming:
+                    in_flight: Dict[Any, int] = {}
+                    max_in_flight = max(concurrency * 3, 12)
+                    with SafeHttpClient(
+                        rate_limit_rps=rate_limit_rps,
+                        timeout=settings.download_timeout_seconds,
+                        respect_robots_txt=respect_robots,
+                        allow_private=allow_private,
+                    ) as stream_client:
+                        with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                            def _drain_done(block_until_below: Optional[int] = None) -> None:
+                                while in_flight:
+                                    done_futs = [f for f in list(in_flight.keys()) if f.done()]
+                                    if done_futs:
+                                        for dfut in done_futs:
+                                            in_flight.pop(dfut, None)
+                                            try:
+                                                _record_result(dfut.result())
+                                            except Exception as exc_f:
+                                                _record_result({"status": "failed", "bytes": 0, "error": str(exc_f)})
+                                    elif block_until_below is not None and len(in_flight) >= block_until_below:
+                                        time.sleep(0.05)
+                                    else:
+                                        break
+
+                            def _on_sub_persisted(sub_obj: AcademicSubmission) -> None:
+                                if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
+                                    return
+                                if exclude_incompat_lic and sub_obj.rights_compatible_ml is not True:
+                                    return
+                                dates_map = get_submission_dates_map(sub_obj)
+                                matched, _ = evaluate_date_filter(dates_map, date_filter_cfg)
+                                if not matched:
+                                    return
+                                for f in sub_obj.files:
+                                    if f.id in streamed_file_ids:
+                                        continue
+                                    if f.is_supplementary and not include_supp:
+                                        continue
+                                    fmt = (f.detected_format or "").lower()
+                                    if allowed_fmt_set and fmt and fmt != "unknown" and fmt not in allowed_fmt_set:
+                                        continue
+                                    streamed_file_ids.add(f.id)
+                                    _drain_done(block_until_below=max_in_flight)
+                                    if _check_job_control_state(job_id) in {"paused", "cancelled"}:
+                                        return
+                                    fut = executor.submit(
+                                        download_single_document,
+                                        job_id=job_id,
+                                        document_file_id=f.id,
+                                        output_base_dir=out_dir,
+                                        date_field=date_field,
+                                        allowed_formats=allowed_formats,
+                                        rate_limit_rps=rate_limit_rps,
+                                        respect_robots_txt=respect_robots,
+                                        max_retries=settings.max_retries,
+                                        timeout_seconds=settings.download_timeout_seconds,
+                                        max_file_size_bytes=settings.max_file_size_bytes,
+                                        allow_private=allow_private,
+                                        shared_client=stream_client,
+                                        operating_mode=operating_mode,
+                                        extraction_config=extraction_cfg,
+                                    )
+                                    in_flight[fut] = f.id
+                                _drain_done()
+
+                            disc_res = discover_repository_full(
+                                db,
+                                repo,
+                                selected_community_ids=selected_comm_ids or None,
+                                selected_collection_ids=selected_coll_ids or None,
+                                incremental=incremental,
+                                max_items=int(max_items) if max_items else None,
+                                force_refresh_hierarchy=(job_type == "full_rescan"),
+                                allow_private=allow_private,
+                                rate_limit_rps=rate_limit_rps,
+                                on_progress=_on_disc_progress,
+                                on_submission_persisted=_on_sub_persisted,
+                                should_stop=lambda: (
+                                    _check_job_control_state(job_id) in {"paused", "cancelled"}
+                                    or bool(target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit))
+                                ),
+                            )
+                            # Drain all remaining in-flight downloads from streaming phase
+                            for fut in as_completed(list(in_flight.keys())):
+                                in_flight.pop(fut, None)
+                                try:
+                                    _record_result(fut.result())
+                                except Exception as exc_f:
+                                    _record_result({"status": "failed", "bytes": 0, "error": str(exc_f)})
+                            _flush_job_stats(force=True)
+                else:
+                    disc_res = discover_repository_full(
+                        db,
+                        repo,
+                        selected_community_ids=selected_comm_ids or None,
+                        selected_collection_ids=selected_coll_ids or None,
+                        incremental=incremental,
+                        max_items=int(max_items) if max_items else None,
+                        force_refresh_hierarchy=(job_type == "full_rescan"),
+                        allow_private=allow_private,
+                        rate_limit_rps=rate_limit_rps,
+                        on_progress=_on_disc_progress,
+                        should_stop=lambda: _check_job_control_state(job_id) in {"paused", "cancelled"},
+                    )
                 job = db.get(HarvestingJob, job_id)
                 if job:
                     job.total_discovered = disc_res["submissions_discovered"]
@@ -548,12 +752,12 @@ def execute_harvesting_job(
                     job.checkpoint_data = cp
                     db.commit()
 
-        # Check pause/cancel before download phase
-        ctrl = _check_job_control_state(job_id)
+        # Check pause/cancel before Phase 2/3
+        ctrl = _check_job_control_state(job_id, max_age_sec=0.0)
         if ctrl in {"paused", "cancelled"}:
             return {"status": ctrl}
 
-        # Phase 2: Eligibility Filtering
+        # Phase 2: Eligibility Filtering (catches any remaining eligible files not yet processed during streaming)
         with SessionLocal() as db:
             _, eligible_files, stats = filter_eligible_files(
                 db,
@@ -567,11 +771,12 @@ def execute_harvesting_job(
                 exclude_incompatible_licenses=exclude_incompat_lic,
                 only_unfetched=False,
             )
-            file_ids = [f.id for f in eligible_files]
+            all_eligible_count = len(eligible_files)
+            remaining_file_ids = [f.id for f in eligible_files if f.id not in streamed_file_ids]
             job = db.get(HarvestingJob, job_id)
             if job:
                 job.total_discovered = max(job.total_discovered, stats["total_scoped_submissions"])
-                job.total_eligible = len(file_ids)
+                job.total_eligible = max(all_eligible_count, len(streamed_file_ids))
                 job.current_stage = "downloading" if job_type != "discovery" else "completed"
                 if job_type == "discovery":
                     job.status = "completed"
@@ -579,99 +784,62 @@ def execute_harvesting_job(
                 db.commit()
 
         if job_type == "discovery":
-            return {"status": "completed", "eligible_files": len(file_ids)}
+            return {"status": "completed", "eligible_files": all_eligible_count}
 
-        # Phase 3: Concurrent Downloads / Excerpt Extraction with Real-Time Metrics & Pause/Resume/Cancel
-        date_field = date_filter_cfg.get("date_field") or "publication"
-        lock = threading.Lock()
-        start_time = time.monotonic()
-        completed_count = 0
-        failed_count = 0
-        dup_count = 0
-        bytes_total = 0
-        excerpts_extracted_total = 0
-        excerpts_rejected_total = 0
-        words_collected_total = 0
-        processed_count = 0
-        final_status = "completed"
+        # Phase 3: Concurrent Downloads / Excerpt Extraction for any remaining eligible files
+        if remaining_file_ids and not (target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit)):
+            total_target_count = len(streamed_file_ids) + len(remaining_file_ids)
+            with SafeHttpClient(
+                rate_limit_rps=rate_limit_rps,
+                timeout=settings.download_timeout_seconds,
+                respect_robots_txt=respect_robots,
+                allow_private=allow_private,
+            ) as shared_client:
+                with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                    future_map: Dict[Any, int] = {}
+                    max_window = max(concurrency * 4, 16)
+                    for fid in remaining_file_ids:
+                        ctrl = _check_job_control_state(job_id)
+                        if ctrl in {"paused", "cancelled"}:
+                            final_status = ctrl
+                            break
+                        if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
+                            break
+                        while len(future_map) >= max_window:
+                            done_now = [f for f in list(future_map.keys()) if f.done()]
+                            if done_now:
+                                for dfut in done_now:
+                                    future_map.pop(dfut, None)
+                                    _record_result(dfut.result(), total_elig_hint=total_target_count)
+                            else:
+                                time.sleep(0.05)
+                        fut = executor.submit(
+                            download_single_document,
+                            job_id=job_id,
+                            document_file_id=fid,
+                            output_base_dir=out_dir,
+                            date_field=date_field,
+                            allowed_formats=allowed_formats,
+                            rate_limit_rps=rate_limit_rps,
+                            respect_robots_txt=respect_robots,
+                            max_retries=settings.max_retries,
+                            timeout_seconds=settings.download_timeout_seconds,
+                            max_file_size_bytes=settings.max_file_size_bytes,
+                            allow_private=allow_private,
+                            shared_client=shared_client,
+                            operating_mode=operating_mode,
+                            extraction_config=extraction_cfg,
+                        )
+                        future_map[fut] = fid
 
-        with SafeHttpClient(
-            rate_limit_rps=rate_limit_rps,
-            timeout=settings.download_timeout_seconds,
-            respect_robots_txt=respect_robots,
-            allow_private=allow_private,
-        ) as shared_client:
-            with ThreadPoolExecutor(max_workers=concurrency) as executor:
-                future_map = {}
-                for fid in file_ids:
-                    ctrl = _check_job_control_state(job_id)
-                    if ctrl in {"paused", "cancelled"}:
-                        final_status = ctrl
-                        break
-                    if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
-                        break
-                    fut = executor.submit(
-                        download_single_document,
-                        job_id=job_id,
-                        document_file_id=fid,
-                        output_base_dir=out_dir,
-                        date_field=date_field,
-                        allowed_formats=allowed_formats,
-                        rate_limit_rps=rate_limit_rps,
-                        respect_robots_txt=respect_robots,
-                        max_retries=settings.max_retries,
-                        timeout_seconds=settings.download_timeout_seconds,
-                        max_file_size_bytes=settings.max_file_size_bytes,
-                        allow_private=allow_private,
-                        shared_client=shared_client,
-                        operating_mode=operating_mode,
-                        extraction_config=extraction_cfg,
-                    )
-                    future_map[fut] = fid
+                    for fut in as_completed(list(future_map.keys())):
+                        future_map.pop(fut, None)
+                        _record_result(fut.result(), total_elig_hint=total_target_count)
+            _flush_job_stats(force=True, total_eligible_override=total_target_count)
+        else:
+            _flush_job_stats(force=True, total_eligible_override=max(all_eligible_count, len(streamed_file_ids)))
 
-                for fut in as_completed(future_map):
-                    res = fut.result()
-                    st = res.get("status")
-                    b = int(res.get("bytes") or 0)
-                    with lock:
-                        bytes_total += b
-                        processed_count += 1
-                        excerpts_extracted_total += int(res.get("excerpts_extracted") or 0)
-                        excerpts_rejected_total += int(res.get("excerpts_rejected") or 0)
-                        words_collected_total += int(res.get("words_collected") or 0)
-                        if st in {"completed", "skipped_existing"}:
-                            completed_count += 1
-                        elif st == "duplicate":
-                            dup_count += 1
-                        elif st in {"paused", "cancelled"}:
-                            final_status = st
-                        else:
-                            failed_count += 1
-                            if res.get("disk_full"):
-                                final_status = "paused"
-
-                        elapsed = max(time.monotonic() - start_time, 0.001)
-                        speed = bytes_total / elapsed
-                        remaining = max(len(file_ids) - processed_count, 0)
-                        eta = int((elapsed / max(processed_count, 1)) * remaining) if processed_count > 0 and remaining > 0 else 0
-
-                    with SessionLocal() as db:
-                        j = db.get(HarvestingJob, job_id)
-                        if j:
-                            j.downloads_completed = completed_count
-                            j.downloads_failed = failed_count
-                            j.duplicates_skipped = dup_count
-                            j.excerpts_extracted = excerpts_extracted_total
-                            j.excerpts_rejected = excerpts_rejected_total
-                            j.words_collected = words_collected_total
-                            j.bytes_transferred = bytes_total
-                            j.download_speed_bps = round(speed, 2)
-                            j.eta_seconds = eta
-                            if res.get("local_path"):
-                                j.current_item = Path(res["local_path"]).name
-                            if j.status in {"paused", "cancelled"}:
-                                final_status = j.status
-                            db.commit()
+        file_ids = list(streamed_file_ids) + remaining_file_ids
 
         # Automatic cleanup of any leftover temporary files from this job
         if operating_mode == "excerpt_only":

@@ -71,8 +71,8 @@ class CreateRepositoryRequest(BaseModel):
     robots_policy: Optional[str] = None
     base_url: Optional[str] = None
     scope_type: Optional[str] = None
-    concurrency_limit: int = Field(default=2, ge=1, le=16)
-    rate_limit_rps: float = Field(default=0.5, gt=0.05, le=20.0)
+    concurrency_limit: int = Field(default=8, ge=1, le=32)
+    rate_limit_rps: float = Field(default=6.0, gt=0.05, le=50.0)
     output_directory: Optional[str] = None
     allowed_formats: List[str] = Field(default_factory=lambda: ["pdf"])
     include_supplementary: bool = False
@@ -84,8 +84,8 @@ class CreateRepositoryRequest(BaseModel):
 
 class UpdateRepositoryRequest(BaseModel):
     name: Optional[str] = None
-    concurrency_limit: Optional[int] = Field(default=None, ge=1, le=16)
-    rate_limit_rps: Optional[float] = Field(default=None, gt=0.05, le=20.0)
+    concurrency_limit: Optional[int] = Field(default=None, ge=1, le=32)
+    rate_limit_rps: Optional[float] = Field(default=None, gt=0.05, le=50.0)
     output_directory: Optional[str] = None
     allowed_formats: Optional[List[str]] = None
     include_supplementary: Optional[bool] = None
@@ -151,14 +151,14 @@ class CreateHarvestJobRequest(BaseModel):
     include_supplementary: bool = False
     exclude_incompatible_licenses: bool = False
     output_directory: Optional[str] = None
-    concurrency: Optional[int] = Field(default=None, ge=1, le=16)
-    rate_limit_rps: Optional[float] = Field(default=None, gt=0.05, le=20.0)
-    max_items: Optional[int] = Field(default=None, ge=1, le=100000)
+    concurrency: Optional[int] = Field(default=None, ge=1, le=32)
+    rate_limit_rps: Optional[float] = Field(default=None, gt=0.05, le=50.0)
+    max_items: Optional[int] = Field(default=None, ge=1, le=500000)
     extraction_config: ExtractionConfigSchema = Field(default_factory=ExtractionConfigSchema)
 
 
 class EstimateExtractionRequest(BaseModel):
-    target_documents: int = Field(default=50, ge=1, le=100000)
+    target_documents: int = Field(default=500, ge=1, le=500000)
     word_lengths: List[int] = Field(default_factory=lambda: [100, 250, 500, 1000])
     excerpts_per_document: int = Field(default=1, ge=1, le=20)
     estimated_yield_rate: float = Field(default=0.85, gt=0.0, le=1.0)

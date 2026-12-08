@@ -39,7 +39,7 @@ export const ExplorerPage: React.FC = () => {
   const [endDate, setEndDate] = useState('');
   const [publishedBefore, setPublishedBefore] = useState('');
   const [excludeMissing, setExcludeMissing] = useState(false);
-  const [maxItems, setMaxItems] = useState('50');
+  const [maxItems, setMaxItems] = useState('');
   const [previewResult, setPreviewResult] = useState<any | null>(null);
 
   useEffect(() => {
@@ -90,8 +90,11 @@ export const ExplorerPage: React.FC = () => {
     try {
       const qs = new URLSearchParams({
         incremental: String(incremental),
-        max_items: String(maxItems.trim() ? Math.min(parseInt(maxItems, 10) || 25, 200) : 25),
       });
+      const parsed = maxItems.trim() ? parseInt(maxItems.trim(), 10) : 0;
+      if (parsed > 0 && !Number.isNaN(parsed)) {
+        qs.set('max_items', String(parsed));
+      }
       await apiRequest(`/api/repositories/${selectedRepoId}/discover?${qs.toString()}`, {
         method: 'POST',
       });
@@ -150,8 +153,10 @@ export const ExplorerPage: React.FC = () => {
             published_before: publishedBefore || null,
             exclude_missing_or_ambiguous: excludeMissing,
           },
-          allowed_formats: hierarchy?.repository?.allowed_formats || ['pdf'],
+          allowed_formats: hierarchy?.repository?.allowed_formats || ['pdf', 'docx'],
           include_supplementary: Boolean(hierarchy?.repository?.include_supplementary),
+          concurrency: Math.max(Number(hierarchy?.repository?.concurrency_limit || 8), 8),
+          rate_limit_rps: Math.max(Number(hierarchy?.repository?.rate_limit_rps || 6), 6),
           max_items: parsedMax && !Number.isNaN(parsedMax) && parsedMax > 0 ? parsedMax : null,
         }),
       });
