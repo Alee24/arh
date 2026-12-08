@@ -383,7 +383,7 @@ def test_quality_validation_duplicate_detection_and_stylometric_features():
     sim = compute_simhash64(good_text)
     mh = compute_minhash_signature(good_text)
 
-    slightly_edited = good_text.replace("cohort phase 1", "cohort phase one")
+    slightly_edited = good_text.replace("phase 1", "phase one")
     is_dup_near, gid_near, reason_near = find_duplicate_match(
         text_sha256=compute_text_sha256(slightly_edited),
         simhash64=compute_simhash64(slightly_edited),
@@ -425,7 +425,8 @@ def test_quality_validation_duplicate_detection_and_stylometric_features():
 
 
 def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout(tmp_path: Path):
-    Base.metadata.create_all(bind=engine)
+    from backend.app.db import session as session_mod
+    Base.metadata.create_all(bind=session_mod.engine)
     db = SessionLocal()
     try:
         inst1 = Institution(name="University Alpha Test", country="KE")

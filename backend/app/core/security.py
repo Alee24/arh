@@ -118,26 +118,30 @@ def validate_url(url: str, *, allow_private: Optional[bool] = None, resolve_dns:
     if not allow_priv:
         if hostname in {"localhost", "localhost.localdomain", "metadata.google.internal"} or hostname.endswith(".local") or hostname.endswith(".internal"):
             raise SecurityError(f"Access to internal host '{hostname}' is blocked by SSRF policy.")
-        # Check if literal IP
+        # Check if literal IP (separate try/except so SecurityError is never caught by except ValueError!)
+        is_literal_ip = False
         try:
             ipaddress.ip_address(hostname)
+            is_literal_ip = True
+        except ValueError:
+            is_literal_ip = False
+
+        if is_literal_ip:
             if is_ip_private_or_reserved(hostname):
                 raise SecurityError(f"Access to private or reserved IP '{hostname}' is blocked by SSRF policy.")
-        except ValueError:
-            # Domain name; optionally resolve DNS
-            if resolve_dns:
-                try:
-                    addr_info = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-                    for item in addr_info:
-                        ip_addr = item[4][0]
-                        if is_ip_private_or_reserved(ip_addr):
-                            raise SecurityError(
-                                f"Hostname '{hostname}' resolved to restricted IP '{ip_addr}'."
-                            )
-                except socket.gaierror:
-                    # DNS might not be reachable in offline test environments; allow literal validation to pass
-                    # and let HTTPX fail cleanly on connection unless explicitly blocked.
-                    pass
+        elif resolve_dns:
+            try:
+                addr_info = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+                for item in addr_info:
+                    ip_addr = item[4][0]
+                    if is_ip_private_or_reserved(ip_addr):
+                        raise SecurityError(
+                            f"Hostname '{hostname}' resolved to restricted IP '{ip_addr}'."
+                        )
+            except socket.gaierror:
+                # DNS might not be reachable in offline test environments; allow literal validation to pass
+                # and let HTTPX fail cleanly on connection unless explicitly blocked.
+                pass
     return cleaned
 
 

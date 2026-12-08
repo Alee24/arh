@@ -40,11 +40,11 @@ SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, expi
 
 
 def reset_engine(database_url: str) -> Engine:
-    """Reconfigure engine and SessionLocal (used in tests or dynamic config)."""
-    global engine, SessionLocal
+    """Reconfigure engine and SessionLocal in-place (used in tests or dynamic config)."""
+    global engine
     engine.dispose()
     engine = _build_engine(database_url)
-    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, expire_on_commit=False)
+    SessionLocal.configure(bind=engine)
     return engine
 
 
