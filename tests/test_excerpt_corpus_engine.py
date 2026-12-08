@@ -75,6 +75,12 @@ def _generate_academic_prose(topic_seed: str, sentence_count: int) -> str:
         "strong empirical alignment between theoretical predictions and observed cohort trajectories",
         "practical constraints affecting long-term archival preservation across public universities",
         "the importance of rigorous peer verification prior to drawing causal policy conclusions",
+        "evolving standards of bibliographic curation within regional doctoral repositories",
+        "sustained cross-departmental collaboration supporting empirical verification initiatives",
+        "significant differences between urban research institutes and rural field laboratories",
+        "the lasting influence of early methodological training on postgraduate thesis quality",
+        "consistent evidence linking open archival access with broader interdisciplinary citation",
+        "measurable improvements in data stewardship following national repository modernization",
     ]
     modifiers = [
         "particularly during transitional funding periods",
@@ -84,14 +90,32 @@ def _generate_academic_prose(topic_seed: str, sentence_count: int) -> str:
         "across multiple academic cycles spanning several institutional cohorts",
         "even after controlling for baseline departmental size and staffing",
         "despite considerable heterogeneity in regional infrastructure availability",
+        "throughout successive waves of postgraduate curriculum restructuring",
+        "when evaluated alongside historical census and ministry records",
+        "across contrasting ecological zones and administrative counties",
+        "regardless of variation in local library staffing capacity",
+        "under strict protocols for transparent empirical replication",
+        "during extended periods of field observation and archival audit",
+    ]
+    contexts = [
+        "in contemporary scholarship on",
+        "concerning historical patterns within",
+        "addressing institutional dimensions of",
+        "examining regional trajectories in",
+        "evaluating long-term dynamics across",
+        "investigating structural factors behind",
+        "assessing empirical developments within",
+        "exploring methodological foundations of",
+        "analyzing comparative outcomes across",
     ]
     out: List[str] = []
     for i in range(sentence_count):
         s = subjects[i % len(subjects)]
+        ctx = contexts[(i * 2 + 1) % len(contexts)]
         v = verbs[(i * 5 + 1) % len(verbs)]
         c = clauses[(i * 7 + 3) % len(clauses)]
         m = modifiers[(i * 3 + 2) % len(modifiers)]
-        out.append(f"{s} of {topic_seed} {v} {c}, {m} in phase {i + 1}.")
+        out.append(f"{s} {ctx} {topic_seed} {v} {c}, {m} during cohort cycle {i + 1}.")
     return " ".join(out)
 
 
@@ -701,7 +725,7 @@ def test_section_9_10_11_12_txt_storage_research_tree_detector_export_import_and
                 source_field="dc.date.issued",
             )
         )
-        pdf_path = _create_controlled_academic_pdf(tmp_path / "uon_2018_thesis.pdf", topic="rift valley hydrology")
+        pdf_path = _create_controlled_academic_pdf(tmp_path / "uon_2018_thesis.pdf", topic="hydrology")
         df = DocumentFile(
             submission_id=sub.id,
             repository_id=repo.id,
