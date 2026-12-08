@@ -959,7 +959,7 @@ Documents with an unambiguous publication or repository deposit date strictly pr
                 ds_row.total_excerpts = bundle_summary["total_excerpts"]
                 ds_row.total_words = bundle_summary["total_words"]
                 ds_row.export_dir = str(export_dir)
-                ds_row.manifest_path = bundle_summary["manifest_path"]
+                ds_row.manifest_path = str(manifest_path) if included_records else bundle_summary["manifest_path"]
                 ds_row.methodology_path = str(methodology_path)
                 ds_row.error_report_path = str(error_report_path)
             if processing_job_id:

@@ -952,6 +952,10 @@ def export_excerpts_dataset_bundle(
     section_dist = dict(Counter(r["section_name"] for r in combined_rows))
     inst_dist = dict(Counter(r["institution"] for r in combined_rows))
     total_words = sum(int(r["actual_word_count"]) for r in combined_rows)
+    doc_checksums: Dict[str, str] = {}
+    for ex in excerpts:
+        if ex.document_file and ex.document_file.sha256_checksum:
+            doc_checksums[str(ex.document_file_id)] = ex.document_file.sha256_checksum
 
     manifest_obj = {
         "dataset_name": dataset_name,
@@ -978,6 +982,7 @@ def export_excerpts_dataset_bundle(
             "by_section": section_dist,
             "by_institution": inst_dist,
         },
+        "document_checksums": doc_checksums,
         "file_checksums_sha256": checksums,
     }
 
