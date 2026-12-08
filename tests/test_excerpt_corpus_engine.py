@@ -647,3 +647,191 @@ def test_ai_predictability_separates_varied_human_prose_from_metronomic_llm_pros
     ai_l = f_llm["ai_predictability"]["ai_predictability_score"]
     assert ai_l > ai_h + 0.15, f"Expected LLM-style text ({ai_l}) to score clearly higher than varied human text ({ai_h})"
     assert f_llm["ai_predictability"]["discourse_marker_per_1k"] > f_human["ai_predictability"]["discourse_marker_per_1k"]
+
+
+def test_section_9_10_11_12_txt_storage_research_tree_detector_export_import_and_idempotency(tmp_path: Path):
+    from backend.app.db import session as session_mod
+    from backend.app.services.corpus_pipeline import has_existing_valid_extraction
+    from backend.app.services.research_export_service import (
+        DETECTOR_TESTING_CSV_COLUMNS,
+        RESEARCH_CSV_COLUMNS,
+        export_research_dataset_bundle,
+        export_txt_zip_archive,
+        import_detector_results_file,
+    )
+
+    Base.metadata.create_all(bind=session_mod.engine)
+    db = SessionLocal()
+    try:
+        inst = Institution(name="University of Nairobi", country="KE")
+        db.add(inst)
+        db.flush()
+        repo = Repository(
+            institution_id=inst.id,
+            name="UoN Test Repo",
+            base_url="https://uon.example.edu",
+            entry_url=f"https://uon.example.edu/{tmp_path.name}",
+            platform_type="dspace_7_8",
+        )
+        db.add(repo)
+        db.flush()
+        sub = AcademicSubmission(
+            repository_id=repo.id,
+            external_id=f"uon-{tmp_path.name}-1",
+            title="Hydrological Modeling of Rift Valley Basins",
+            academic_discipline="Environmental Engineering",
+            document_type="Thesis",
+            submission_url="https://uon.example.edu/handle/11295/9999",
+            rights_compatible_ml=True,
+        )
+        db.add(sub)
+        db.flush()
+        db.add(
+            DateMetadata(
+                submission_id=sub.id,
+                date_role="publication",
+                raw_value="2018-06-12",
+                normalized_iso="2018-06-12",
+                year=2018,
+                month=6,
+                day=12,
+                precision="day",
+                source_field="dc.date.issued",
+            )
+        )
+        pdf_path = _create_controlled_academic_pdf(tmp_path / "uon_2018_thesis.pdf", topic="rift valley hydrology")
+        df = DocumentFile(
+            submission_id=sub.id,
+            repository_id=repo.id,
+            original_filename=pdf_path.name,
+            download_url="https://uon.example.edu/bitstreams/1/content",
+            detected_format="pdf",
+            download_status="completed",
+            local_path=None,
+        )
+        db.add(df)
+        db.flush()
+
+        cfg = {
+            "word_lengths": [100, 250, 500],
+            "excerpts_per_document": 1,
+            "extraction_strategy": "middle_body",
+            "extraction_method": "exact_word_count",
+            "nested_mode": True,
+            "random_seed": 42,
+            "cutoff_date": "2021-01-01",
+            "filename_style": "doc_id",
+        }
+        assert has_existing_valid_extraction(db, df.id, cfg) is False
+
+        out_root = tmp_path / "out_data"
+        res = process_local_file_for_excerpts(
+            db,
+            file_path=pdf_path,
+            doc_file=df,
+            submission=sub,
+            repository=repo,
+            extraction_config=cfg,
+            output_base_dir=out_root,
+            delete_source_after=True,
+        )
+        assert not pdf_path.exists()
+        assert res["excerpts_accepted"] == 3
+        # Section 17 idempotency verified
+        assert has_existing_valid_extraction(db, df.id, cfg) is True
+
+        ex_rows = db.query(ExtractedExcerpt).filter(ExtractedExcerpt.document_file_id == df.id).order_by(ExtractedExcerpt.target_word_count.asc()).all()
+        assert len(ex_rows) == 3
+        # Section 8: Nested excerpts share a single parent_passage_id
+        parent_ids = {e.parent_passage_id for e in ex_rows}
+        assert len(parent_ids) == 1 and next(iter(parent_ids)).startswith("PAS-")
+
+        # Section 9 & 10: Pure-prose UTF-8 .txt files saved on disk in research_dataset/University_of_Nairobi/2018/<N>_words/
+        for ex in ex_rows:
+            assert ex.text_file_path and ex.text_file_path.endswith(f"_{ex.target_word_count}words.txt")
+            fp = out_root / ex.text_file_path
+            assert fp.is_file()
+            txt_content = fp.read_text(encoding="utf-8")
+            assert txt_content.strip() == ex.excerpt_text.strip()
+            # Must NOT contain document title or metadata headers
+            assert "Hydrological Modeling of Rift Valley Basins" not in txt_content
+            assert "sample_id" not in txt_content
+
+        # Export exact Section 10 research_dataset/ tree
+        bundle_dir = tmp_path / "bundle_out"
+        bundle = export_research_dataset_bundle(
+            db,
+            export_root=bundle_dir,
+            dataset_name="UoN Pilot",
+            dataset_version="1.0.0",
+            excerpts=ex_rows,
+            retain_original_documents=False,
+        )
+        rd = bundle_dir / "research_dataset"
+        assert (rd / "exports" / "100_words.csv").is_file()
+        assert (rd / "exports" / "250_words.csv").is_file()
+        assert (rd / "exports" / "500_words.csv").is_file()
+        assert (rd / "exports" / "1000_words.csv").is_file()
+        assert (rd / "exports" / "combined_dataset.csv").is_file()
+        assert (rd / "exports" / "document_metadata.csv").is_file()
+        assert (rd / "exports" / "detector_testing_dataset.csv").is_file()
+        assert (rd / "exports" / "extraction_errors.csv").is_file()
+        assert (rd / "exports" / "rejected_samples.csv").is_file()
+        assert (rd / "exports" / "dataset_manifest.json").is_file()
+        assert not (rd / "original_documents").exists()
+
+        # Verify exact 38-column Section 11 CSV
+        with (rd / "exports" / "combined_dataset.csv").open("r", encoding="utf-8") as fh:
+            r11 = csv.DictReader(fh)
+            assert r11.fieldnames == RESEARCH_CSV_COLUMNS
+            rows11 = list(r11)
+            assert len(rows11) == 3
+            assert all(r["authorship_label"] == "candidate_human" for r in rows11)
+            assert all(r["parent_passage_id"].startswith("PAS-") for r in rows11)
+
+        # Verify exact 14-column Section 12 detector_testing_dataset.csv (ALL detector fields EMPTY initially!)
+        with (rd / "exports" / "detector_testing_dataset.csv").open("r", encoding="utf-8") as fh:
+            r12 = csv.DictReader(fh)
+            assert r12.fieldnames == DETECTOR_TESTING_CSV_COLUMNS
+            rows12 = list(r12)
+            assert len(rows12) == 3
+            for r in rows12:
+                assert r["detector_name"] == ""
+                assert r["ai_score"] == ""
+                assert r["predicted_label"] == ""
+
+        # Verify Section 12 external detector result import & linkage via sample_id
+        imp_csv = (
+            "sample_id,detector_name,detector_version,ai_score,predicted_label,classification_threshold,detection_date,detection_status,notes\n"
+            f"{ex_rows[0].sample_id},GPTZero,2026-01,0.04,human,0.50,2026-12-08,completed,verified pilot run\n"
+        ).encode("utf-8")
+        imp_res = import_detector_results_file(db, raw_bytes=imp_csv, filename="gptzero_out.csv")
+        assert imp_res["imported_count"] == 1
+        assert imp_res["skipped_unmatched"] == 0
+
+        # Re-export detector_testing_dataset.csv and confirm imported score is linked!
+        bundle_dir2 = tmp_path / "bundle_out2"
+        export_research_dataset_bundle(
+            db,
+            export_root=bundle_dir2,
+            dataset_name="UoN Pilot",
+            dataset_version="1.0.0",
+            excerpts=ex_rows,
+        )
+        with (bundle_dir2 / "research_dataset" / "exports" / "detector_testing_dataset.csv").open("r", encoding="utf-8") as fh:
+            rows12_after = list(csv.DictReader(fh))
+            matched = [r for r in rows12_after if r["sample_id"] == ex_rows[0].sample_id]
+            assert len(matched) == 1
+            assert matched[0]["detector_name"] == "GPTZero"
+            assert matched[0]["ai_score"] == "0.04"
+            assert matched[0]["predicted_label"] == "human"
+
+        # Verify anonymized TXT ZIP archive (Section 12)
+        anon_zip = tmp_path / "anon_txt.zip"
+        export_txt_zip_archive(ex_rows, zip_path=anon_zip, group_by="word_count", anonymize_filenames=True)
+        with zipfile.ZipFile(anon_zip) as zf:
+            names = zf.namelist()
+            assert len(names) == 3
+            assert all(n.endswith(".txt") and "Hydrological" not in n for n in names)
+    finally:
+        db.close()

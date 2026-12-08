@@ -18,15 +18,18 @@ from backend.app.models.models import (
     Community,
     DocumentFile,
     ExtractedExcerpt,
+    HarvestingJob,
     Repository,
     User,
 )
 from backend.app.schemas.schemas import (
+    BatchRepositoriesRequest,
     CreateRepositoryRequest,
     PreviewEligibleRequest,
     ProbeRepositoryRequest,
     UpdateRepositoryRequest,
 )
+from workers.tasks import dispatch_harvest_job
 from backend.app.services.discovery_service import (
     discover_repository_full,
     filter_eligible_files,
@@ -470,6 +473,128 @@ def create_repository(
     )
     db.commit()
     return _serialize_repo(repo, db)
+
+
+@router.post("/batch", status_code=status.HTTP_201_CREATED)
+def batch_register_repositories(
+    payload: BatchRepositoriesRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Register multiple university repository URLs in one batch and optionally launch
+    harvesting jobs across all of them with shared date filters, excerpt settings, and collection targets (Section 2)."""
+    if payload.output_directory:
+        try:
+            validate_output_directory(payload.output_directory)
+        except SecurityError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    created_repos: List[Dict[str, Any]] = []
+    reused_repos: List[Dict[str, Any]] = []
+    launched_jobs: List[int] = []
+    errors: List[Dict[str, str]] = []
+
+    seen_urls: set[str] = set()
+    for raw_url in payload.urls:
+        clean_url = (raw_url or "").strip()
+        if not clean_url or clean_url in seen_urls:
+            continue
+        seen_urls.add(clean_url)
+        try:
+            validated_url = validate_url(clean_url)
+        except SecurityError as exc:
+            errors.append({"url": clean_url, "error": str(exc)})
+            continue
+
+        existing = db.query(Repository).filter(Repository.entry_url == validated_url).first()
+        if existing:
+            repo = existing
+            reused_repos.append(_serialize_repo(repo, db))
+        else:
+            try:
+                detection, hierarchy = probe_and_preview_repository(
+                    validated_url,
+                    respect_robots_txt=payload.respect_robots_txt,
+                    rate_limit_rps=min(payload.rate_limit_rps, 10.0),
+                    include_hierarchy=True,
+                )
+            except Exception as exc:
+                errors.append({"url": validated_url, "error": str(exc)})
+                continue
+
+            inst = get_or_create_institution(db, detection.institution_name, website_url=detection.base_url)
+            repo = Repository(
+                institution_id=inst.id,
+                name=detection.repository_name,
+                base_url=detection.base_url,
+                entry_url=validated_url,
+                scope_type=detection.scope_type,
+                platform_type=detection.platform_type,
+                discovery_strategy=detection.discovery_strategy,
+                api_base_url=detection.api_base_url,
+                oai_pmh_url=detection.oai_pmh_url,
+                robots_policy=detection.robots_policy_summary,
+                concurrency_limit=payload.concurrency_limit,
+                rate_limit_rps=payload.rate_limit_rps,
+                output_directory=payload.output_directory,
+                allowed_formats=[f.lower().lstrip(".") for f in payload.allowed_formats] or ["pdf", "docx"],
+                respect_robots_txt=payload.respect_robots_txt,
+            )
+            db.add(repo)
+            db.flush()
+            if hierarchy:
+                comm_map, coll_map = persist_hierarchy(db, repo, hierarchy)
+                for dsub in hierarchy.direct_submissions:
+                    upsert_submission(db, repo, dsub, comm_map, coll_map)
+            db.commit()
+            created_repos.append(_serialize_repo(repo, db))
+
+        if payload.auto_harvest:
+            job = HarvestingJob(
+                repository_id=repo.id,
+                created_by_user_id=user.id,
+                job_type="harvest",
+                operating_mode=payload.operating_mode,
+                status="queued",
+                date_filter_config=payload.date_filter_config.model_dump(),
+                format_filter_config={
+                    "formats": [f.lower().lstrip(".") for f in payload.allowed_formats] or ["pdf", "docx"],
+                    "include_supplementary": False,
+                    "exclude_incompatible_licenses": False,
+                    "max_items": payload.max_items,
+                },
+                extraction_config=dict(payload.extraction_config or {}),
+                collection_targets=payload.collection_targets.model_dump(exclude_none=True),
+                output_directory=payload.output_directory or repo.output_directory,
+                concurrency=payload.concurrency_limit,
+                rate_limit_rps=payload.rate_limit_rps,
+                current_stage="queued",
+            )
+            db.add(job)
+            db.commit()
+            task_id = dispatch_harvest_job(job.id)
+            job.celery_task_id = task_id
+            db.commit()
+            launched_jobs.append(job.id)
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="repository.batch_registered",
+        resource_type="repository",
+        request=request,
+        details={"created": len(created_repos), "reused": len(reused_repos), "jobs_launched": launched_jobs, "errors": len(errors)},
+    )
+    db.commit()
+    return {
+        "created_count": len(created_repos),
+        "reused_count": len(reused_repos),
+        "jobs_launched": launched_jobs,
+        "created_repositories": created_repos,
+        "reused_repositories": reused_repos,
+        "errors": errors,
+    }
 
 
 @router.get("/{repo_id}")

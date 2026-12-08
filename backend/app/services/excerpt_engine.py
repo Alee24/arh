@@ -55,6 +55,7 @@ class ExtractedExcerptCandidate:
     extraction_method: str
     extraction_seed: int
     is_nested: bool = False
+    parent_passage_id: Optional[str] = None
     overlap_group_id: Optional[str] = None
     pii_detected: bool = False
     pii_types: List[str] = field(default_factory=list)
@@ -406,6 +407,7 @@ def extract_academic_excerpts(
             anchor_s, anchor_e = anchor
             occupied.append((anchor_s, anchor_e))
             overlap_gid = f"OVL-{hashlib.sha256(f'{document_key}:{seed}:{anchor_s}:{anchor_e}'.encode()).hexdigest()[:12].upper()}"
+            parent_pid = f"PAS-{hashlib.sha256(f'{document_key}:{seed}:{anchor_s}:{anchor_e}'.encode()).hexdigest()[:12].upper()}"
 
             for L in lengths:
                 if extraction_method == "sentence_preserving":
@@ -438,6 +440,7 @@ def extract_academic_excerpts(
                         extraction_method=extraction_method,
                         extraction_seed=seed,
                         is_nested=True,
+                        parent_passage_id=parent_pid,
                         overlap_group_id=overlap_gid,
                         pii_detected=pii_found,
                         pii_types=pii_types,

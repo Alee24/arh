@@ -26,6 +26,7 @@ from backend.app.services.corpus_pipeline import (
     DEFAULT_EXTRACTION_CONFIG,
     cleanup_abandoned_temp_files,
     get_temp_root,
+    has_existing_valid_extraction,
     process_local_file_for_excerpts,
 )
 from backend.app.services.date_service import evaluate_date_filter, parse_academic_date
@@ -112,6 +113,18 @@ def download_single_document(
         expected_fmt = doc_file.detected_format or (orig_filename.rsplit(".", 1)[-1].lower() if "." in orig_filename else "pdf")
         stable_id = f"{repo.id}-{sub.id}-{doc_file.id}-{download_url}"
 
+        # Section 17 Idempotency: Skip re-downloading or re-processing when valid accepted
+        # extraction results ALREADY exist for this document under the selected configuration!
+        if operating_mode == "excerpt_only" and has_existing_valid_extraction(db, doc_file.id, extraction_config):
+            return {"status": "skipped_existing", "bytes": 0, "local_path": doc_file.local_path}
+        if (
+            operating_mode == "combined"
+            and doc_file.local_path
+            and Path(doc_file.local_path).is_file()
+            and has_existing_valid_extraction(db, doc_file.id, extraction_config)
+        ):
+            return {"status": "skipped_existing", "bytes": 0, "local_path": doc_file.local_path}
+
         # Skip if already validly downloaded on disk in full_download mode
         if (
             operating_mode == "full_download"
@@ -135,6 +148,7 @@ def download_single_document(
                 repository=repo,
                 harvesting_job_id=job_id,
                 extraction_config=extraction_config,
+                output_base_dir=output_base_dir,
                 delete_source_after=False,
             )
             return {
@@ -423,6 +437,7 @@ def download_single_document(
                             repository=df.submission.repository if df.submission else None,
                             harvesting_job_id=job_id,
                             extraction_config=extraction_config,
+                            output_base_dir=output_base_dir,
                             delete_source_after=(not retain_file),
                         )
                         excerpts_extracted_n = ex_res["excerpts_accepted"]
@@ -506,7 +521,11 @@ def execute_harvesting_job(
         extraction_cfg = dict(DEFAULT_EXTRACTION_CONFIG)
         if isinstance(job.extraction_config, dict):
             extraction_cfg.update(job.extraction_config)
-        target_excerpts_limit = extraction_cfg.get("target_excerpts")
+        collection_targets = dict(job.collection_targets or {})
+        target_excerpts_limit = collection_targets.get("target_excerpts") or extraction_cfg.get("target_excerpts")
+        target_documents_limit = collection_targets.get("target_documents")
+        target_words_limit = collection_targets.get("target_words")
+        target_per_uni_limit = collection_targets.get("target_excerpts_per_university")
         selected_comm_ids = list(job.selected_community_ids or [])
         selected_coll_ids = list(job.selected_collection_ids or [])
         selected_sub_ids = list(job.selected_submission_ids or [])
@@ -546,6 +565,17 @@ def execute_harvesting_job(
         streamed_file_ids: set[int] = set()
         final_status = "completed"
         last_db_flush = 0.0
+
+        def _targets_reached() -> bool:
+            if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
+                return True
+            if target_per_uni_limit and excerpts_extracted_total >= int(target_per_uni_limit):
+                return True
+            if target_documents_limit and completed_count >= int(target_documents_limit):
+                return True
+            if target_words_limit and words_collected_total >= int(target_words_limit):
+                return True
+            return False
 
         def _flush_job_stats(force: bool = False, current_name: Optional[str] = None, total_eligible_override: Optional[int] = None) -> None:
             nonlocal last_db_flush, final_status
@@ -664,7 +694,7 @@ def execute_harvesting_job(
                                         break
 
                             def _on_sub_persisted(sub_obj: AcademicSubmission) -> None:
-                                if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
+                                if _targets_reached():
                                     return
                                 if exclude_incompat_lic and sub_obj.rights_compatible_ml is not True:
                                     return
@@ -718,7 +748,7 @@ def execute_harvesting_job(
                                 on_submission_persisted=_on_sub_persisted,
                                 should_stop=lambda: (
                                     _check_job_control_state(job_id) in {"paused", "cancelled"}
-                                    or bool(target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit))
+                                    or _targets_reached()
                                 ),
                             )
                             # Drain all remaining in-flight downloads from streaming phase
@@ -787,7 +817,7 @@ def execute_harvesting_job(
             return {"status": "completed", "eligible_files": all_eligible_count}
 
         # Phase 3: Concurrent Downloads / Excerpt Extraction for any remaining eligible files
-        if remaining_file_ids and not (target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit)):
+        if remaining_file_ids and not _targets_reached():
             total_target_count = len(streamed_file_ids) + len(remaining_file_ids)
             with SafeHttpClient(
                 rate_limit_rps=rate_limit_rps,
@@ -803,7 +833,7 @@ def execute_harvesting_job(
                         if ctrl in {"paused", "cancelled"}:
                             final_status = ctrl
                             break
-                        if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
+                        if _targets_reached():
                             break
                         while len(future_map) >= max_window:
                             done_now = [f for f in list(future_map.keys()) if f.done()]
@@ -848,6 +878,30 @@ def execute_harvesting_job(
                 leftover.unlink(missing_ok=True)
         cleanup_abandoned_temp_files(out_dir, max_age_seconds=3600)
 
+        # Compute Section 14 target attainment & shortfall report (never counting failed/duplicate samples)
+        shortfall_details: Dict[str, Any] = {}
+        if collection_targets:
+            shortfall_details["targets_configured"] = collection_targets
+            shortfall_details["achieved"] = {
+                "documents_processed": completed_count,
+                "excerpts_accepted": excerpts_extracted_total,
+                "words_collected": words_collected_total,
+            }
+            gaps: Dict[str, int] = {}
+            if target_documents_limit and completed_count < int(target_documents_limit):
+                gaps["documents_shortfall"] = int(target_documents_limit) - completed_count
+            if target_excerpts_limit and excerpts_extracted_total < int(target_excerpts_limit):
+                gaps["excerpts_shortfall"] = int(target_excerpts_limit) - excerpts_extracted_total
+            if target_words_limit and words_collected_total < int(target_words_limit):
+                gaps["words_shortfall"] = int(target_words_limit) - words_collected_total
+            shortfall_details["shortfalls"] = gaps
+            shortfall_details["target_met"] = len(gaps) == 0
+            shortfall_details["excluded_causes"] = {
+                "failed_downloads": failed_count,
+                "duplicates_skipped": dup_count,
+                "rejected_excerpts": excerpts_rejected_total,
+            }
+
         with SessionLocal() as db:
             j = db.get(HarvestingJob, job_id)
             if j:
@@ -856,6 +910,7 @@ def execute_harvesting_job(
                 else:
                     j.status = final_status
                 j.current_stage = final_status
+                j.shortfall_report = shortfall_details
                 j.eta_seconds = 0 if final_status == "completed" else j.eta_seconds
                 if final_status == "completed":
                     j.completed_at = datetime.now(timezone.utc)

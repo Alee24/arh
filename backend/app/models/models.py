@@ -290,6 +290,8 @@ class HarvestingJob(Base):
     date_filter_config: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     format_filter_config: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     extraction_config: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    collection_targets: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    shortfall_report: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     output_directory: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     rate_limit_rps: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
@@ -529,7 +531,10 @@ class ExtractedExcerpt(Base):
     extraction_method: Mapped[str] = mapped_column(String(64), nullable=False, default="exact_word_count")  # exact_word_count, sentence_preserving
     extraction_seed: Mapped[int] = mapped_column(Integer, nullable=False, default=42)
     is_nested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    parent_passage_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     overlap_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    text_file_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    date_flag: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
 
     quality_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     validation_status: Mapped[str] = mapped_column(String(32), nullable=False, default="accepted")  # accepted, rejected, needs_review
@@ -570,6 +575,35 @@ class ExtractedExcerpt(Base):
     revisions: Mapped[List["ExcerptRevision"]] = relationship(
         "ExcerptRevision", back_populates="excerpt", cascade="all, delete-orphan"
     )
+    detector_results: Mapped[List["DetectorResult"]] = relationship(
+        "DetectorResult", back_populates="excerpt", cascade="all, delete-orphan"
+    )
+
+
+class DetectorResult(Base):
+    """Stores externally supplied AI text detector evaluations linked to extracted excerpts via sample_id.
+    Never populated with fabricated/artificial scores."""
+
+    __tablename__ = "detector_results"
+    __table_args__ = (
+        Index("ix_detector_results_sample_detector", "sample_id", "detector_name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    excerpt_id: Mapped[int] = mapped_column(ForeignKey("extracted_excerpts.id", ondelete="CASCADE"), nullable=False, index=True)
+    sample_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    detector_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    detector_version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    ai_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    predicted_label: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    classification_threshold: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    detection_date: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    detection_status: Mapped[str] = mapped_column(String(64), nullable=False, default="completed")
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    imported_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    excerpt: Mapped["ExtractedExcerpt"] = relationship("ExtractedExcerpt", back_populates="detector_results")
 
 
 class ExcerptRevision(Base):

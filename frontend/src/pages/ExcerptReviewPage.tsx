@@ -4,9 +4,12 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
+  FileDown,
   FileSearch,
+  FileText,
   FolderArchive,
   History,
   Loader2,
@@ -15,6 +18,7 @@ import {
   Save,
   Search,
   Sparkles,
+  Upload,
   X,
   XCircle,
 } from 'lucide-react';
@@ -54,6 +58,10 @@ export const ExcerptReviewPage: React.FC = () => {
   const [duplicatesOnly, setDuplicatesOnly] = useState(false);
 
   const [anonymizeExport, setAnonymizeExport] = useState(false);
+  const [txtGroupBy, setTxtGroupBy] = useState<'word_count' | 'university' | 'publication_year' | 'default'>('word_count');
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [importingDetector, setImportingDetector] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [extractingExisting, setExtractingExisting] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -223,7 +231,92 @@ export const ExcerptReviewPage: React.FC = () => {
     }
   };
 
-  const handleExport = async (fmt: 'csv' | 'jsonl' | 'parquet' | 'zip' | 'features_csv' | 'document_summary_csv') => {
+  const toggleSelectRow = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const allOnPageSelected = items.length > 0 && items.every((ex) => selectedIds.has(ex.id));
+  const toggleSelectAllOnPage = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allOnPageSelected) {
+        items.forEach((ex) => next.delete(ex.id));
+      } else {
+        items.forEach((ex) => next.add(ex.id));
+      }
+      return next;
+    });
+  };
+
+  const handleCopyExcerpt = async (ex: ExtractedExcerptRow) => {
+    try {
+      await navigator.clipboard.writeText(ex.excerpt_text);
+      setCopiedId(ex.id);
+      setTimeout(() => setCopiedId((cur) => (cur === ex.id ? null : cur)), 1500);
+    } catch {
+      setError('Clipboard copy was blocked by the browser.');
+    }
+  };
+
+  const handleDownloadSingleTxt = async (ex: ExtractedExcerptRow) => {
+    setError(null);
+    try {
+      const qs = new URLSearchParams({ anonymize_filename: String(anonymizeExport) });
+      await apiDownloadBlob(`/api/excerpts/${ex.id}/txt?${qs.toString()}`, `${ex.sample_id}.txt`);
+    } catch (err: any) {
+      setError(err.message || 'Failed to download TXT file.');
+    }
+  };
+
+  const handleDownloadOriginalDoc = async (ex: ExtractedExcerptRow) => {
+    setError(null);
+    try {
+      await apiDownloadBlob(`/api/documents/${ex.document_id}/download`, `document_${ex.document_id}.pdf`);
+    } catch (err: any) {
+      setError(err.message || 'Original document is not retained on disk.');
+    }
+  };
+
+  const handleImportDetectorResults = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportingDetector(true);
+    setError(null);
+    setStatusBanner(null);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      const token = localStorage.getItem('arh_access_token');
+      const resp = await fetch('/api/excerpts/detector-results/import', {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        body: fd,
+      });
+      if (!resp.ok) {
+        const txt = await resp.text();
+        throw new Error(txt || `Import failed (HTTP ${resp.status})`);
+      }
+      const res = await resp.json();
+      setStatusBanner(
+        `Imported ${res.imported_count} external AI detector results (read ${res.rows_read} rows, ${res.skipped_unmatched} unmatched sample IDs).`
+      );
+      await loadExcerpts();
+    } catch (err: any) {
+      setError(err.message || 'Failed to import detector results.');
+    } finally {
+      setImportingDetector(false);
+    }
+  };
+
+  const handleExport = async (
+    fmt: 'csv' | 'jsonl' | 'parquet' | 'zip' | 'features_csv' | 'document_summary_csv' | 'research_csv' | 'detector_csv' | 'txt_zip' | 'research_bundle_zip'
+  ) => {
     setExporting(true);
     setError(null);
     try {
@@ -234,23 +327,36 @@ export const ExcerptReviewPage: React.FC = () => {
         zip: 'zip',
         features_csv: 'csv',
         document_summary_csv: 'csv',
+        research_csv: 'csv',
+        detector_csv: 'csv',
+        txt_zip: 'zip',
+        research_bundle_zip: 'zip',
       };
-      const namePrefix =
-        fmt === 'document_summary_csv'
-          ? 'per_document_stylometrics_ai'
-          : fmt === 'features_csv'
-          ? 'linguistic_features_matrix'
-          : 'academic_corpus_excerpts_stylometrics_ai';
-      await apiDownloadBlob('/api/excerpts/export', `${namePrefix}.${extMap[fmt]}`, {
+      const namePrefixMap: Record<string, string> = {
+        document_summary_csv: 'per_document_stylometrics_ai',
+        features_csv: 'linguistic_features_matrix',
+        research_csv: 'research_dataset_38col',
+        detector_csv: 'detector_testing_dataset',
+        txt_zip: `excerpts_txt_${txtGroupBy}`,
+        research_bundle_zip: 'research_dataset_bundle',
+        csv: 'academic_corpus_excerpts_stylometrics_ai',
+        jsonl: 'academic_corpus_excerpts',
+        parquet: 'academic_corpus_excerpts',
+        zip: 'academic_corpus_bundle',
+      };
+      await apiDownloadBlob('/api/excerpts/export', `${namePrefixMap[fmt]}.${extMap[fmt]}`, {
         method: 'POST',
         body: JSON.stringify({
           format: fmt,
+          excerpt_ids: selectedIds.size > 0 ? Array.from(selectedIds) : null,
           repository_id: repoFilter ? Number(repoFilter) : null,
           target_word_count: lengthFilter ? Number(lengthFilter) : null,
           section_name: sectionFilter || null,
           validation_status: valFilter || 'accepted',
           verification_status: verFilter || null,
           anonymize: anonymizeExport,
+          anonymize_filenames: anonymizeExport,
+          txt_group_by: txtGroupBy,
           include_linguistic_features: true,
         }),
       });
@@ -286,14 +392,42 @@ export const ExcerptReviewPage: React.FC = () => {
           <button
             type="button"
             disabled={exporting || total === 0}
-            onClick={() => handleExport('zip')}
+            onClick={() => handleExport('research_bundle_zip')}
             className="btn-primary text-xs"
+            title="Export Section 10 research_dataset/ ZIP tree (pure TXT files + 38-col CSVs + detector_testing_dataset.csv + manifest)"
           >
             {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderArchive className="h-4 w-4" />}
-            Export Dataset Bundle (ZIP)
+            {selectedIds.size > 0 ? `Research Bundle (${selectedIds.size})` : 'Research Dataset (TXT+CSV ZIP)'}
           </button>
+          <button
+            type="button"
+            disabled={exporting || total === 0}
+            onClick={() => handleExport('txt_zip')}
+            className="btn-secondary text-xs"
+            title="Export individual pure-prose UTF-8 .txt files in a ZIP grouped by word count, university, or year"
+          >
+            <FileText className="h-3.5 w-3.5" />
+            TXT ZIP ({txtGroupBy})
+          </button>
+          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('research_csv')} className="btn-secondary text-xs">
+            Research CSV (38 cols)
+          </button>
+          <button
+            type="button"
+            disabled={exporting || total === 0}
+            onClick={() => handleExport('detector_csv')}
+            className="btn-secondary text-xs"
+            title="Export simplified 14-column detector_testing_dataset.csv with empty detector columns"
+          >
+            Detector Testing CSV
+          </button>
+          <label className="btn-secondary cursor-pointer text-xs" title="Import completed external AI detector results CSV/JSONL linked via sample_id">
+            {importingDetector ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+            {importingDetector ? 'Importing...' : 'Import Detector Results'}
+            <input type="file" accept=".csv,.jsonl,.json" onChange={handleImportDetectorResults} className="hidden" />
+          </label>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('csv')} className="btn-secondary text-xs">
-            Full CSV (96 cols)
+            Stylometrics CSV (96 cols)
           </button>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('document_summary_csv')} className="btn-secondary text-xs">
             Per-File AI CSV
@@ -304,9 +438,44 @@ export const ExcerptReviewPage: React.FC = () => {
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('parquet')} className="btn-secondary text-xs">
             Parquet
           </button>
-          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('features_csv')} className="btn-secondary text-xs">
-            Features Matrix CSV
-          </button>
+        </div>
+      </div>
+
+      {/* TXT Archive Grouping & Anonymization Options Bar (Section 12 & 16) */}
+      <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="font-semibold text-slate-700 dark:text-slate-300">
+            {selectedIds.size > 0 ? `${selectedIds.size} excerpt(s) selected for export` : 'Exporting all filtered excerpts'}
+          </span>
+          {selectedIds.size > 0 && (
+            <button type="button" onClick={() => setSelectedIds(new Set())} className="text-brand-600 hover:underline">
+              Clear selection
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-4">
+          <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+            <span>TXT ZIP Group By:</span>
+            <select
+              value={txtGroupBy}
+              onChange={(e) => setTxtGroupBy(e.target.value as any)}
+              className="input-field py-0.5 text-xs"
+            >
+              <option value="word_count">Word Count (100/250/500/1000)</option>
+              <option value="university">University</option>
+              <option value="publication_year">Publication Year</option>
+              <option value="default">University / Year / Word Count</option>
+            </select>
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={anonymizeExport}
+              onChange={(e) => setAnonymizeExport(e.target.checked)}
+              className="rounded border-slate-300 text-brand-600"
+            />
+            Anonymize TXT filenames (sample_id only)
+          </label>
         </div>
       </div>
 
@@ -409,6 +578,15 @@ export const ExcerptReviewPage: React.FC = () => {
           <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
             <thead className="bg-slate-50 text-left font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
               <tr>
+                <th className="w-10 px-3 py-3">
+                  <input
+                    type="checkbox"
+                    checked={allOnPageSelected}
+                    onChange={toggleSelectAllOnPage}
+                    aria-label="Select all excerpts on page"
+                    className="rounded border-slate-300 text-brand-600"
+                  />
+                </th>
                 <th className="px-4 py-3">Sample / Source Document</th>
                 <th className="px-4 py-3">Excerpt Preview</th>
                 <th className="px-4 py-3">Section & Pages</th>
@@ -422,13 +600,22 @@ export const ExcerptReviewPage: React.FC = () => {
             <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
               {items.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-6 py-12 text-center text-slate-400">
+                  <td colSpan={9} className="px-6 py-12 text-center text-slate-400">
                     No extracted excerpts found yet. Launch a Mode A/C extraction job, upload local documents in Local Processing, or click "Extract From Downloaded Docs" above.
                   </td>
                 </tr>
               ) : (
                 items.map((ex) => (
-                  <tr key={ex.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <tr key={ex.id} className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${selectedIds.has(ex.id) ? 'bg-brand-50/40 dark:bg-brand-950/20' : ''}`}>
+                    <td className="px-3 py-3">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(ex.id)}
+                        onChange={() => toggleSelectRow(ex.id)}
+                        aria-label={`Select ${ex.sample_id}`}
+                        className="rounded border-slate-300 text-brand-600"
+                      />
+                    </td>
                     <td className="max-w-[200px] px-4 py-3">
                       <div className="font-mono text-[11px] font-semibold text-brand-600 dark:text-brand-400">{ex.sample_id}</div>
                       <div className="line-clamp-2 font-medium text-slate-900 dark:text-slate-100" title={ex.document_title}>
@@ -498,6 +685,43 @@ export const ExcerptReviewPage: React.FC = () => {
                       <div className="inline-flex items-center gap-1">
                         <button
                           type="button"
+                          onClick={() => handleCopyExcerpt(ex)}
+                          className="rounded p-1.5 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                          title="Copy verbatim excerpt text"
+                        >
+                          {copiedId === ex.id ? <Check className="h-4 w-4 text-emerald-600" /> : <Copy className="h-4 w-4" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadSingleTxt(ex)}
+                          className="rounded p-1.5 text-indigo-600 hover:bg-indigo-50 dark:text-indigo-400 dark:hover:bg-indigo-950"
+                          title="Download pure-prose UTF-8 .txt file"
+                        >
+                          <FileDown className="h-4 w-4" />
+                        </button>
+                        {ex.submission_url && ex.submission_url.startsWith('http') && (
+                          <a
+                            href={ex.submission_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="rounded p-1.5 text-slate-500 hover:bg-slate-100 dark:text-slate-400 dark:hover:bg-slate-800"
+                            title="Open original repository submission"
+                          >
+                            <ExternalLink className="h-4 w-4" />
+                          </a>
+                        )}
+                        {ex.has_original_file && (
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadOriginalDoc(ex)}
+                            className="rounded p-1.5 text-teal-600 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-teal-950"
+                            title="Download retained original document"
+                          >
+                            <Download className="h-4 w-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
                           onClick={() => handleReviewAction(ex.id, 'approved')}
                           className="rounded p-1.5 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950"
                           title="Approve excerpt"
@@ -516,7 +740,7 @@ export const ExcerptReviewPage: React.FC = () => {
                           type="button"
                           onClick={() => openDetail(ex.id)}
                           className="rounded p-1.5 text-brand-600 hover:bg-brand-50 dark:text-brand-400 dark:hover:bg-brand-950"
-                          title="Inspect, edit, re-extract, or view stylometrics"
+                          title="Inspect, edit, re-extract, or view details"
                         >
                           <FileSearch className="h-4 w-4" />
                         </button>
@@ -785,6 +1009,43 @@ export const ExcerptReviewPage: React.FC = () => {
                     <pre className="max-h-60 overflow-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
                       {JSON.stringify(active.linguistic_features, null, 2)}
                     </pre>
+                  </div>
+                </div>
+              )}
+
+              {/* Imported External AI Detector Results (Section 12) */}
+              {(active.detector_results || []).length > 0 && (
+                <div>
+                  <h4 className="mb-1.5 font-semibold uppercase text-slate-500">
+                    Imported External AI Detector Results ({active.detector_results!.length})
+                  </h4>
+                  <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                    <table className="min-w-full divide-y divide-slate-200 font-mono text-[11px] dark:divide-slate-800">
+                      <thead className="bg-slate-50 dark:bg-slate-950">
+                        <tr>
+                          <th className="px-3 py-1.5 text-left">Detector</th>
+                          <th className="px-3 py-1.5 text-left">Version</th>
+                          <th className="px-3 py-1.5 text-left">AI Score</th>
+                          <th className="px-3 py-1.5 text-left">Predicted Label</th>
+                          <th className="px-3 py-1.5 text-left">Threshold</th>
+                          <th className="px-3 py-1.5 text-left">Date</th>
+                          <th className="px-3 py-1.5 text-left">Notes</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                        {active.detector_results!.map((dr) => (
+                          <tr key={dr.id}>
+                            <td className="px-3 py-1.5 font-semibold">{dr.detector_name}</td>
+                            <td className="px-3 py-1.5">{dr.detector_version || '—'}</td>
+                            <td className="px-3 py-1.5">{dr.ai_score !== null && dr.ai_score !== undefined ? dr.ai_score : '—'}</td>
+                            <td className="px-3 py-1.5">{dr.predicted_label || '—'}</td>
+                            <td className="px-3 py-1.5">{dr.classification_threshold ?? '—'}</td>
+                            <td className="px-3 py-1.5">{dr.detection_date || '—'}</td>
+                            <td className="px-3 py-1.5">{dr.notes || '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               )}

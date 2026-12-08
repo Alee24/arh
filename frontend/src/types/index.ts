@@ -213,6 +213,11 @@ export interface ExtractedExcerptRow {
   extraction_date: string;
   dataset_version: string;
   dataset_split: string;
+  document_code?: string;
+  parent_passage_id?: string;
+  text_file_path?: string;
+  date_flag?: string;
+  has_original_file?: boolean;
   has_linguistic_features: boolean;
   ai_predictability_score?: number | null;
   ai_predictability_pct?: number | null;
@@ -221,6 +226,17 @@ export interface ExtractedExcerptRow {
   ling_burstiness_index?: number | null;
   ling_flesch_reading_ease?: number | null;
   linguistic_features?: Record<string, any> | null;
+  detector_results?: {
+    id: number;
+    detector_name: string;
+    detector_version?: string | null;
+    ai_score?: number | null;
+    predicted_label?: string | null;
+    classification_threshold?: number | null;
+    detection_date?: string | null;
+    detection_status: string;
+    notes?: string | null;
+  }[];
   revisions?: {
     id: number;
     action: string;

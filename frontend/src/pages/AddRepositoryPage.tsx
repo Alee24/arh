@@ -87,6 +87,13 @@ export const AddRepositoryPage: React.FC = () => {
   const [customLengthsText, setCustomLengthsText] = useState('');
   const [excerptsPerDoc, setExcerptsPerDoc] = useState(1);
   const [targetExcerpts, setTargetExcerpts] = useState('');
+  const [targetDocuments, setTargetDocuments] = useState('');
+  const [targetWords, setTargetWords] = useState('');
+  const [targetPerUni, setTargetPerUni] = useState('');
+  const [filenameStyle, setFilenameStyle] = useState<'doc_id' | 'with_title'>('doc_id');
+  const [batchUrlsText, setBatchUrlsText] = useState('');
+  const [batchSubmitting, setBatchSubmitting] = useState(false);
+  const [batchResult, setBatchResult] = useState<any | null>(null);
   const [extractionStrategy, setExtractionStrategy] = useState<'middle_body' | 'random' | 'section_specific' | 'stratified'>('middle_body');
   const [extractionMethod, setExtractionMethod] = useState<'exact_word_count' | 'sentence_preserving'>('exact_word_count');
   const [sentenceTolerancePct, setSentenceTolerancePct] = useState(15);
@@ -238,6 +245,9 @@ export const AddRepositoryPage: React.FC = () => {
           .filter((n) => !Number.isNaN(n) && n >= 20);
         const mergedLengths = Array.from(new Set([...wordLengths, ...customLens])).sort((a, b) => a - b);
         const parsedTargetExcerpts = targetExcerpts.trim() ? parseInt(targetExcerpts.trim(), 10) : null;
+        const parsedTargetDocs = targetDocuments.trim() ? parseInt(targetDocuments.trim(), 10) : null;
+        const parsedTargetWords = targetWords.trim() ? parseInt(targetWords.trim(), 10) : null;
+        const parsedTargetPerUni = targetPerUni.trim() ? parseInt(targetPerUni.trim(), 10) : null;
 
         await apiRequest('/api/jobs', {
           method: 'POST',
@@ -280,7 +290,14 @@ export const AddRepositoryPage: React.FC = () => {
               cutoff_date: publishedBefore.trim() || '2021-01-01',
               retain_original_documents: operatingMode !== 'excerpt_only',
               target_excerpts: parsedTargetExcerpts && !Number.isNaN(parsedTargetExcerpts) ? parsedTargetExcerpts : null,
+              filename_style: filenameStyle,
               exclusion_rules: { exclude_pii_blocks: excludePiiBlocks },
+            },
+            collection_targets: {
+              target_documents: parsedTargetDocs && !Number.isNaN(parsedTargetDocs) ? parsedTargetDocs : null,
+              target_excerpts: parsedTargetExcerpts && !Number.isNaN(parsedTargetExcerpts) ? parsedTargetExcerpts : null,
+              target_words: parsedTargetWords && !Number.isNaN(parsedTargetWords) ? parsedTargetWords : null,
+              target_excerpts_per_university: parsedTargetPerUni && !Number.isNaN(parsedTargetPerUni) ? parsedTargetPerUni : null,
             },
           }),
         });
@@ -508,6 +525,100 @@ export const AddRepositoryPage: React.FC = () => {
           <span>Supports DSpace 5-8, EPrints, InvenioRDM, Digital Commons, OAI-PMH, custom web & direct links.</span>
         </div>
       </form>
+
+      {/* Batch Multi-Repository URL Input (Section 2) */}
+      <div className="card p-6 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Batch Multi-Repository URLs (Optional)
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Paste multiple university repository, community, collection, or submission URLs (one per line) to register and harvest them together with your date filters, excerpt settings, and collection targets below.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={batchSubmitting || !batchUrlsText.trim()}
+            onClick={async () => {
+              const urls = batchUrlsText.split(/\r?\n/).map((u) => u.trim()).filter(Boolean);
+              if (urls.length === 0) return;
+              setError(null);
+              setBatchResult(null);
+              setBatchSubmitting(true);
+              try {
+                const customLens = customLengthsText.split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => !Number.isNaN(n) && n >= 20);
+                const mergedLengths = Array.from(new Set([...wordLengths, ...customLens])).sort((a, b) => a - b);
+                const parsedMax = maxItems.trim() ? parseInt(maxItems.trim(), 10) : null;
+                const res = await apiRequest<any>('/api/repositories/batch', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    urls,
+                    output_directory: outputDir.trim() || null,
+                    concurrency_limit: concurrency,
+                    rate_limit_rps: rateLimitRps,
+                    respect_robots_txt: respectRobots,
+                    allowed_formats: allowedFormats.length ? allowedFormats : ['pdf', 'docx'],
+                    auto_harvest: true,
+                    operating_mode: operatingMode,
+                    max_items: parsedMax && !Number.isNaN(parsedMax) && parsedMax > 0 ? parsedMax : null,
+                    date_filter_config: {
+                      date_field: dateField,
+                      start_date: startDate || null,
+                      end_date: endDate || null,
+                      published_before: publishedBefore || null,
+                      uploaded_before: uploadedBefore || null,
+                      exclude_missing_or_ambiguous: excludeMissingDates,
+                    },
+                    extraction_config: {
+                      word_lengths: mergedLengths.length ? mergedLengths : [100, 250, 500, 1000],
+                      excerpts_per_document: excerptsPerDoc,
+                      extraction_strategy: extractionStrategy,
+                      extraction_method: extractionMethod,
+                      nested_mode: nestedMode,
+                      random_seed: randomSeed,
+                      enable_ocr: enableOcr,
+                      filename_style: filenameStyle,
+                      cutoff_date: publishedBefore.trim() || '2021-01-01',
+                      retain_original_documents: operatingMode !== 'excerpt_only',
+                    },
+                    collection_targets: {
+                      target_documents: targetDocuments.trim() ? parseInt(targetDocuments.trim(), 10) : null,
+                      target_excerpts: targetExcerpts.trim() ? parseInt(targetExcerpts.trim(), 10) : null,
+                      target_words: targetWords.trim() ? parseInt(targetWords.trim(), 10) : null,
+                      target_excerpts_per_university: targetPerUni.trim() ? parseInt(targetPerUni.trim(), 10) : null,
+                    },
+                  }),
+                });
+                setBatchResult(res);
+                if ((res.jobs_launched || []).length > 0 && (res.errors || []).length === 0) {
+                  navigate('/jobs');
+                }
+              } catch (err: any) {
+                setError(err.message || 'Batch repository submission failed.');
+              } finally {
+                setBatchSubmitting(false);
+              }
+            }}
+            className="btn-primary text-xs"
+          >
+            {batchSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+            {batchSubmitting ? 'Registering & Launching...' : 'Register & Harvest All URLs'}
+          </button>
+        </div>
+        <textarea
+          rows={3}
+          value={batchUrlsText}
+          onChange={(e) => setBatchUrlsText(e.target.value)}
+          placeholder={'https://erepository.uonbi.ac.ke/\nhttps://su-plus.strathmore.edu/\nhttps://ir-library.ku.ac.ke/'}
+          className="input-field font-mono text-xs"
+        />
+        {batchResult && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
+            Batch completed: {batchResult.created_count} created, {batchResult.reused_count} reused, {(batchResult.jobs_launched || []).length} jobs launched, {(batchResult.errors || []).length} errors.
+          </div>
+        )}
+      </div>
 
       {/* Detection Banner */}
       {probeResult && (
@@ -752,10 +863,28 @@ export const AddRepositoryPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
-              <div className="flex flex-wrap gap-4 text-slate-600 dark:text-slate-300">
-                <label className="inline-flex items-center gap-1.5">
-                  <input type="checkbox" checked={nestedMode} onChange={(e) => setNestedMode(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
-                  Nested excerpts (same passage across lengths)
+              <div className="flex flex-wrap items-center gap-4 text-slate-600 dark:text-slate-300">
+                <label className="inline-flex items-center gap-1.5 font-medium">
+                  <span>Passage Mode:</span>
+                  <select
+                    value={nestedMode ? 'nested' : 'independent'}
+                    onChange={(e) => setNestedMode(e.target.value === 'nested')}
+                    className="input-field py-1 text-xs"
+                  >
+                    <option value="independent">Independent (Non-Overlapping Passages)</option>
+                    <option value="nested">Nested (100/250/500 Derived from Same 1,000w Passage)</option>
+                  </select>
+                </label>
+                <label className="inline-flex items-center gap-1.5 font-medium">
+                  <span>TXT Filename:</span>
+                  <select
+                    value={filenameStyle}
+                    onChange={(e) => setFilenameStyle(e.target.value as 'doc_id' | 'with_title')}
+                    className="input-field py-1 text-xs font-mono"
+                  >
+                    <option value="doc_id">YYYY-MM-DD_DOC000001_100words.txt</option>
+                    <option value="with_title">YYYY-MM-DD_DOC000001_Title_100words.txt</option>
+                  </select>
                 </label>
                 <label className="inline-flex items-center gap-1.5">
                   <input type="checkbox" checked={enableOcr} onChange={(e) => setEnableOcr(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
@@ -765,6 +894,65 @@ export const AddRepositoryPage: React.FC = () => {
                   <input type="checkbox" checked={excludePiiBlocks} onChange={(e) => setExcludePiiBlocks(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
                   Exclude blocks containing PII
                 </label>
+              </div>
+              {/* Collection Targets (Section 14 — supports up to 60,000+ source documents) */}
+              <div className="grid grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-white/70 p-3 dark:border-slate-800 dark:bg-slate-900/50 sm:grid-cols-4">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Target Documents (up to 60,000+)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500000}
+                    value={targetDocuments}
+                    onChange={(e) => setTargetDocuments(e.target.value)}
+                    placeholder="Blank = unlimited"
+                    className="input-field py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Target Accepted Excerpts
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={2000000}
+                    value={targetExcerpts}
+                    onChange={(e) => setTargetExcerpts(e.target.value)}
+                    placeholder="Blank = unlimited"
+                    className="input-field py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Target Total Words
+                  </label>
+                  <input
+                    type="number"
+                    min={100}
+                    max={500000000}
+                    value={targetWords}
+                    onChange={(e) => setTargetWords(e.target.value)}
+                    placeholder="e.g. 500000"
+                    className="input-field py-1 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Target Excerpts / University
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500000}
+                    value={targetPerUni}
+                    onChange={(e) => setTargetPerUni(e.target.value)}
+                    placeholder="e.g. 1000"
+                    className="input-field py-1 font-mono text-xs"
+                  />
+                </div>
               </div>
               {(() => {
                 const isUnlimited = !maxItems.trim();

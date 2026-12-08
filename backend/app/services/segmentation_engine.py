@@ -25,6 +25,7 @@ ELIGIBLE_BODY_SECTIONS = {
     "introduction",
     "background",
     "literature_review",
+    "theoretical_framework",
     "methodology",
     "results",
     "discussion",
@@ -63,7 +64,8 @@ SECTION_PATTERNS: List[Tuple[str, str, re.Pattern[str], float]] = [
     # Eligible academic body sections (supporting international university conventions)
     ("background", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:background\s+(?:of|to)\s+the\s+study|study\s+background|historical\s+background|problem\s+statement|statement\s+of\s+the\s+problem)\s*$", re.I), 0.88),
     ("introduction", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:general\s+)?introduction(?:\s+and\s+background)?\s*$", re.I), 0.92),
-    ("literature_review", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:literature\s+review|review\s+of\s+(?:related\s+)?literature|related\s+work|theoretical\s+(?:and\s+empirical\s+)?(?:framework|review)|conceptual\s+framework|prior\s+research)\s*$", re.I), 0.94),
+    ("theoretical_framework", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:theoretical\s+(?:and\s+conceptual\s+)?framework|conceptual\s+framework|theoretical\s+underpinnings?|theoretical\s+perspective)\s*$", re.I), 0.93),
+    ("literature_review", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:literature\s+review|review\s+of\s+(?:related\s+)?literature|related\s+work|theoretical\s+and\s+empirical\s+review|prior\s+research)\s*$", re.I), 0.94),
     ("methodology", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:research\s+)?(?:methodology|methods|materials\s+and\s+methods|methods\s+and\s+materials|experimental\s+(?:design|methods|setup)|research\s+design(?:\s+and\s+methodology)?|study\s+design|data\s+and\s+methods)\s*$", re.I), 0.94),
     ("results", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:results|findings|research\s+findings|data\s+analysis(?:\s*,?\s*presentation)?(?:\s+and\s+interpretation)?|empirical\s+results|experimental\s+results|results\s+and\s+analysis)\s*$", re.I), 0.92),
     ("discussion", "eligible_body", re.compile(HEADING_NUM_PREFIX + r"(?:discussion|results\s+and\s+discussion|findings\s+and\s+discussion|discussion\s+of\s+(?:results|findings)|analysis\s+and\s+discussion)\s*$", re.I), 0.92),

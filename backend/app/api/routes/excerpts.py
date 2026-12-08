@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile, status
+from fastapi.responses import FileResponse, PlainTextResponse
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
@@ -23,6 +23,7 @@ from backend.app.db.session import get_db
 from backend.app.models.models import (
     AcademicSubmission,
     DateMetadata,
+    DetectorResult,
     DocumentFile,
     DocumentSection,
     ExcerptRevision,
@@ -55,6 +56,17 @@ from backend.app.services.discovery_service import get_or_create_institution
 from backend.app.services.excerpt_engine import count_words
 from backend.app.services.file_validator import validate_downloaded_file
 from backend.app.services.quality_dedup_service import compute_simhash64, compute_text_sha256, evaluate_excerpt_quality
+from backend.app.services.research_export_service import (
+    DETECTOR_TESTING_CSV_COLUMNS,
+    RESEARCH_CSV_COLUMNS,
+    build_excerpt_txt_filename,
+    export_research_dataset_bundle,
+    export_txt_zip_archive,
+    format_document_code,
+    import_detector_results_file,
+    serialize_detector_testing_rows,
+    serialize_excerpt_research_row,
+)
 from backend.app.services.stylometrics_service import (
     extract_linguistic_features,
     extract_linguistic_features_batch,
@@ -82,9 +94,31 @@ def _serialize_excerpt(ex: ExtractedExcerpt, *, include_detail: bool = False) ->
     burst_info = feats.get("sentence_length_burstiness") if isinstance(feats.get("sentence_length_burstiness"), dict) else {}
     read_info = feats.get("readability_scores") if isinstance(feats.get("readability_scores"), dict) else {}
 
+    df_obj = ex.document_file
+    has_original_file = bool(df_obj and df_obj.local_path and Path(df_obj.local_path).is_file())
+    det_res = [
+        {
+            "id": dr.id,
+            "detector_name": dr.detector_name,
+            "detector_version": dr.detector_version,
+            "ai_score": dr.ai_score,
+            "predicted_label": dr.predicted_label,
+            "classification_threshold": dr.classification_threshold,
+            "detection_date": dr.detection_date,
+            "detection_status": dr.detection_status,
+            "notes": dr.notes,
+        }
+        for dr in (ex.detector_results or [])
+    ]
+
     payload: Dict[str, Any] = {
         "id": ex.id,
         **row,
+        "document_code": format_document_code(ex.document_file_id),
+        "parent_passage_id": ex.parent_passage_id or ex.overlap_group_id or "",
+        "text_file_path": ex.text_file_path or "",
+        "date_flag": ex.date_flag or "",
+        "has_original_file": has_original_file,
         "original_excerpt_text": ex.original_excerpt_text,
         "validation_status": ex.validation_status,
         "rejection_reasons": ex.rejection_reasons or [],
@@ -105,6 +139,7 @@ def _serialize_excerpt(ex: ExtractedExcerpt, *, include_detail: bool = False) ->
         "stylo_mattr": feats.get("mattr"),
         "ling_burstiness_index": burst_info.get("burstiness_index"),
         "ling_flesch_reading_ease": read_info.get("flesch_reading_ease"),
+        "detector_results": det_res,
     }
     if include_detail:
         payload["quality_metrics"] = ex.quality_metrics or {}
@@ -746,6 +781,62 @@ def extract_excerpts_from_existing_documents(
     }
 
 
+@router.get("/{excerpt_id}/txt")
+def download_excerpt_txt(
+    excerpt_id: int,
+    filename_style: str = "doc_id",
+    anonymize_filename: bool = False,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Download an individual pure-prose UTF-8 .txt file containing ONLY the extracted academic prose
+    (no titles, author names, headers, metadata, or word counts — Section 9 & 16)."""
+    ex = db.get(ExtractedExcerpt, excerpt_id)
+    if not ex:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Excerpt not found.")
+    fname = build_excerpt_txt_filename(
+        ex,
+        filename_style="with_title" if filename_style == "with_title" else "doc_id",
+        anonymize_filenames=anonymize_filename,
+    )
+    pure_prose = (ex.excerpt_text or "").strip() + "\n"
+    return Response(
+        content=pure_prose.encode("utf-8"),
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.post("/detector-results/import")
+async def import_external_detector_results(
+    file: UploadFile = File(...),
+    request: Request = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+):
+    """Import completed external AI detector results (CSV/JSONL) and link them to samples via sample_id (Section 12)."""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty.")
+    res = import_detector_results_file(
+        db,
+        raw_bytes=raw,
+        filename=file.filename or "detector_results.csv",
+        user_id=user.id,
+    )
+    if request is not None:
+        record_audit_log(
+            db,
+            user_id=user.id,
+            action="excerpts.detector_results_imported",
+            resource_type="detector_result",
+            request=request,
+            details=res,
+        )
+        db.commit()
+    return res
+
+
 @router.post("/compute-all-features")
 def compute_all_stylometrics_and_ai_scores(
     repository_id: Optional[int] = None,
@@ -843,6 +934,8 @@ def export_excerpts_endpoint(
                     continue
 
     q = db.query(ExtractedExcerpt)
+    if payload.excerpt_ids:
+        q = q.filter(ExtractedExcerpt.id.in_([int(i) for i in payload.excerpt_ids if int(i) > 0]))
     if repo_ids:
         q = q.filter(ExtractedExcerpt.repository_id.in_(repo_ids))
     if payload.harvesting_job_id:
@@ -869,6 +962,96 @@ def export_excerpts_endpoint(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No extracted excerpts found for the selected repositories yet. Harvest or download documents first.",
         )
+
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    slug = payload.dataset_name.replace(" ", "_")
+    target_rows = accepted if accepted else all_matching
+
+    # Fast dedicated Section 9 / 10 / 11 / 12 exports (pure TXT ZIP, Detector Testing CSV, Research 38-col CSV, Research Bundle ZIP)
+    if payload.format == "txt_zip":
+        fd, zip_path = tempfile.mkstemp(prefix="arh_txt_archive_", suffix=".zip")
+        os.close(fd)
+        export_txt_zip_archive(
+            target_rows,
+            zip_path=Path(zip_path),
+            group_by=payload.txt_group_by,
+            filename_style=payload.filename_style,
+            anonymize_filenames=payload.anonymize_filenames or payload.anonymize,
+        )
+        record_audit_log(
+            db,
+            user_id=user.id,
+            action="excerpts.txt_zip_exported",
+            resource_type="extracted_excerpt",
+            request=request,
+            details={"count": len(target_rows), "group_by": payload.txt_group_by, "anonymized": payload.anonymize_filenames or payload.anonymize},
+        )
+        db.commit()
+        return FileResponse(
+            path=zip_path,
+            media_type="application/zip",
+            filename=f"{slug}_txt_{payload.txt_group_by}_{ts}.zip",
+            background=BackgroundTask(_unlink_path, zip_path),
+        )
+
+    if payload.format in {"research_csv", "detector_csv", "research_bundle_zip"}:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="arh_research_export_"))
+        try:
+            export_research_dataset_bundle(
+                db,
+                export_root=tmp_dir,
+                dataset_name=payload.dataset_name,
+                dataset_version=payload.dataset_version,
+                excerpts=target_rows,
+                rejected_excerpts=rejected,
+                filename_style=payload.filename_style,
+                anonymize_filenames=payload.anonymize_filenames or payload.anonymize,
+                retain_original_documents=payload.retain_original_documents,
+                historical_cutoff_date=payload.historical_cutoff_date,
+            )
+            record_audit_log(
+                db,
+                user_id=user.id,
+                action="excerpts.exported",
+                resource_type="extracted_excerpt",
+                request=request,
+                details={"format": payload.format, "count": len(target_rows), "repository_ids": repo_ids},
+            )
+            db.commit()
+
+            if payload.format == "research_csv":
+                target = tmp_dir / "research_dataset" / "exports" / "combined_dataset.csv"
+                return FileResponse(
+                    path=str(target),
+                    media_type="text/csv; charset=utf-8",
+                    filename=f"{slug}_research_dataset_{ts}.csv",
+                    background=BackgroundTask(_unlink_path, str(tmp_dir)),
+                )
+            if payload.format == "detector_csv":
+                target = tmp_dir / "research_dataset" / "exports" / "detector_testing_dataset.csv"
+                return FileResponse(
+                    path=str(target),
+                    media_type="text/csv; charset=utf-8",
+                    filename=f"{slug}_detector_testing_dataset_{ts}.csv",
+                    background=BackgroundTask(_unlink_path, str(tmp_dir)),
+                )
+            # Full Section 10 research_dataset/ ZIP tree
+            fd, zip_path = tempfile.mkstemp(prefix="arh_research_bundle_", suffix=".zip")
+            os.close(fd)
+            with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for item in sorted(tmp_dir.rglob("*")):
+                    if item.is_file():
+                        zf.write(item, arcname=item.relative_to(tmp_dir).as_posix())
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return FileResponse(
+                path=zip_path,
+                media_type="application/zip",
+                filename=f"{slug}_research_dataset_v{payload.dataset_version}_{ts}.zip",
+                background=BackgroundTask(_unlink_path, zip_path),
+            )
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
 
     # Include full stylometric, linguistic & AI predictability columns by default (features are cached
     # in PostgreSQL and batched via spaCy nlp.pipe() so exports stay fast and cleanly laid out).

@@ -104,6 +104,31 @@ class PreviewEligibleRequest(BaseModel):
     exclude_incompatible_licenses: bool = False
 
 
+class CollectionTargetsSchema(BaseModel):
+    target_documents: Optional[int] = Field(default=None, ge=1, le=500000)
+    target_excerpts: Optional[int] = Field(default=None, ge=1, le=2000000)
+    target_words: Optional[int] = Field(default=None, ge=100, le=500000000)
+    target_universities: Optional[int] = Field(default=None, ge=1, le=1000)
+    target_excerpts_per_university: Optional[int] = Field(default=None, ge=1, le=500000)
+    target_excerpts_per_discipline: Optional[int] = Field(default=None, ge=1, le=500000)
+    target_excerpts_per_length: Dict[int, int] = Field(default_factory=dict)
+
+
+class BatchRepositoriesRequest(BaseModel):
+    urls: List[str] = Field(min_length=1, max_length=100)
+    output_directory: Optional[str] = None
+    concurrency_limit: int = Field(default=8, ge=1, le=32)
+    rate_limit_rps: float = Field(default=6.0, gt=0.05, le=50.0)
+    respect_robots_txt: bool = True
+    allowed_formats: List[str] = Field(default_factory=lambda: ["pdf", "docx"])
+    auto_harvest: bool = True
+    operating_mode: str = Field(default="excerpt_only", pattern="^(excerpt_only|full_download|combined)$")
+    date_filter_config: DateFilterConfig = Field(default_factory=DateFilterConfig)
+    extraction_config: Dict[str, Any] = Field(default_factory=dict)
+    collection_targets: CollectionTargetsSchema = Field(default_factory=CollectionTargetsSchema)
+    max_items: Optional[int] = Field(default=None, ge=1, le=500000)
+
+
 class ExtractionConfigSchema(BaseModel):
     word_lengths: List[int] = Field(default_factory=lambda: [100, 250, 500, 1000])
     excerpts_per_document: int = Field(default=1, ge=1, le=20)
@@ -132,6 +157,7 @@ class ExtractionConfigSchema(BaseModel):
     cutoff_date: Optional[str] = "2021-01-01"
     retain_original_documents: bool = False
     target_excerpts: Optional[int] = Field(default=None, ge=1, le=500000)
+    filename_style: str = Field(default="doc_id", pattern="^(doc_id|with_title)$")
     document_types: List[str] = Field(default_factory=list)
     exclusion_rules: Dict[str, Any] = Field(default_factory=dict)
 
@@ -155,6 +181,7 @@ class CreateHarvestJobRequest(BaseModel):
     rate_limit_rps: Optional[float] = Field(default=None, gt=0.05, le=50.0)
     max_items: Optional[int] = Field(default=None, ge=1, le=500000)
     extraction_config: ExtractionConfigSchema = Field(default_factory=ExtractionConfigSchema)
+    collection_targets: CollectionTargetsSchema = Field(default_factory=CollectionTargetsSchema)
 
 
 class EstimateExtractionRequest(BaseModel):
@@ -197,9 +224,13 @@ class ExtractFromDocumentsRequest(BaseModel):
 
 
 class ExportExcerptsRequest(BaseModel):
-    format: str = Field(default="zip", pattern="^(csv|jsonl|parquet|zip|features_csv|document_summary_csv)$")
+    format: str = Field(
+        default="zip",
+        pattern="^(csv|jsonl|parquet|zip|features_csv|document_summary_csv|research_csv|detector_csv|txt_zip|research_bundle_zip)$",
+    )
     dataset_name: str = Field(default="academic_corpus", max_length=128)
     dataset_version: str = Field(default="1.0.0", max_length=64)
+    excerpt_ids: Optional[List[int]] = None
     repository_id: Optional[int] = None
     repository_ids: Optional[List[int]] = None
     auto_extract_missing: bool = False
@@ -211,6 +242,10 @@ class ExportExcerptsRequest(BaseModel):
     validation_status: Optional[str] = "accepted"
     verification_status: Optional[str] = None
     anonymize: bool = False
+    anonymize_filenames: bool = False
+    filename_style: str = Field(default="doc_id", pattern="^(doc_id|with_title)$")
+    txt_group_by: str = Field(default="word_count", pattern="^(default|word_count|university|publication_year|year)$")
+    historical_cutoff_date: Optional[str] = "2021-01-01"
     include_linguistic_features: bool = True
     retain_original_documents: bool = False
     group_by_export: Optional[str] = None

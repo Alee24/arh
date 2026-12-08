@@ -28,15 +28,24 @@ interface DashboardSummary {
     registered_repositories: number;
     discovered_submissions: number;
     eligible_documents: number;
+    eligible_historical_documents?: number;
     processed_documents: number;
     downloaded_documents: number;
+    original_documents_retained?: number;
     extracted_excerpts: number;
+    extracted_100_words?: number;
+    extracted_250_words?: number;
+    extracted_500_words?: number;
+    extracted_1000_words?: number;
+    txt_files_saved?: number;
+    imported_detector_results?: number;
     total_collected_words: number;
     rejected_samples: number;
     duplicate_samples: number;
     failed_downloads: number;
     duplicate_documents: number;
     total_storage_bytes: number;
+    temp_storage_bytes?: number;
     active_harvesting_jobs: number;
     research_datasets: number;
   };
@@ -147,16 +156,19 @@ export const DashboardPage: React.FC = () => {
     repoIds: number[] | null,
     key: string,
     nameTag: string,
-    exportFormat: 'csv' | 'document_summary_csv' = 'csv'
+    exportFormat: 'csv' | 'document_summary_csv' | 'research_csv' | 'detector_csv' | 'research_bundle_zip' = 'csv'
   ) => {
     setError(null);
     setDownloadingCsvKey(key);
     try {
-      const suffix =
-        exportFormat === 'document_summary_csv'
-          ? 'per_document_stylometrics_ai.csv'
-          : 'thesis_excerpts_stylometrics_ai.csv';
-      await apiDownloadBlob('/api/excerpts/export', `${nameTag}_${suffix}`, {
+      const suffixMap: Record<string, string> = {
+        csv: 'thesis_excerpts_stylometrics_ai.csv',
+        document_summary_csv: 'per_document_stylometrics_ai.csv',
+        research_csv: 'research_dataset.csv',
+        detector_csv: 'detector_testing_dataset.csv',
+        research_bundle_zip: 'research_dataset_bundle.zip',
+      };
+      await apiDownloadBlob('/api/excerpts/export', `${nameTag}_${suffixMap[exportFormat]}`, {
         method: 'POST',
         body: JSON.stringify({
           format: exportFormat,
@@ -169,7 +181,7 @@ export const DashboardPage: React.FC = () => {
       });
       await load();
     } catch (err: any) {
-      setError(err.message || 'Failed to export stylometric & AI predictability CSV.');
+      setError(err.message || 'Failed to export dataset.');
     } finally {
       setDownloadingCsvKey(null);
     }
@@ -221,14 +233,14 @@ export const DashboardPage: React.FC = () => {
   const statCards = [
     { label: 'Registered Repositories', value: m?.registered_repositories ?? 0, icon: Library, tone: 'text-brand-600' },
     { label: 'Discovered Documents', value: m?.discovered_submissions ?? 0, icon: FileText, tone: 'text-indigo-600' },
-    { label: 'Eligible Documents', value: m?.eligible_documents ?? 0, icon: Database, tone: 'text-sky-600' },
+    { label: 'Eligible Historical (<2021)', value: m?.eligible_historical_documents ?? m?.eligible_documents ?? 0, icon: Database, tone: 'text-sky-600' },
     { label: 'Processed Documents', value: m?.processed_documents ?? 0, icon: CheckCircle2, tone: 'text-emerald-600' },
+    { label: 'Failed Documents', value: m?.failed_downloads ?? 0, icon: AlertTriangle, tone: 'text-red-500' },
     { label: 'Extracted Excerpts', value: m?.extracted_excerpts ?? 0, icon: FileCheck2, tone: 'text-brand-600' },
-    { label: 'Total Collected Words', value: m?.total_collected_words ?? 0, icon: BookOpen, tone: 'text-teal-600' },
-    { label: 'Rejected Samples', value: m?.rejected_samples ?? 0, icon: AlertTriangle, tone: 'text-red-600' },
-    { label: 'Duplicate Samples', value: m?.duplicate_samples ?? 0, icon: Copy, tone: 'text-purple-600' },
-    { label: 'Storage Consumed', value: formatBytes(m?.total_storage_bytes), icon: HardDrive, tone: 'text-slate-700 dark:text-slate-300' },
-    { label: 'Active Extraction Jobs', value: m?.active_harvesting_jobs ?? 0, icon: Activity, tone: 'text-amber-600' },
+    { label: 'Total Extracted Words', value: m?.total_collected_words ?? 0, icon: BookOpen, tone: 'text-teal-600' },
+    { label: 'Rejected / Duplicate', value: `${(m?.rejected_samples ?? 0).toLocaleString()} / ${(m?.duplicate_samples ?? 0).toLocaleString()}`, icon: Copy, tone: 'text-purple-600' },
+    { label: 'Originals Retained', value: m?.original_documents_retained ?? 0, icon: HardDrive, tone: 'text-slate-700 dark:text-slate-300' },
+    { label: 'Temp Storage / Active Jobs', value: `${formatBytes(m?.temp_storage_bytes ?? 0)} · ${m?.active_harvesting_jobs ?? 0}`, icon: Activity, tone: 'text-amber-600' },
   ];
 
   const diskPct = data?.disk.total_bytes
@@ -284,6 +296,23 @@ export const DashboardPage: React.FC = () => {
             </div>
           );
         })}
+      </div>
+
+      {/* Per-Word-Length Excerpt Counts Strip (Section 15) */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {[
+          { label: '100-Word Samples', val: m?.extracted_100_words ?? 0 },
+          { label: '250-Word Samples', val: m?.extracted_250_words ?? 0 },
+          { label: '500-Word Samples', val: m?.extracted_500_words ?? 0 },
+          { label: '1,000-Word Samples', val: m?.extracted_1000_words ?? 0 },
+        ].map((item) => (
+          <div key={item.label} className="card flex items-center justify-between px-4 py-3">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">{item.label}</span>
+            <span className="font-mono text-base font-bold text-brand-700 dark:text-brand-400">
+              {item.val.toLocaleString()}
+            </span>
+          </div>
+        ))}
       </div>
 
       {/* Excerpt & Corpus Distribution Charts (Section 17) */}
@@ -436,6 +465,54 @@ export const DashboardPage: React.FC = () => {
                   : selectedRepoIds.size > 0
                   ? `Selected Per-File AI CSV`
                   : `All Per-File AI CSV`}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  (totalExcerptsAcrossRepos === 0 && totalFilesAcrossRepos === 0) ||
+                  downloadingCsvKey !== null
+                }
+                onClick={() =>
+                  handleDownloadExcerptsCsv(
+                    selectedRepoIds.size > 0 ? Array.from(selectedRepoIds) : null,
+                    'research_bundle',
+                    selectedRepoIds.size > 0 ? `selected_${selectedRepoIds.size}_repos` : 'all_repositories',
+                    'research_bundle_zip'
+                  )
+                }
+                className="btn-secondary py-1.5 text-xs"
+                title="Download complete research_dataset/ ZIP tree (pure UTF-8 TXT files + 38-col CSVs + detector_testing_dataset.csv + manifest)"
+              >
+                {downloadingCsvKey === 'research_bundle' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {downloadingCsvKey === 'research_bundle' ? 'Packaging...' : 'Research Dataset (TXT+CSV ZIP)'}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  (totalExcerptsAcrossRepos === 0 && totalFilesAcrossRepos === 0) ||
+                  downloadingCsvKey !== null
+                }
+                onClick={() =>
+                  handleDownloadExcerptsCsv(
+                    selectedRepoIds.size > 0 ? Array.from(selectedRepoIds) : null,
+                    'detector_csv',
+                    selectedRepoIds.size > 0 ? `selected_${selectedRepoIds.size}_repos` : 'all_repositories',
+                    'detector_csv'
+                  )
+                }
+                className="btn-secondary py-1.5 text-xs"
+                title="Download simplified 14-column detector_testing_dataset.csv with empty detector columns ready for external AI text detectors"
+              >
+                {downloadingCsvKey === 'detector_csv' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileText className="h-3.5 w-3.5" />
+                )}
+                {downloadingCsvKey === 'detector_csv' ? 'Exporting...' : 'Detector Testing CSV'}
               </button>
               <button
                 type="button"

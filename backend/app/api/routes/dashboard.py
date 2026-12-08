@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 import shutil
 from collections import Counter
 from fastapi import APIRouter, Depends
@@ -12,6 +13,7 @@ from backend.app.db.session import get_db
 from backend.app.models.models import (
     AcademicSubmission,
     DateMetadata,
+    DetectorResult,
     DocumentFile,
     ExtractedExcerpt,
     HarvestingJob,
@@ -112,6 +114,49 @@ def dashboard_summary(
     )
     processed_documents_count = max(int(downloaded_count), int(processed_docs_with_excerpts))
 
+    # Section 15 metrics: historical eligible docs, per-length counts, retained originals, temp storage
+    eligible_historical_count = (
+        db.query(func.count(func.distinct(DateMetadata.submission_id)))
+        .filter(
+            DateMetadata.date_role.in_(["publication", "accession", "submission", "availability"]),
+            DateMetadata.year.isnot(None),
+            DateMetadata.year < 2021,
+        )
+        .scalar()
+        or 0
+    )
+    original_documents_retained = (
+        db.query(func.count(DocumentFile.id))
+        .filter(
+            DocumentFile.download_status == "completed",
+            DocumentFile.local_path.isnot(None),
+            DocumentFile.is_supplementary == False,  # noqa: E712
+        )
+        .scalar()
+        or 0
+    )
+    txt_files_count = (
+        db.query(func.count(ExtractedExcerpt.id))
+        .filter(
+            ExtractedExcerpt.validation_status == "accepted",
+            ExtractedExcerpt.text_file_path.isnot(None),
+        )
+        .scalar()
+        or 0
+    )
+    imported_detector_results = db.query(func.count(DetectorResult.id)).scalar() or 0
+
+    temp_storage_bytes = 0
+    for sub_dir in (".arh_temp", ".arh_in_progress"):
+        td = Path(settings.data_dir) / sub_dir
+        if td.exists():
+            for fp in td.rglob("*"):
+                if fp.is_file():
+                    try:
+                        temp_storage_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+
     # Documents by publication year
     year_rows = (
         db.query(DateMetadata.year, func.count(DocumentFile.id))
@@ -182,6 +227,7 @@ def dashboard_summary(
         .all()
     )
     excerpts_by_length = [{"length": f"{int(L)} words", "count": int(c)} for L, c in len_rows]
+    len_count_map = {int(L): int(c) for L, c in len_rows}
 
     # Excerpts by academic section
     sec_rows = (
@@ -260,15 +306,24 @@ def dashboard_summary(
             "registered_repositories": int(repo_count),
             "discovered_submissions": int(sub_count),
             "eligible_documents": int(eligible_count),
+            "eligible_historical_documents": int(eligible_historical_count),
             "processed_documents": int(processed_documents_count),
             "downloaded_documents": int(downloaded_count),
+            "original_documents_retained": int(original_documents_retained),
             "extracted_excerpts": int(extracted_excerpts_count),
+            "extracted_100_words": len_count_map.get(100, 0),
+            "extracted_250_words": len_count_map.get(250, 0),
+            "extracted_500_words": len_count_map.get(500, 0),
+            "extracted_1000_words": len_count_map.get(1000, 0),
+            "txt_files_saved": int(txt_files_count),
+            "imported_detector_results": int(imported_detector_results),
             "total_collected_words": int(total_collected_words),
             "rejected_samples": int(rejected_excerpts_count),
             "duplicate_samples": int(dup_doc_count + duplicate_excerpts_count),
             "failed_downloads": int(failed_count),
             "duplicate_documents": int(dup_doc_count),
             "total_storage_bytes": int(storage_bytes),
+            "temp_storage_bytes": int(temp_storage_bytes),
             "active_harvesting_jobs": int(active_jobs_count),
             "research_datasets": int(dataset_count),
         },

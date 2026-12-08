@@ -52,6 +52,7 @@ from backend.app.services.quality_dedup_service import (
     evaluate_excerpt_quality,
     find_duplicate_match,
 )
+from backend.app.services.research_export_service import save_excerpt_txt_file
 from backend.app.services.segmentation_engine import segment_academic_document
 from backend.app.services.stylometrics_service import (
     AI_PREDICTABILITY_CSV_COLUMNS,
@@ -181,8 +182,41 @@ DEFAULT_EXTRACTION_CONFIG: Dict[str, Any] = {
     "cutoff_date": "2021-01-01",
     "retain_original_documents": False,
     "target_excerpts": None,
+    "filename_style": "doc_id",  # doc_id (YYYY-MM-DD_DOC000001_100words.txt) | with_title
     "exclusion_rules": dict(DEFAULT_EXCLUSION_CONFIG),
 }
+
+
+def has_existing_valid_extraction(
+    db: Session,
+    document_file_id: int,
+    extraction_config: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True if valid accepted excerpts already exist for this document under the
+    same word-length / strategy / nested / seed configuration (Section 17 idempotency)."""
+    cfg = dict(DEFAULT_EXTRACTION_CONFIG)
+    if extraction_config:
+        cfg.update(extraction_config)
+    req_lengths = sorted({int(L) for L in (cfg.get("word_lengths") or [100, 250, 500, 1000]) if int(L) > 0})
+    req_strategy = str(cfg.get("extraction_strategy", "middle_body"))
+    req_nested = bool(cfg.get("nested_mode", False))
+    req_seed = int(cfg.get("random_seed", 42))
+
+    rows = (
+        db.query(ExtractedExcerpt.target_word_count)
+        .filter(
+            ExtractedExcerpt.document_file_id == document_file_id,
+            ExtractedExcerpt.validation_status == "accepted",
+            ExtractedExcerpt.extraction_strategy == req_strategy,
+            ExtractedExcerpt.is_nested == req_nested,
+            ExtractedExcerpt.extraction_seed == req_seed,
+        )
+        .all()
+    )
+    if not rows:
+        return False
+    existing_lens = {int(r[0]) for r in rows}
+    return all(L in existing_lens for L in req_lengths) or len(existing_lens) >= len(req_lengths)
 
 
 def get_temp_root(base_dir: Optional[Path] = None) -> Path:
@@ -290,6 +324,7 @@ def process_local_file_for_excerpts(
     dataset_id: Optional[int] = None,
     dataset_version: Optional[str] = None,
     extraction_config: Optional[Dict[str, Any]] = None,
+    output_base_dir: Optional[Path] = None,
     delete_source_after: bool = False,
 ) -> Dict[str, Any]:
     """Core document-to-excerpts pipeline:
@@ -457,6 +492,9 @@ def process_local_file_for_excerpts(
             else:
                 rejected_count += 1
 
+            date_flag = "verified_pre_cutoff" if authorship_label == "candidate_human" else (
+                "missing_date" if "missing_or_ambiguous" in label_provenance else "uncertain_date_review"
+            )
             sample_id = f"ARH-{uuid.uuid4().hex[:12].upper()}"
             ex_row = ExtractedExcerpt(
                 sample_id=sample_id,
@@ -482,7 +520,9 @@ def process_local_file_for_excerpts(
                 extraction_method=cand.extraction_method,
                 extraction_seed=cand.extraction_seed,
                 is_nested=cand.is_nested,
+                parent_passage_id=cand.parent_passage_id,
                 overlap_group_id=cand.overlap_group_id,
+                date_flag=date_flag,
                 quality_score=qres.quality_score,
                 validation_status=val_status,
                 rejection_reasons=rej_reasons,
@@ -506,6 +546,21 @@ def process_local_file_for_excerpts(
             )
             db.add(ex_row)
             db.flush()
+            # Section 9 & 10: Save individual pure-prose UTF-8 .txt file on disk for every accepted excerpt
+            if val_status == "accepted":
+                try:
+                    txt_root = output_base_dir or get_settings().data_dir
+                    saved_txt = save_excerpt_txt_file(
+                        txt_root,
+                        ex_row,
+                        filename_style=str(cfg.get("filename_style", "doc_id")),
+                    )
+                    try:
+                        ex_row.text_file_path = saved_txt.relative_to(txt_root).as_posix()
+                    except ValueError:
+                        ex_row.text_file_path = str(saved_txt)
+                except Exception as txt_exc:
+                    logger.warning("Could not write individual TXT file for %s: %s", sample_id, txt_exc)
             created_excerpts.append(ex_row)
             existing_pool.append((ex_row.id, t_sha, t_sim, t_mh, dup_gid))
 
