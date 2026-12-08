@@ -663,9 +663,11 @@ def test_section_9_10_11_12_txt_storage_research_tree_detector_export_import_and
     Base.metadata.create_all(bind=session_mod.engine)
     db = SessionLocal()
     try:
-        inst = Institution(name="University of Nairobi", country="KE")
-        db.add(inst)
-        db.flush()
+        inst = db.query(Institution).filter(Institution.name == "University of Nairobi").first()
+        if not inst:
+            inst = Institution(name="University of Nairobi", country="KE")
+            db.add(inst)
+            db.flush()
         repo = Repository(
             institution_id=inst.id,
             name="UoN Test Repo",
