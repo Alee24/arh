@@ -129,7 +129,8 @@ def _run_ocrmypdf(source_pdf: Path) -> Optional[Path]:
 def parse_pdf_document(path: Path, *, enable_ocr: bool = False) -> ParsedDocument:
     """Parse a PDF using PyMuPDF preserving typography, bounding boxes, tables, headers/footers,
     page numbers, watermarks, and footnotes."""
-    import fitz
+    import pymupdf
+    from backend.app.services.file_validator import PYMUPDF_LOCK
 
     warnings: List[str] = []
     ocr_used = False
@@ -140,19 +141,24 @@ def parse_pdf_document(path: Path, *, enable_ocr: bool = False) -> ParsedDocumen
     ocr_temp_pdf: Optional[Path] = None
 
     working_path = path
+    lock_held = False
     try:
-        with fitz.open(str(working_path)) as doc:
-            page_count = doc.page_count
-            # Check if document has almost no text and OCR is requested
-            if enable_ocr and page_count > 0:
-                sample_text_len = sum(len(doc[i].get_text("text").strip()) for i in range(min(page_count, 5)))
-                if sample_text_len < 120:
-                    ocr_temp_pdf = _run_ocrmypdf(path)
-                    if ocr_temp_pdf:
-                        working_path = ocr_temp_pdf
-                        ocr_used = True
+        needs_ocr = False
+        with PYMUPDF_LOCK:
+            with pymupdf.open(str(working_path)) as doc:
+                page_count = doc.page_count
+                if enable_ocr and page_count > 0:
+                    sample_text_len = sum(len(doc[i].get_text("text").strip()) for i in range(min(page_count, 5)))
+                    needs_ocr = sample_text_len < 120
+        if needs_ocr:
+            ocr_temp_pdf = _run_ocrmypdf(path)
+            if ocr_temp_pdf:
+                working_path = ocr_temp_pdf
+                ocr_used = True
 
-        with fitz.open(str(working_path)) as doc:
+        PYMUPDF_LOCK.acquire()
+        lock_held = True
+        with pymupdf.open(str(working_path)) as doc:
             page_count = doc.page_count
             for page_idx in range(page_count):
                 page = doc[page_idx]
@@ -265,6 +271,8 @@ def parse_pdf_document(path: Path, *, enable_ocr: bool = False) -> ParsedDocumen
                             )
                         )
     finally:
+        if lock_held:
+            PYMUPDF_LOCK.release()
         if ocr_temp_pdf:
             ocr_temp_pdf.unlink(missing_ok=True)
 

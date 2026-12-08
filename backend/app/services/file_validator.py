@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+PYMUPDF_LOCK = threading.Lock()
 
 HTML_SNIFF_RE = re.compile(
     rb"^\s*(?:<!doctype\s+html|<html\b|<head\b|<body\b|<\?xml\s+version=.*<html)",
@@ -93,14 +96,15 @@ def validate_downloaded_file(
         detected_fmt = "pdf"
         mime = "application/pdf"
         try:
-            import fitz  # PyMuPDF
+            import pymupdf  # PyMuPDF
 
-            with fitz.open(str(path)) as doc:
-                page_count = doc.page_count
-                if page_count <= 0:
-                    return FileValidationResult(
-                        False, "corrupted", "pdf", mime, sha256, size, 0, "PDF has zero pages."
-                    )
+            with PYMUPDF_LOCK:
+                with pymupdf.open(str(path)) as doc:
+                    page_count = doc.page_count
+                    if page_count <= 0:
+                        return FileValidationResult(
+                            False, "corrupted", "pdf", mime, sha256, size, 0, "PDF has zero pages."
+                        )
         except ImportError:
             # Structural check fallback if PyMuPDF not installed in minimal test env
             with path.open("rb") as f:

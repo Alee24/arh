@@ -163,6 +163,13 @@ def persist_hierarchy(
     return comm_by_ext, coll_by_ext
 
 
+def _trunc(val: Optional[str], limit: int) -> Optional[str]:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s[:limit] if len(s) > limit else s
+
+
 def upsert_submission(
     db: Session,
     repo: Repository,
@@ -183,11 +190,12 @@ def upsert_submission(
         comm_id = comm.id if comm else None
     coll_id = coll.id if coll else None
 
+    ext_id = _trunc(dsub.external_id, 255) or "unknown"
     existing = (
         db.query(AcademicSubmission)
         .filter(
             AcademicSubmission.repository_id == repo.id,
-            AcademicSubmission.external_id == dsub.external_id,
+            AcademicSubmission.external_id == ext_id,
         )
         .first()
     )
@@ -226,19 +234,19 @@ def upsert_submission(
             repository_id=repo.id,
             community_id=comm_id,
             collection_id=coll_id,
-            external_id=dsub.external_id,
-            persistent_id=dsub.persistent_id,
-            doi=dsub.doi,
-            handle=dsub.handle,
-            title=dsub.title,
+            external_id=ext_id,
+            persistent_id=_trunc(dsub.persistent_id, 512),
+            doi=_trunc(dsub.doi, 255),
+            handle=_trunc(dsub.handle, 255),
+            title=dsub.title or "Untitled Submission",
             abstract=dsub.abstract,
             keywords=dsub.keywords,
-            department=dsub.department,
-            document_type=dsub.document_type,
-            language=dsub.language,
-            submission_url=dsub.submission_url,
-            license_name=dsub.license_name,
-            license_url=dsub.license_url,
+            department=_trunc(dsub.department, 512),
+            document_type=_trunc(dsub.document_type, 128),
+            language=_trunc(dsub.language, 64),
+            submission_url=_trunc(dsub.submission_url, 1024) or "",
+            license_name=_trunc(dsub.license_name, 255),
+            license_url=_trunc(dsub.license_url, 1024),
             rights_statement=dsub.rights_statement,
             rights_compatible_ml=ml_compat,
             raw_metadata=dsub.raw_metadata,
@@ -246,7 +254,7 @@ def upsert_submission(
             metadata_checksum=checksum,
             first_discovered_at=now,
             last_seen_at=now,
-            last_modified_remote=dsub.last_modified_remote,
+            last_modified_remote=_trunc(dsub.last_modified_remote, 64),
         )
         db.add(sub)
         db.flush()
@@ -259,33 +267,36 @@ def upsert_submission(
         if coll_id:
             sub.collection_id = coll_id
         if changed:
-            sub.title = dsub.title
+            sub.title = dsub.title or sub.title
             sub.abstract = dsub.abstract or sub.abstract
             sub.keywords = dsub.keywords or sub.keywords
-            sub.department = dsub.department or sub.department
-            sub.document_type = dsub.document_type or sub.document_type
-            sub.language = dsub.language or sub.language
-            sub.doi = dsub.doi or sub.doi
-            sub.handle = dsub.handle or sub.handle
-            sub.persistent_id = dsub.persistent_id or sub.persistent_id
-            sub.license_name = dsub.license_name or sub.license_name
-            sub.license_url = dsub.license_url or sub.license_url
+            sub.department = _trunc(dsub.department, 512) or sub.department
+            sub.document_type = _trunc(dsub.document_type, 128) or sub.document_type
+            sub.language = _trunc(dsub.language, 64) or sub.language
+            sub.doi = _trunc(dsub.doi, 255) or sub.doi
+            sub.handle = _trunc(dsub.handle, 255) or sub.handle
+            sub.persistent_id = _trunc(dsub.persistent_id, 512) or sub.persistent_id
+            sub.license_name = _trunc(dsub.license_name, 255) or sub.license_name
+            sub.license_url = _trunc(dsub.license_url, 1024) or sub.license_url
             sub.rights_statement = dsub.rights_statement or sub.rights_statement
             sub.rights_compatible_ml = ml_compat
             sub.raw_metadata = dsub.raw_metadata
             sub.normalized_metadata = normalized_meta
             sub.metadata_checksum = checksum
-            sub.last_modified_remote = dsub.last_modified_remote or sub.last_modified_remote
+            sub.last_modified_remote = _trunc(dsub.last_modified_remote, 64) or sub.last_modified_remote
 
     # Upsert Authors & Supervisors
     for role, names in (("author", dsub.authors), ("supervisor", dsub.supervisors)):
         for idx, raw_name in enumerate(names):
             if not raw_name or not raw_name.strip():
                 continue
-            norm = _normalize_author_name(raw_name)
+            clean_name = _trunc(raw_name, 512) or ""
+            norm = _trunc(_normalize_author_name(clean_name), 512) or ""
+            if not norm:
+                continue
             author = db.query(Author).filter(Author.normalized_name == norm).first()
             if not author:
-                author = Author(full_name=raw_name.strip(), normalized_name=norm)
+                author = Author(full_name=clean_name, normalized_name=norm)
                 db.add(author)
                 db.flush()
             link = (
@@ -340,11 +351,14 @@ def upsert_submission(
     for df in dsub.files:
         if is_non_document_asset(df.original_filename or "", None, df.mime_type):
             continue
+        dl_url = _trunc(df.download_url, 1024) or ""
+        if not dl_url:
+            continue
         existing_file = (
             db.query(DocumentFile)
             .filter(
                 DocumentFile.submission_id == sub.id,
-                DocumentFile.download_url == df.download_url,
+                DocumentFile.download_url == dl_url,
             )
             .first()
         )
@@ -353,20 +367,20 @@ def upsert_submission(
                 DocumentFile(
                     submission_id=sub.id,
                     repository_id=repo.id,
-                    external_id=df.external_id,
-                    original_filename=df.original_filename,
-                    download_url=df.download_url,
-                    mime_type=df.mime_type,
-                    detected_format=df.detected_format,
+                    external_id=_trunc(df.external_id, 255),
+                    original_filename=_trunc(df.original_filename, 512) or "document.pdf",
+                    download_url=dl_url,
+                    mime_type=_trunc(df.mime_type, 128),
+                    detected_format=_trunc(df.detected_format, 32),
                     file_size_bytes=df.file_size_bytes,
-                    sha256_checksum=df.sha256_checksum,
+                    sha256_checksum=_trunc(df.sha256_checksum, 64),
                     is_supplementary=df.is_supplementary,
                     download_status="pending",
                 )
             )
         else:
-            existing_file.original_filename = df.original_filename or existing_file.original_filename
-            existing_file.mime_type = df.mime_type or existing_file.mime_type
+            existing_file.original_filename = _trunc(df.original_filename, 512) or existing_file.original_filename
+            existing_file.mime_type = _trunc(df.mime_type, 128) or existing_file.mime_type
             existing_file.is_supplementary = df.is_supplementary
 
     db.flush()
@@ -446,17 +460,22 @@ def discover_repository_full(
             ):
                 if should_stop and should_stop():
                     break
-                sub_obj, changed = upsert_submission(db, repo, dsub, comm_by_ext, coll_by_ext)
-                discovered_count += 1
-                if changed:
-                    updated_count += 1
-                if on_submission_persisted:
-                    db.commit()
-                    on_submission_persisted(sub_obj)
-                if on_progress:
-                    on_progress(dsub.title, discovered_count)
-                if not on_submission_persisted and (discovered_count == 1 or discovered_count % 10 == 0):
-                    db.commit()
+                try:
+                    sub_obj, changed = upsert_submission(db, repo, dsub, comm_by_ext, coll_by_ext)
+                    discovered_count += 1
+                    if changed:
+                        updated_count += 1
+                    if on_submission_persisted:
+                        db.commit()
+                        on_submission_persisted(sub_obj)
+                    if on_progress:
+                        on_progress(dsub.title, discovered_count)
+                    if not on_submission_persisted and (discovered_count == 1 or discovered_count % 10 == 0):
+                        db.commit()
+                except Exception as exc:
+                    logger.warning("Skipping malformed submission %s during discovery: %s", dsub.external_id, exc)
+                    db.rollback()
+                    continue
 
         now_iso = datetime.now(timezone.utc).isoformat()
         repo.last_synced_at = datetime.now(timezone.utc)

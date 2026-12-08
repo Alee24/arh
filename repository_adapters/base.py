@@ -389,9 +389,10 @@ class SafeHttpClient:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7",
         }
         self._pool_limits = httpx.Limits(max_connections=64, max_keepalive_connections=32)
+        self._timeout_cfg = httpx.Timeout(connect=15.0, read=min(float(self.timeout), 45.0), write=30.0, pool=30.0)
         self._client = httpx.Client(
             headers=self._headers,
-            timeout=httpx.Timeout(self.timeout),
+            timeout=self._timeout_cfg,
             limits=self._pool_limits,
             follow_redirects=False,
             verify=self.verify_ssl,
@@ -402,7 +403,7 @@ class SafeHttpClient:
         if self._insecure_client is None:
             self._insecure_client = httpx.Client(
                 headers=self._headers,
-                timeout=httpx.Timeout(self.timeout),
+                timeout=self._timeout_cfg,
                 limits=self._pool_limits,
                 follow_redirects=False,
                 verify=False,

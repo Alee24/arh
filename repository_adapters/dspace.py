@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -411,17 +411,22 @@ class DSpace78Adapter(BaseRepositoryAdapter):
                     if max_items and (yielded + len(page_items)) >= max_items:
                         break
 
-                # Resolve bundles/bitstreams concurrently across the entire page (~8x faster!)
+                # Resolve bundles/bitstreams concurrently and stream EACH item as soon as it finishes!
                 if page_items:
                     with ThreadPoolExecutor(max_workers=min(8, len(page_items))) as pool:
-                        parsed_subs = list(pool.map(lambda item: self._parse_item(item, comm_id, col_id), page_items))
-                    for sub in parsed_subs:
-                        if on_progress:
-                            on_progress(sub.title)
-                        yield sub
-                        yielded += 1
-                        if max_items and yielded >= max_items:
-                            return
+                        futs = [pool.submit(self._parse_item, item, comm_id, col_id) for item in page_items]
+                        for fut in as_completed(futs):
+                            try:
+                                sub = fut.result()
+                            except Exception as exc:
+                                logger.debug("Skipping DSpace 7/8 item parse error: %s", exc)
+                                continue
+                            if on_progress:
+                                on_progress(sub.title)
+                            yield sub
+                            yielded += 1
+                            if max_items and yielded >= max_items:
+                                return
 
                 page_info = sr.get("page") or {}
                 total_pages = page_info.get("totalPages")
@@ -952,7 +957,9 @@ class DSpace56Adapter(BaseRepositoryAdapter):
 
                 if item_urls:
                     with ThreadPoolExecutor(max_workers=min(8, len(item_urls))) as pool:
-                        for sub in pool.map(_fetch_html_item, item_urls):
+                        futs = [pool.submit(_fetch_html_item, u) for u in item_urls]
+                        for fut in as_completed(futs):
+                            sub = fut.result()
                             if sub:
                                 if on_progress:
                                     on_progress(sub.title)

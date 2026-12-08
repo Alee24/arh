@@ -4,6 +4,7 @@ import math
 import platform
 import re
 import statistics
+import threading
 import zlib
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -136,48 +137,52 @@ STYLOMETRIC_AI_CSV_COLUMNS: List[str] = (
 
 _SPACY_NLP = None
 _SPACY_INFO: Dict[str, str] = {}
+_SPACY_LOAD_LOCK = threading.Lock()
 
 
 def _load_spacy():
     global _SPACY_NLP, _SPACY_INFO
     if _SPACY_NLP is not None:
         return _SPACY_NLP if _SPACY_NLP is not False else None
-    try:
-        import spacy
+    with _SPACY_LOAD_LOCK:
+        if _SPACY_NLP is not None:
+            return _SPACY_NLP if _SPACY_NLP is not False else None
+        try:
+            import spacy
 
-        spacy_ver = getattr(spacy, "__version__", "unknown")
-        for model_name in ("en_core_web_sm", "en_core_web_md", "en_core_web_lg"):
-            try:
-                # Disable NER for speed — we only need tokenizer, tagger, morphologizer, parser
-                _SPACY_NLP = spacy.load(model_name, disable=["ner"])
-                _SPACY_INFO = {
-                    "library": "spacy",
-                    "spacy_version": spacy_ver,
-                    "model_name": model_name,
-                    "model_version": str(_SPACY_NLP.meta.get("version", "unknown")),
-                }
-                return _SPACY_NLP
-            except Exception:
-                continue
-        _SPACY_NLP = spacy.blank("en")
-        if "sentencizer" not in _SPACY_NLP.pipe_names:
-            _SPACY_NLP.add_pipe("sentencizer")
-        _SPACY_INFO = {
-            "library": "spacy_blank_plus_heuristic",
-            "spacy_version": spacy_ver,
-            "model_name": "blank:en",
-            "model_version": spacy_ver,
-        }
-        return _SPACY_NLP
-    except Exception:
-        _SPACY_NLP = False
-        _SPACY_INFO = {
-            "library": "arh_deterministic_stylometrics",
-            "spacy_version": "not_installed",
-            "model_name": "rule_based_fallback",
-            "model_version": "1.0.0",
-        }
-        return None
+            spacy_ver = getattr(spacy, "__version__", "unknown")
+            for model_name in ("en_core_web_sm", "en_core_web_md", "en_core_web_lg"):
+                try:
+                    # Disable NER for speed — we only need tokenizer, tagger, morphologizer, parser
+                    _SPACY_NLP = spacy.load(model_name, disable=["ner"])
+                    _SPACY_INFO = {
+                        "library": "spacy",
+                        "spacy_version": spacy_ver,
+                        "model_name": model_name,
+                        "model_version": str(_SPACY_NLP.meta.get("version", "unknown")),
+                    }
+                    return _SPACY_NLP
+                except Exception:
+                    continue
+            _SPACY_NLP = spacy.blank("en")
+            if "sentencizer" not in _SPACY_NLP.pipe_names:
+                _SPACY_NLP.add_pipe("sentencizer")
+            _SPACY_INFO = {
+                "library": "spacy_blank_plus_heuristic",
+                "spacy_version": spacy_ver,
+                "model_name": "blank:en",
+                "model_version": spacy_ver,
+            }
+            return _SPACY_NLP
+        except Exception:
+            _SPACY_NLP = False
+            _SPACY_INFO = {
+                "library": "arh_deterministic_stylometrics",
+                "spacy_version": "not_installed",
+                "model_name": "rule_based_fallback",
+                "model_version": "1.0.0",
+            }
+            return None
 
 
 def _count_syllables(word: str) -> int:
