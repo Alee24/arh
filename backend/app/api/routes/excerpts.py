@@ -895,6 +895,7 @@ def export_excerpts_endpoint(
             },
             anonymize=payload.anonymize,
             include_linguistic_features=compute_features,
+            include_document_summary=payload.format in {"document_summary_csv", "zip"},
             retain_original_documents=payload.retain_original_documents,
             group_by_export=payload.group_by_export,
             random_seed=payload.random_seed,

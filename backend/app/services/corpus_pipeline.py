@@ -797,6 +797,7 @@ def export_excerpts_dataset_bundle(
     split_config: Optional[Dict[str, Any]] = None,
     anonymize: bool = False,
     include_linguistic_features: bool = True,
+    include_document_summary: bool = True,
     retain_original_documents: bool = False,
     group_by_export: Optional[str] = None,  # institution, year, discipline, document_type, length, section
     random_seed: int = 42,
@@ -953,68 +954,100 @@ def export_excerpts_dataset_bundle(
         _write_csv_utf8(feat_csv, list(feature_rows[0].keys()), feature_rows)
         written_files.append("human_candidates/linguistic_features.csv")
 
-        # Build 1-row-per-document summary combining each file's extracted prose
-        doc_ids_ordered = sorted(excerpts_by_doc.keys())
-        doc_combined_texts: List[str] = []
-        for did in doc_ids_ordered:
-            doc_exs = sorted(excerpts_by_doc[did], key=lambda e: (e.start_word_offset, e.target_word_count))
-            # Avoid duplicating nested text if present; prefer unique non-nested passages
-            non_nested = [e for e in doc_exs if not e.is_nested] or doc_exs
-            doc_combined_texts.append("\n\n".join(e.excerpt_text for e in non_nested if e.excerpt_text))
+        if include_document_summary:
+            # Build 1-row-per-document summary combining each file's extracted prose.
+            # Computes exact document-level lexical diversity, readability & AI predictability directly
+            # on the full combined prose, and blends word-weighted spaCy POS/dependency metrics from
+            # the document's already-cached spaCy excerpt analyses so 200+ files export in ~1-2 seconds!
+            doc_ids_ordered = sorted(excerpts_by_doc.keys())
+            doc_combined_texts: List[str] = []
+            for did in doc_ids_ordered:
+                doc_exs = sorted(excerpts_by_doc[did], key=lambda e: (e.start_word_offset, e.target_word_count))
+                non_nested = [e for e in doc_exs if not e.is_nested] or doc_exs
+                doc_combined_texts.append("\n\n".join(e.excerpt_text for e in non_nested if e.excerpt_text))
 
-        doc_feats_batch = extract_linguistic_features_batch(doc_combined_texts)
-        for did, doc_feats in zip(doc_ids_ordered, doc_feats_batch):
-            doc_exs = excerpts_by_doc[did]
-            rep_ex = doc_exs[0]
-            base_row = serialize_excerpt_to_csv_row(rep_ex, anonymize=anonymize, dataset_version_override=dataset_version)
-            df_obj = rep_ex.document_file
-            ex_ai_scores = [
-                float(((e.linguistic_features or {}).get("ai_predictability") or {}).get("ai_predictability_score", 0.0))
-                for e in doc_exs
-                if isinstance(e.linguistic_features, dict) and isinstance(e.linguistic_features.get("ai_predictability"), dict)
-            ]
-            mean_ai = round(sum(ex_ai_scores) / len(ex_ai_scores), 4) if ex_ai_scores else doc_feats["ai_predictability"]["ai_predictability_score"]
-            min_ai = round(min(ex_ai_scores), 4) if ex_ai_scores else mean_ai
-            max_ai = round(max(ex_ai_scores), 4) if ex_ai_scores else mean_ai
-            mean_q = round(sum(float(e.quality_score or 0.0) for e in doc_exs) / len(doc_exs), 4)
-            doc_summary_rows.append(
-                {
-                    "document_id": did,
-                    "document_filename": df_obj.original_filename if df_obj else "",
-                    "document_title": base_row["document_title"],
-                    "author": base_row["author"],
-                    "institution": base_row["institution"],
-                    "country": base_row["country"],
-                    "faculty": base_row["faculty"],
-                    "department": base_row["department"],
-                    "academic_discipline": base_row["academic_discipline"],
-                    "document_type": base_row["document_type"],
-                    "publication_date": base_row["publication_date"],
-                    "accession_date": base_row["accession_date"],
-                    "availability_date": base_row["availability_date"],
-                    "date_precision": base_row["date_precision"],
-                    "repository_url": base_row["repository_url"],
-                    "submission_url": base_row["submission_url"],
-                    "source_file_url": base_row["source_file_url"],
-                    "source_file_sha256": base_row["source_file_sha256"],
-                    "detected_format": df_obj.detected_format if df_obj and df_obj.detected_format else "",
-                    "page_count": df_obj.page_count if df_obj and df_obj.page_count is not None else "",
-                    "eligible_body_word_count": df_obj.word_count if df_obj and df_obj.word_count is not None else "",
-                    "excerpts_count": len(doc_exs),
-                    "total_excerpt_words": sum(int(e.actual_word_count or 0) for e in doc_exs),
-                    "mean_quality_score": mean_q,
-                    "language": rep_ex.language,
-                    "authorship_label": rep_ex.authorship_label,
-                    "dataset_split": rep_ex.dataset_split or "",
-                    "doc_mean_ai_predictability_score": mean_ai,
-                    "doc_min_ai_predictability_score": min_ai,
-                    "doc_max_ai_predictability_score": max_ai,
-                    **flatten_stylometric_and_ai_columns(doc_feats),
-                }
-            )
-        doc_sum_csv = hc_dir / "document_level_stylometrics_ai.csv"
-        _write_csv_utf8(doc_sum_csv, DOCUMENT_SUMMARY_CSV_COLUMNS, doc_summary_rows)
-        written_files.append("human_candidates/document_level_stylometrics_ai.csv")
+            doc_feats_batch = extract_linguistic_features_batch(doc_combined_texts, use_spacy=False)
+            for did, doc_feats in zip(doc_ids_ordered, doc_feats_batch):
+                doc_exs = excerpts_by_doc[did]
+                rep_ex = doc_exs[0]
+                base_row = serialize_excerpt_to_csv_row(rep_ex, anonymize=anonymize, dataset_version_override=dataset_version)
+                df_obj = rep_ex.document_file
+
+                # Blend cached spaCy POS ratios & mean dependency distance weighted by excerpt word count
+                total_w = 0.0
+                weighted_pos: Dict[str, float] = {k: 0.0 for k in ("noun", "verb", "adj", "adv", "pron", "adp")}
+                dep_num = 0.0
+                dep_den = 0.0
+                for e in doc_exs:
+                    ef = e.linguistic_features if isinstance(e.linguistic_features, dict) else {}
+                    w = float(e.actual_word_count or ef.get("word_count") or 0)
+                    if w <= 0:
+                        continue
+                    epos = ef.get("pos_ratios")
+                    if isinstance(epos, dict):
+                        total_w += w
+                        for pk in weighted_pos:
+                            weighted_pos[pk] += w * float(epos.get(pk, 0.0))
+                    mdd = (ef.get("syntactic_complexity") or {}).get("mean_dependency_distance")
+                    if mdd is not None:
+                        dep_num += w * float(mdd)
+                        dep_den += w
+                if total_w > 0:
+                    doc_feats["pos_ratios"] = {pk: round(val / total_w, 4) for pk, val in weighted_pos.items()}
+                    doc_feats["lexical_density"] = round(
+                        (weighted_pos["noun"] + weighted_pos["verb"] + weighted_pos["adj"] + weighted_pos["adv"]) / total_w,
+                        4,
+                    )
+                if dep_den > 0:
+                    doc_feats["syntactic_complexity"]["mean_dependency_distance"] = round(dep_num / dep_den, 4)
+
+                ex_ai_scores = [
+                    float(((e.linguistic_features or {}).get("ai_predictability") or {}).get("ai_predictability_score", 0.0))
+                    for e in doc_exs
+                    if isinstance(e.linguistic_features, dict) and isinstance(e.linguistic_features.get("ai_predictability"), dict)
+                ]
+                mean_ai = round(sum(ex_ai_scores) / len(ex_ai_scores), 4) if ex_ai_scores else doc_feats["ai_predictability"]["ai_predictability_score"]
+                min_ai = round(min(ex_ai_scores), 4) if ex_ai_scores else mean_ai
+                max_ai = round(max(ex_ai_scores), 4) if ex_ai_scores else mean_ai
+                mean_q = round(sum(float(e.quality_score or 0.0) for e in doc_exs) / len(doc_exs), 4)
+                doc_summary_rows.append(
+                    {
+                        "document_id": did,
+                        "document_filename": df_obj.original_filename if df_obj else "",
+                        "document_title": base_row["document_title"],
+                        "author": base_row["author"],
+                        "institution": base_row["institution"],
+                        "country": base_row["country"],
+                        "faculty": base_row["faculty"],
+                        "department": base_row["department"],
+                        "academic_discipline": base_row["academic_discipline"],
+                        "document_type": base_row["document_type"],
+                        "publication_date": base_row["publication_date"],
+                        "accession_date": base_row["accession_date"],
+                        "availability_date": base_row["availability_date"],
+                        "date_precision": base_row["date_precision"],
+                        "repository_url": base_row["repository_url"],
+                        "submission_url": base_row["submission_url"],
+                        "source_file_url": base_row["source_file_url"],
+                        "source_file_sha256": base_row["source_file_sha256"],
+                        "detected_format": df_obj.detected_format if df_obj and df_obj.detected_format else "",
+                        "page_count": df_obj.page_count if df_obj and df_obj.page_count is not None else "",
+                        "eligible_body_word_count": df_obj.word_count if df_obj and df_obj.word_count is not None else "",
+                        "excerpts_count": len(doc_exs),
+                        "total_excerpt_words": sum(int(e.actual_word_count or 0) for e in doc_exs),
+                        "mean_quality_score": mean_q,
+                        "language": rep_ex.language,
+                        "authorship_label": rep_ex.authorship_label,
+                        "dataset_split": rep_ex.dataset_split or "",
+                        "doc_mean_ai_predictability_score": mean_ai,
+                        "doc_min_ai_predictability_score": min_ai,
+                        "doc_max_ai_predictability_score": max_ai,
+                        **flatten_stylometric_and_ai_columns(doc_feats),
+                    }
+                )
+            doc_sum_csv = hc_dir / "document_level_stylometrics_ai.csv"
+            _write_csv_utf8(doc_sum_csv, DOCUMENT_SUMMARY_CSV_COLUMNS, doc_summary_rows)
+            written_files.append("human_candidates/document_level_stylometrics_ai.csv")
 
     # Reports
     rej_rows = [

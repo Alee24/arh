@@ -639,30 +639,36 @@ def _extract_from_text_and_doc(raw: str, spacy_doc: Any = None) -> Dict[str, Any
     }
 
 
-def extract_linguistic_features(text: str) -> Dict[str, Any]:
+def extract_linguistic_features(text: str, *, use_spacy: bool = True) -> Dict[str, Any]:
     """Compute all stylometric, linguistic & statistical AI predictability features
     without modifying the original text. Records library and model versions."""
     raw = text or ""
-    nlp = _load_spacy()
     spacy_doc = None
-    if nlp is not None and "parser" in nlp.pipe_names and "tagger" in nlp.pipe_names:
-        # Guard against huge document-level strings exceeding spaCy's default max_length
-        spacy_doc = nlp(raw[:150000])
+    if use_spacy:
+        nlp = _load_spacy()
+        if nlp is not None and "parser" in nlp.pipe_names and "tagger" in nlp.pipe_names:
+            spacy_doc = nlp(raw[:150000])
     return _extract_from_text_and_doc(raw, spacy_doc)
 
 
-def extract_linguistic_features_batch(texts: Sequence[str], batch_size: int = 64) -> List[Dict[str, Any]]:
+def extract_linguistic_features_batch(
+    texts: Sequence[str],
+    batch_size: int = 64,
+    *,
+    use_spacy: bool = True,
+) -> List[Dict[str, Any]]:
     """Fast batched stylometric, linguistic & AI predictability extraction via spaCy nlp.pipe()."""
     if not texts:
         return []
     raw_list = [t or "" for t in texts]
-    nlp = _load_spacy()
-    if nlp is not None and "parser" in nlp.pipe_names and "tagger" in nlp.pipe_names:
-        capped = [t[:150000] for t in raw_list]
-        results: List[Dict[str, Any]] = []
-        for raw, doc in zip(raw_list, nlp.pipe(capped, batch_size=batch_size)):
-            results.append(_extract_from_text_and_doc(raw, doc))
-        return results
+    if use_spacy:
+        nlp = _load_spacy()
+        if nlp is not None and "parser" in nlp.pipe_names and "tagger" in nlp.pipe_names:
+            capped = [t[:150000] for t in raw_list]
+            results: List[Dict[str, Any]] = []
+            for raw, doc in zip(raw_list, nlp.pipe(capped, batch_size=batch_size)):
+                results.append(_extract_from_text_and_doc(raw, doc))
+            return results
     return [_extract_from_text_and_doc(raw, None) for raw in raw_list]
 
 
