@@ -150,7 +150,9 @@ class AcademicSubmission(Base):
     title: Mapped[str] = mapped_column(Text, nullable=False)
     abstract: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     keywords: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    faculty: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     department: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    academic_discipline: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     document_type: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     language: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     submission_url: Mapped[str] = mapped_column(String(1024), nullable=False)
@@ -278,7 +280,8 @@ class HarvestingJob(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     repository_id: Mapped[int] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False, index=True)
     created_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
-    job_type: Mapped[str] = mapped_column(String(32), nullable=False, default="harvest")  # discovery, harvest, incremental_sync, full_rescan
+    job_type: Mapped[str] = mapped_column(String(32), nullable=False, default="harvest")  # discovery, harvest, incremental_sync, full_rescan, local_processing
+    operating_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="excerpt_only")  # excerpt_only, full_download, combined, local_processing
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)  # queued, running, paused, completed, failed, cancelled
     celery_task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     selected_community_ids: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)
@@ -286,6 +289,7 @@ class HarvestingJob(Base):
     selected_submission_ids: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)
     date_filter_config: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     format_filter_config: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    extraction_config: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     output_directory: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     concurrency: Mapped[int] = mapped_column(Integer, nullable=False, default=2)
     rate_limit_rps: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
@@ -295,6 +299,9 @@ class HarvestingJob(Base):
     downloads_completed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     downloads_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     duplicates_skipped: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    excerpts_extracted: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    excerpts_rejected: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    words_collected: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     bytes_transferred: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     download_speed_bps: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     eta_seconds: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -354,6 +361,8 @@ class ResearchDataset(Base):
     software_version: Mapped[str] = mapped_column(String(64), nullable=False, default="1.0.0")
     total_documents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_paragraphs: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_excerpts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_words: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     export_dir: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     manifest_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     methodology_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
@@ -458,3 +467,123 @@ class ApplicationSetting(Base):
     description: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     updated_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+
+class DocumentSection(Base):
+    __tablename__ = "document_sections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    document_file_id: Mapped[int] = mapped_column(ForeignKey("document_files.id", ondelete="CASCADE"), nullable=False, index=True)
+    section_name: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    section_category: Mapped[str] = mapped_column(String(64), nullable=False)  # front_matter, eligible_body, back_matter
+    chapter_name: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    heading_text: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    start_page: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    end_page: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    start_char: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    end_char: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    word_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    confidence_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.5)
+    is_eligible_body: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    exclusion_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    detection_signals: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    document_file: Mapped["DocumentFile"] = relationship("DocumentFile")
+
+
+class ExtractedExcerpt(Base):
+    __tablename__ = "extracted_excerpts"
+    __table_args__ = (
+        Index("ix_excerpt_sha256", "text_sha256"),
+        Index("ix_excerpt_simhash", "simhash64"),
+        Index("ix_excerpt_dup_group", "duplicate_group_id"),
+        Index("ix_excerpt_target_wc", "target_word_count"),
+        Index("ix_excerpt_val_status", "validation_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sample_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    document_file_id: Mapped[int] = mapped_column(ForeignKey("document_files.id", ondelete="CASCADE"), nullable=False, index=True)
+    submission_id: Mapped[int] = mapped_column(ForeignKey("academic_submissions.id", ondelete="CASCADE"), nullable=False, index=True)
+    repository_id: Mapped[Optional[int]] = mapped_column(ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True)
+    harvesting_job_id: Mapped[Optional[int]] = mapped_column(ForeignKey("harvesting_jobs.id", ondelete="SET NULL"), nullable=True, index=True)
+    dataset_id: Mapped[Optional[int]] = mapped_column(ForeignKey("research_datasets.id", ondelete="SET NULL"), nullable=True, index=True)
+
+    section_name: Mapped[str] = mapped_column(String(128), nullable=False, default="body_chapter", index=True)
+    chapter_name: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
+    start_page: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    end_page: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    start_word_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    end_word_offset: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    target_word_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    actual_word_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+    excerpt_text: Mapped[str] = mapped_column(Text, nullable=False)
+    original_excerpt_text: Mapped[str] = mapped_column(Text, nullable=False)
+    anonymized_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    language: Mapped[str] = mapped_column(String(32), nullable=False, default="en")
+    language_confidence: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    extraction_strategy: Mapped[str] = mapped_column(String(64), nullable=False, default="middle_body")  # middle_body, random, section_specific, stratified
+    extraction_method: Mapped[str] = mapped_column(String(64), nullable=False, default="exact_word_count")  # exact_word_count, sentence_preserving
+    extraction_seed: Mapped[int] = mapped_column(Integer, nullable=False, default=42)
+    is_nested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    overlap_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+
+    quality_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    validation_status: Mapped[str] = mapped_column(String(32), nullable=False, default="accepted")  # accepted, rejected, needs_review
+    rejection_reasons: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    contamination_flags: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+    quality_metrics: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+    ocr_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ocr_confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+    text_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    simhash64: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    minhash_signature: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)
+    duplicate_group_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    is_duplicate: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    pii_detected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    pii_types: Mapped[List[str]] = mapped_column(JSON, nullable=False, default=list)
+
+    authorship_label: Mapped[str] = mapped_column(String(64), nullable=False, default="candidate_human")  # candidate_human, verified_human, uncertain, excluded, unlabelled
+    label_provenance: Mapped[str] = mapped_column(String(255), nullable=False, default="historical_date_rule")
+    verification_status: Mapped[str] = mapped_column(String(32), nullable=False, default="unreviewed")  # unreviewed, approved, rejected, edited
+    reviewed_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    dataset_split: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)  # train, validation, test
+    dataset_version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    linguistic_features: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+
+    extraction_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    document_file: Mapped["DocumentFile"] = relationship("DocumentFile")
+    submission: Mapped["AcademicSubmission"] = relationship("AcademicSubmission")
+    repository: Mapped[Optional["Repository"]] = relationship("Repository")
+    revisions: Mapped[List["ExcerptRevision"]] = relationship(
+        "ExcerptRevision", back_populates="excerpt", cascade="all, delete-orphan"
+    )
+
+
+class ExcerptRevision(Base):
+    __tablename__ = "excerpt_revisions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    excerpt_id: Mapped[int] = mapped_column(ForeignKey("extracted_excerpts.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)  # approve, reject, edit, re_extract, label_change
+    previous_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    new_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    previous_status: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    new_status: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    excerpt: Mapped["ExtractedExcerpt"] = relationship("ExtractedExcerpt", back_populates="revisions")

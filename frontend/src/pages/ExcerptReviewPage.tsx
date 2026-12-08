@@ -1,0 +1,732 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FileSearch,
+  FolderArchive,
+  History,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Sparkles,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { apiDownloadBlob, apiRequest } from '../lib/api';
+import { StatusBadge } from '../components/StatusBadge';
+import type { ExtractedExcerptRow, Repository } from '../types';
+
+const WORD_LENGTH_OPTIONS = [100, 250, 500, 1000];
+const SECTION_OPTIONS = [
+  'introduction',
+  'background',
+  'literature_review',
+  'methodology',
+  'results',
+  'discussion',
+  'conclusions',
+  'recommendations',
+  'body_chapter',
+];
+
+export const ExcerptReviewPage: React.FC = () => {
+  const [items, setItems] = useState<ExtractedExcerptRow[]>([]);
+  const [repos, setRepos] = useState<Repository[]>([]);
+  const [total, setTotal] = useState(0);
+  const [acceptedTotal, setAcceptedTotal] = useState(0);
+  const [rejectedTotal, setRejectedTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+
+  const [search, setSearch] = useState('');
+  const [repoFilter, setRepoFilter] = useState('');
+  const [lengthFilter, setLengthFilter] = useState('');
+  const [sectionFilter, setSectionFilter] = useState('');
+  const [valFilter, setValFilter] = useState('');
+  const [verFilter, setVerFilter] = useState('');
+  const [labelFilter, setLabelFilter] = useState('');
+  const [duplicatesOnly, setDuplicatesOnly] = useState(false);
+
+  const [anonymizeExport, setAnonymizeExport] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [extractingExisting, setExtractingExisting] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Detail & review modal state
+  const [active, setActive] = useState<ExtractedExcerptRow | null>(null);
+  const [editText, setEditText] = useState('');
+  const [editLabel, setEditLabel] = useState('candidate_human');
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [savingReview, setSavingReview] = useState(false);
+  const [computingFeatures, setComputingFeatures] = useState(false);
+
+  // Re-extract controls
+  const [reExtractLen, setReExtractLen] = useState(250);
+  const [reExtractStrategy, setReExtractStrategy] = useState('middle_body');
+  const [reExtractMethod, setReExtractMethod] = useState('exact_word_count');
+  const [reExtractSeed, setReExtractSeed] = useState(42);
+  const [reExtracting, setReExtracting] = useState(false);
+
+  useEffect(() => {
+    apiRequest<Repository[]>('/api/repositories').then(setRepos).catch(() => {});
+  }, []);
+
+  const loadExcerpts = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({ page: String(page), page_size: '25' });
+      if (search.trim()) qs.set('search', search.trim());
+      if (repoFilter) qs.set('repository_id', repoFilter);
+      if (lengthFilter) qs.set('target_word_count', lengthFilter);
+      if (sectionFilter) qs.set('section_name', sectionFilter);
+      if (valFilter) qs.set('validation_status', valFilter);
+      if (verFilter) qs.set('verification_status', verFilter);
+      if (labelFilter) qs.set('authorship_label', labelFilter);
+      if (duplicatesOnly) qs.set('duplicates_only', 'true');
+
+      const res = await apiRequest<any>(`/api/excerpts?${qs.toString()}`);
+      setItems(res.items || []);
+      setTotal(res.total || 0);
+      setAcceptedTotal(res.accepted_total || 0);
+      setRejectedTotal(res.rejected_total || 0);
+      setTotalPages(res.total_pages || 1);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadExcerpts();
+  }, [page, repoFilter, lengthFilter, sectionFilter, valFilter, verFilter, labelFilter, duplicatesOnly]);
+
+  const openDetail = async (id: number) => {
+    setError(null);
+    try {
+      const detail = await apiRequest<ExtractedExcerptRow>(`/api/excerpts/${id}`);
+      setActive(detail);
+      setEditText(detail.excerpt_text);
+      setEditLabel(detail.authorship_label || 'candidate_human');
+      setReviewNotes(detail.review_notes || '');
+      setReExtractLen(detail.target_word_count || 250);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleReviewAction = async (
+    excerptId: number,
+    verificationStatus: 'approved' | 'rejected' | 'edited' | 'unreviewed',
+    customText?: string
+  ) => {
+    setSavingReview(true);
+    setError(null);
+    try {
+      const updated = await apiRequest<ExtractedExcerptRow>(`/api/excerpts/${excerptId}/review`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          verification_status: verificationStatus,
+          authorship_label: active ? editLabel : undefined,
+          excerpt_text: customText,
+          review_notes: reviewNotes || `Marked ${verificationStatus} via Excerpt Review Workspace`,
+        }),
+      });
+      if (active && active.id === excerptId) {
+        setActive(updated);
+        setEditText(updated.excerpt_text);
+      }
+      await loadExcerpts();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingReview(false);
+    }
+  };
+
+  const handleComputeFeatures = async () => {
+    if (!active) return;
+    setComputingFeatures(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ features: Record<string, any> }>(`/api/excerpts/${active.id}/features`, {
+        method: 'POST',
+      });
+      setActive({ ...active, linguistic_features: res.features, has_linguistic_features: true });
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setComputingFeatures(false);
+    }
+  };
+
+  const handleReExtract = async () => {
+    if (!active) return;
+    setReExtracting(true);
+    setError(null);
+    try {
+      const res = await apiRequest<any>(`/api/excerpts/${active.id}/re-extract`, {
+        method: 'POST',
+        body: JSON.stringify({
+          target_word_count: reExtractLen,
+          extraction_strategy: reExtractStrategy,
+          extraction_method: reExtractMethod,
+          random_seed: reExtractSeed,
+        }),
+      });
+      setStatusBanner(`Re-extracted ${res.excerpts_created} new sample(s): ${(res.sample_ids || []).join(', ')}`);
+      await loadExcerpts();
+      await openDetail(active.id);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setReExtracting(false);
+    }
+  };
+
+  const handleExtractFromExistingDocs = async () => {
+    setExtractingExisting(true);
+    setError(null);
+    setStatusBanner(null);
+    try {
+      const res = await apiRequest<any>('/api/excerpts/extract-from-documents', {
+        method: 'POST',
+        body: JSON.stringify({
+          repository_id: repoFilter ? Number(repoFilter) : null,
+          extraction_config: {
+            word_lengths: [100, 250, 500, 1000],
+            excerpts_per_document: 1,
+            extraction_strategy: 'middle_body',
+            extraction_method: 'exact_word_count',
+            random_seed: 42,
+            cutoff_date: '2021-01-01',
+          },
+        }),
+      });
+      setStatusBanner(
+        `Processed ${res.documents_processed} downloaded documents: extracted ${res.total_excerpts_accepted} accepted excerpts (${res.total_words_collected.toLocaleString()} words), ${res.total_excerpts_rejected} rejected.`
+      );
+      await loadExcerpts();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setExtractingExisting(false);
+    }
+  };
+
+  const handleExport = async (fmt: 'csv' | 'jsonl' | 'parquet' | 'zip' | 'features_csv') => {
+    setExporting(true);
+    setError(null);
+    try {
+      const extMap = { csv: 'csv', jsonl: 'jsonl', parquet: 'parquet', zip: 'zip', features_csv: 'csv' };
+      await apiDownloadBlob('/api/excerpts/export', `academic_corpus_excerpts.${extMap[fmt]}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          format: fmt,
+          repository_id: repoFilter ? Number(repoFilter) : null,
+          target_word_count: lengthFilter ? Number(lengthFilter) : null,
+          section_name: sectionFilter || null,
+          validation_status: valFilter || 'accepted',
+          verification_status: verFilter || null,
+          anonymize: anonymizeExport,
+          include_linguistic_features: true,
+        }),
+      });
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Excerpt Review Workspace
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Inspect extracted academic prose excerpts (100 / 250 / 500 / 1,000 words), review quality metrics & contamination flags, approve or revise samples with audit history, and export ML-ready datasets.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={extractingExisting}
+            onClick={handleExtractFromExistingDocs}
+            className="btn-secondary text-xs"
+            title="Run 100/250/500/1000-word excerpt extraction across already downloaded documents"
+          >
+            {extractingExisting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+            {extractingExisting ? 'Extracting Excerpts...' : 'Extract From Downloaded Docs'}
+          </button>
+          <button
+            type="button"
+            disabled={exporting || total === 0}
+            onClick={() => handleExport('zip')}
+            className="btn-primary text-xs"
+          >
+            {exporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <FolderArchive className="h-4 w-4" />}
+            Export Dataset Bundle (ZIP)
+          </button>
+          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('csv')} className="btn-secondary text-xs">
+            CSV (46-col)
+          </button>
+          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('jsonl')} className="btn-secondary text-xs">
+            JSONL
+          </button>
+          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('parquet')} className="btn-secondary text-xs">
+            Parquet
+          </button>
+          <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('features_csv')} className="btn-secondary text-xs">
+            Features CSV
+          </button>
+        </div>
+      </div>
+
+      {statusBanner && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200">
+          {statusBanner}
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300">
+          {error}
+        </div>
+      )}
+
+      {/* Filter Bar */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setPage(1);
+          loadExcerpts();
+        }}
+        className="card p-4 space-y-3"
+      >
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
+          <div className="relative lg:col-span-2">
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search excerpt text, title, sample_id..."
+              className="input-field pl-10"
+            />
+          </div>
+          <select value={repoFilter} onChange={(e) => { setRepoFilter(e.target.value); setPage(1); }} className="input-field">
+            <option value="">All Repositories</option>
+            {repos.map((r) => (
+              <option key={r.id} value={r.id}>{r.name}</option>
+            ))}
+          </select>
+          <select value={lengthFilter} onChange={(e) => { setLengthFilter(e.target.value); setPage(1); }} className="input-field">
+            <option value="">All Word Lengths</option>
+            {WORD_LENGTH_OPTIONS.map((L) => (
+              <option key={L} value={L}>{L} words</option>
+            ))}
+          </select>
+          <select value={sectionFilter} onChange={(e) => { setSectionFilter(e.target.value); setPage(1); }} className="input-field">
+            <option value="">All Sections</option>
+            {SECTION_OPTIONS.map((s) => (
+              <option key={s} value={s}>{s.replace(/_/g, ' ')}</option>
+            ))}
+          </select>
+          <div className="flex gap-2">
+            <select value={valFilter} onChange={(e) => { setValFilter(e.target.value); setPage(1); }} className="input-field">
+              <option value="">All Quality</option>
+              <option value="accepted">Accepted</option>
+              <option value="rejected">Rejected</option>
+            </select>
+            <button type="submit" className="btn-primary shrink-0 px-3">Filter</button>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500">
+          <div className="flex flex-wrap items-center gap-4">
+            <select value={verFilter} onChange={(e) => { setVerFilter(e.target.value); setPage(1); }} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900">
+              <option value="">All Review States</option>
+              <option value="unreviewed">Unreviewed</option>
+              <option value="approved">Approved</option>
+              <option value="rejected">Rejected</option>
+              <option value="edited">Edited</option>
+            </select>
+            <select value={labelFilter} onChange={(e) => { setLabelFilter(e.target.value); setPage(1); }} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900">
+              <option value="">All Authorship Labels</option>
+              <option value="candidate_human">candidate_human</option>
+              <option value="verified_human">verified_human</option>
+              <option value="uncertain">uncertain</option>
+              <option value="excluded">excluded</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5">
+              <input type="checkbox" checked={duplicatesOnly} onChange={(e) => { setDuplicatesOnly(e.target.checked); setPage(1); }} className="rounded border-slate-300 text-brand-600" />
+              Duplicates only
+            </label>
+            <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+              <input type="checkbox" checked={anonymizeExport} onChange={(e) => setAnonymizeExport(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+              Anonymize authors & PII on export
+            </label>
+          </div>
+          <div className="flex items-center gap-3 font-mono">
+            <span>{total.toLocaleString()} total ({acceptedTotal.toLocaleString()} accepted · {rejectedTotal.toLocaleString()} rejected)</span>
+            <button type="button" onClick={loadExcerpts} className="text-brand-600 hover:underline">
+              <RefreshCw className={`inline h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
+        </div>
+      </form>
+
+      {/* Excerpts Table */}
+      <div className="card overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+            <thead className="bg-slate-50 text-left font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
+              <tr>
+                <th className="px-4 py-3">Sample / Source Document</th>
+                <th className="px-4 py-3">Excerpt Preview</th>
+                <th className="px-4 py-3">Section & Pages</th>
+                <th className="px-4 py-3">Words</th>
+                <th className="px-4 py-3">Quality & Lang</th>
+                <th className="px-4 py-3">Authorship</th>
+                <th className="px-4 py-3">Review</th>
+                <th className="px-4 py-3 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              {items.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="px-6 py-12 text-center text-slate-400">
+                    No extracted excerpts found yet. Launch a Mode A/C extraction job, upload local documents in Local Processing, or click "Extract From Downloaded Docs" above.
+                  </td>
+                </tr>
+              ) : (
+                items.map((ex) => (
+                  <tr key={ex.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <td className="max-w-[200px] px-4 py-3">
+                      <div className="font-mono text-[11px] font-semibold text-brand-600 dark:text-brand-400">{ex.sample_id}</div>
+                      <div className="line-clamp-2 font-medium text-slate-900 dark:text-slate-100" title={ex.document_title}>
+                        {ex.document_title}
+                      </div>
+                      <div className="text-[10px] text-slate-400">{ex.institution} · {ex.publication_date || 'Undated'}</div>
+                    </td>
+                    <td className="max-w-sm px-4 py-3 text-slate-700 dark:text-slate-300">
+                      <p className="line-clamp-3 leading-relaxed">{ex.excerpt_text}</p>
+                      {(ex.contamination_flags || []).length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {ex.contamination_flags.map((f) => (
+                            <span key={f} className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                              {f}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3">
+                      <div className="font-medium capitalize text-slate-800 dark:text-slate-200">
+                        {ex.section_name.replace(/_/g, ' ')}
+                      </div>
+                      <div className="font-mono text-[10px] text-slate-400">
+                        p. {ex.start_page || '?'}–{ex.end_page || '?'} · {ex.extraction_strategy}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 font-mono">
+                      <span className="font-semibold text-slate-900 dark:text-white">{ex.actual_word_count}</span>
+                      <span className="text-slate-400"> / {ex.target_word_count}</span>
+                      <div className="text-[10px] text-slate-400">
+                        {ex.extraction_method === 'exact_word_count' ? 'exact' : 'sentence'}
+                        {ex.is_nested ? ' · nested' : ''}
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 font-mono">
+                      <div className={ex.quality_score >= 0.75 ? 'text-emerald-600 font-semibold' : ex.quality_score >= 0.55 ? 'text-amber-600' : 'text-red-600 font-semibold'}>
+                        {(ex.quality_score * 100).toFixed(0)}% ({ex.validation_status})
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {ex.language.toUpperCase()} ({(ex.language_confidence * 100).toFixed(0)}%)
+                      </div>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3">
+                      <StatusBadge status={ex.authorship_label} />
+                      {ex.dataset_split && (
+                        <div className="mt-1 font-mono text-[10px] uppercase text-slate-400">split: {ex.dataset_split}</div>
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3">
+                      <StatusBadge status={ex.verification_status} />
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleReviewAction(ex.id, 'approved')}
+                          className="rounded p-1.5 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950"
+                          title="Approve excerpt"
+                        >
+                          <Check className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleReviewAction(ex.id, 'rejected')}
+                          className="rounded p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
+                          title="Reject excerpt"
+                        >
+                          <XCircle className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openDetail(ex.id)}
+                          className="rounded p-1.5 text-brand-600 hover:bg-brand-50 dark:text-brand-400 dark:hover:bg-brand-950"
+                          title="Inspect, edit, re-extract, or view stylometrics"
+                        >
+                          <FileSearch className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3 text-xs dark:border-slate-800">
+          <span className="text-slate-500">Page {page} of {totalPages}</span>
+          <div className="flex gap-2">
+            <button type="button" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))} className="btn-secondary py-1 text-xs">
+              Previous
+            </button>
+            <button type="button" disabled={page >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))} className="btn-secondary py-1 text-xs">
+              Next
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Rich Excerpt Review & Stylometrics Modal */}
+      {active && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
+          <div className="card flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+              <div className="min-w-0 pr-4">
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-xs font-semibold text-brand-600">{active.sample_id}</span>
+                  <StatusBadge status={active.validation_status} />
+                  <StatusBadge status={active.verification_status} />
+                  <StatusBadge status={active.authorship_label} />
+                </div>
+                <h3 className="mt-1 truncate text-base font-semibold text-slate-900 dark:text-white">
+                  {active.document_title}
+                </h3>
+              </div>
+              <button type="button" onClick={() => setActive(null)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-6 text-xs">
+              {/* Document Provenance & Coordinates */}
+              <div className="grid grid-cols-1 gap-4 rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <div><span className="font-semibold">Institution:</span> {active.institution}</div>
+                  <div><span className="font-semibold">Author(s):</span> {active.author || '—'}</div>
+                  <div><span className="font-semibold">Discipline:</span> {active.academic_discipline || '—'}</div>
+                  <div><span className="font-semibold">Pub Date:</span> {active.publication_date || 'Unknown'} ({active.date_precision})</div>
+                </div>
+                <div className="space-y-1 font-mono">
+                  <div><span className="font-sans font-semibold">Section:</span> {active.section_name}</div>
+                  <div><span className="font-sans font-semibold">Pages:</span> {active.start_page}–{active.end_page}</div>
+                  <div><span className="font-sans font-semibold">Word Offset:</span> {active.start_word_offset}–{active.end_word_offset}</div>
+                  <div><span className="font-sans font-semibold">Words:</span> {active.actual_word_count} / {active.target_word_count} ({active.extraction_method})</div>
+                </div>
+                <div className="space-y-1">
+                  <div><span className="font-semibold">Quality:</span> {(active.quality_score * 100).toFixed(1)}% · {active.language.toUpperCase()} ({(active.language_confidence * 100).toFixed(0)}%)</div>
+                  <div><span className="font-semibold">Provenance:</span> {active.label_provenance}</div>
+                  <div><span className="font-semibold">Strategy/Seed:</span> {active.extraction_strategy} (seed={active.extraction_seed})</div>
+                  {active.submission_url && active.submission_url.startsWith('http') && (
+                    <a href={active.submission_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-brand-600 hover:underline">
+                      Source Repository Link <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+
+              {/* Rejection & Contamination Warnings */}
+              {((active.rejection_reasons || []).length > 0 || (active.contamination_flags || []).length > 0) && (
+                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200">
+                  <div className="flex items-center gap-1.5 font-semibold">
+                    <AlertTriangle className="h-4 w-4" />
+                    Quality & Contamination Findings
+                  </div>
+                  <div className="mt-1 font-mono text-[11px]">
+                    Rejections: {(active.rejection_reasons || []).join(', ') || 'None'} | Flags: {(active.contamination_flags || []).join(', ') || 'None'}
+                  </div>
+                </div>
+              )}
+
+              {/* Editable Excerpt Text (Original Preserved Immutably) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-900 dark:text-white">
+                    Extracted Academic Prose (verbatim original preserved automatically on edit)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setEditText(active.original_excerpt_text)}
+                    className="text-brand-600 hover:underline"
+                  >
+                    Restore Immutable Original
+                  </button>
+                </div>
+                <textarea
+                  rows={8}
+                  value={editText}
+                  onChange={(e) => setEditText(e.target.value)}
+                  className="input-field font-serif text-sm leading-relaxed"
+                />
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block font-medium">Authorship Label</label>
+                    <select value={editLabel} onChange={(e) => setEditLabel(e.target.value)} className="input-field">
+                      <option value="candidate_human">candidate_human (historical rule)</option>
+                      <option value="verified_human">verified_human (manually verified)</option>
+                      <option value="uncertain">uncertain</option>
+                      <option value="excluded">excluded</option>
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="mb-1 block font-medium">Reviewer Notes (audit trail)</label>
+                    <input
+                      type="text"
+                      value={reviewNotes}
+                      onChange={(e) => setReviewNotes(e.target.value)}
+                      placeholder="Document manual review rationale..."
+                      className="input-field"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={savingReview}
+                    onClick={() => handleReviewAction(active.id, 'approved', editText)}
+                    className="btn-primary text-xs"
+                  >
+                    <CheckCircle2 className="h-4 w-4" />
+                    Approve Sample
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingReview}
+                    onClick={() => handleReviewAction(active.id, 'edited', editText)}
+                    className="btn-secondary text-xs"
+                  >
+                    <Save className="h-4 w-4" />
+                    Save Manual Edit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingReview}
+                    onClick={() => handleReviewAction(active.id, 'rejected')}
+                    className="btn-danger text-xs"
+                  >
+                    <XCircle className="h-4 w-4" />
+                    Reject Sample
+                  </button>
+                  <button
+                    type="button"
+                    disabled={computingFeatures}
+                    onClick={handleComputeFeatures}
+                    className="btn-secondary text-xs"
+                  >
+                    {computingFeatures ? <Loader2 className="h-4 w-4 animate-spin" /> : <Activity className="h-4 w-4" />}
+                    Compute 20 Stylometric Features
+                  </button>
+                </div>
+              </div>
+
+              {/* Re-extract From Retained Document */}
+              <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800 space-y-2">
+                <div className="font-semibold text-slate-900 dark:text-white">Re-Extract Sample from Source Document</div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                  <input type="number" value={reExtractLen} onChange={(e) => setReExtractLen(Number(e.target.value))} min={20} max={5000} className="input-field font-mono" placeholder="Words" />
+                  <select value={reExtractStrategy} onChange={(e) => setReExtractStrategy(e.target.value)} className="input-field">
+                    <option value="middle_body">Middle Body</option>
+                    <option value="random">Random Seeded</option>
+                    <option value="stratified">Stratified</option>
+                  </select>
+                  <select value={reExtractMethod} onChange={(e) => setReExtractMethod(e.target.value)} className="input-field">
+                    <option value="exact_word_count">Exact Words</option>
+                    <option value="sentence_preserving">Sentence-Preserving</option>
+                  </select>
+                  <input type="number" value={reExtractSeed} onChange={(e) => setReExtractSeed(Number(e.target.value))} className="input-field font-mono" placeholder="Seed" />
+                  <button type="button" disabled={reExtracting} onClick={handleReExtract} className="btn-secondary text-xs">
+                    {reExtracting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RotateCcw className="h-4 w-4" />}
+                    Re-Extract
+                  </button>
+                </div>
+              </div>
+
+              {/* Quality Metrics & Linguistic Features */}
+              {active.quality_metrics && (
+                <div>
+                  <h4 className="mb-1.5 font-semibold uppercase text-slate-500">12-Metric Quality Assessment</h4>
+                  <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 p-3 font-mono text-[11px] dark:border-slate-800 sm:grid-cols-4">
+                    {Object.entries(active.quality_metrics).map(([k, v]) => (
+                      <div key={k}>
+                        <span className="text-slate-400">{k}:</span>{' '}
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">{String(v)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {active.linguistic_features && (
+                <div>
+                  <h4 className="mb-1.5 font-semibold uppercase text-slate-500">Stylometric & Linguistic Features</h4>
+                  <pre className="max-h-60 overflow-auto rounded-lg bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
+                    {JSON.stringify(active.linguistic_features, null, 2)}
+                  </pre>
+                </div>
+              )}
+
+              {/* Revision Audit History */}
+              {(active.revisions || []).length > 0 && (
+                <div>
+                  <h4 className="mb-1.5 flex items-center gap-1.5 font-semibold uppercase text-slate-500">
+                    <History className="h-3.5 w-3.5" />
+                    Modification & Review History
+                  </h4>
+                  <div className="space-y-1.5">
+                    {active.revisions!.map((rev) => (
+                      <div key={rev.id} className="rounded border border-slate-200 p-2.5 dark:border-slate-800">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="font-semibold uppercase text-brand-600">{rev.action}</span>
+                          <span className="text-slate-400">{new Date(rev.created_at).toLocaleString()}</span>
+                        </div>
+                        <div className="mt-0.5 text-slate-600 dark:text-slate-300">
+                          {rev.previous_status} → {rev.new_status}{rev.notes ? ` · ${rev.notes}` : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -99,6 +99,9 @@ export const JobsPage: React.FC = () => {
                         Job #{job.id} — {job.repository_name || `Repository #${job.repository_id}`}
                       </h2>
                       <StatusBadge status={job.status} />
+                      <span className="rounded bg-brand-50 px-2 py-0.5 font-mono text-[11px] uppercase text-brand-700 dark:bg-brand-950 dark:text-brand-300">
+                        {(job.operating_mode || 'excerpt_only').replace(/_/g, ' ')}
+                      </span>
                       <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                         {job.job_type.replace(/_/g, ' ')}
                       </span>
@@ -192,6 +195,19 @@ export const JobsPage: React.FC = () => {
                     <div className="font-mono text-xs font-semibold">
                       {formatBytes(job.download_speed_bps)}/s
                       <div className="text-[10px] font-normal text-slate-400">{formatBytes(job.bytes_transferred)}</div>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950">
+                    <div className="text-[11px] text-slate-500">Excerpts / Rejected</div>
+                    <div className="font-mono text-sm font-bold text-brand-600">
+                      {(job.excerpts_extracted || 0).toLocaleString()}
+                      <span className="text-xs font-normal text-slate-400"> / {job.excerpts_rejected || 0}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950">
+                    <div className="text-[11px] text-slate-500">Words Collected</div>
+                    <div className="font-mono text-sm font-bold text-teal-600">
+                      {(job.words_collected || 0).toLocaleString()}
                     </div>
                   </div>
                   <div className="rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950">

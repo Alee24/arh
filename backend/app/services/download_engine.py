@@ -22,6 +22,12 @@ from backend.app.models.models import (
     HarvestingJob,
     Repository,
 )
+from backend.app.services.corpus_pipeline import (
+    DEFAULT_EXTRACTION_CONFIG,
+    cleanup_abandoned_temp_files,
+    get_temp_root,
+    process_local_file_for_excerpts,
+)
 from backend.app.services.date_service import parse_academic_date
 from backend.app.services.discovery_service import (
     discover_repository_full,
@@ -66,6 +72,8 @@ def download_single_document(
     max_file_size_bytes: int,
     allow_private: Optional[bool] = None,
     shared_client: Optional[SafeHttpClient] = None,
+    operating_mode: str = "excerpt_only",
+    extraction_config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Download, verify, deduplicate, and organize a single academic document file with:
     - Interrupted download recovery (.part file + HTTP Range resume)
@@ -91,9 +99,39 @@ def download_single_document(
         expected_fmt = doc_file.detected_format or (orig_filename.rsplit(".", 1)[-1].lower() if "." in orig_filename else "pdf")
         stable_id = f"{repo.id}-{sub.id}-{doc_file.id}-{download_url}"
 
-        # Skip if already validly downloaded on disk (incremental harvesting!)
-        if doc_file.download_status == "completed" and doc_file.local_path and Path(doc_file.local_path).exists():
+        # Skip if already validly downloaded on disk in full_download mode
+        if (
+            operating_mode == "full_download"
+            and doc_file.download_status == "completed"
+            and doc_file.local_path
+            and Path(doc_file.local_path).exists()
+        ):
             return {"status": "skipped_existing", "bytes": 0, "local_path": doc_file.local_path}
+
+        # If already on disk and running excerpt_only or combined, extract directly without re-fetching!
+        if (
+            operating_mode in {"excerpt_only", "combined"}
+            and doc_file.local_path
+            and Path(doc_file.local_path).is_file()
+        ):
+            ex_res = process_local_file_for_excerpts(
+                db,
+                file_path=Path(doc_file.local_path),
+                doc_file=doc_file,
+                submission=sub,
+                repository=repo,
+                harvesting_job_id=job_id,
+                extraction_config=extraction_config,
+                delete_source_after=False,
+            )
+            return {
+                "status": "completed",
+                "bytes": 0,
+                "local_path": doc_file.local_path,
+                "excerpts_extracted": ex_res["excerpts_accepted"],
+                "excerpts_rejected": ex_res["excerpts_rejected"],
+                "words_collected": ex_res["words_collected"],
+            }
 
         doc_file.download_status = "downloading"
         db.commit()
@@ -277,19 +315,30 @@ def download_single_document(
                             "duplicate_of": existing_dup.id,
                         }
 
-                    # Move verified file to organized research dataset folder
-                    dest_path = build_organized_filepath(
-                        base_dir=output_base_dir,
-                        institution_name=institution_name,
-                        community_name=community_name,
-                        collection_name=collection_name,
-                        selected_date=selected_date,
-                        document_title=title,
-                        extension=validation.detected_format,
-                        stable_id=stable_id,
+                    # Handle retention vs temporary excerpt-only processing (Modes A / B / C)
+                    retain_file = operating_mode in {"full_download", "combined"} or bool(
+                        (extraction_config or {}).get("retain_original_documents", False)
                     )
-                    dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(str(part_path), str(dest_path))
+                    if retain_file:
+                        dest_path = build_organized_filepath(
+                            base_dir=output_base_dir,
+                            institution_name=institution_name,
+                            community_name=community_name,
+                            collection_name=collection_name,
+                            selected_date=selected_date,
+                            document_title=title,
+                            extension=validation.detected_format,
+                            stable_id=stable_id,
+                        )
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(part_path), str(dest_path))
+                        working_file_path = dest_path
+                        saved_local_path: Optional[str] = str(dest_path)
+                    else:
+                        temp_root = get_temp_root(output_base_dir)
+                        working_file_path = temp_root / f"job_{job_id}_doc_{document_file_id}.{validation.detected_format}"
+                        shutil.move(str(part_path), str(working_file_path))
+                        saved_local_path = None
 
                     now = datetime.now(timezone.utc)
                     if df:
@@ -299,7 +348,7 @@ def download_single_document(
                         df.mime_type = validation.mime_type
                         df.page_count = validation.page_count
                         df.validation_status = "valid"
-                        df.local_path = str(dest_path)
+                        df.local_path = saved_local_path
                         df.download_status = "completed"
                         df.downloaded_at = now
                         df.last_error = None
@@ -308,7 +357,7 @@ def download_single_document(
                         dl_date = parse_academic_date(
                             now,
                             source_field="arh.download_timestamp",
-                            provenance_note="Timestamp recorded by ARH upon verified file download",
+                            provenance_note="Timestamp recorded by ARH upon verified file retrieval",
                         )
                         existing_dl_dm = (
                             db.query(DateMetadata)
@@ -348,11 +397,35 @@ def download_single_document(
                         att_row.duration_ms = duration_ms
                         att_row.completed_at = now
                     db.commit()
+
+                    excerpts_extracted_n = 0
+                    excerpts_rejected_n = 0
+                    words_collected_n = 0
+                    if operating_mode in {"excerpt_only", "combined"} and df:
+                        ex_res = process_local_file_for_excerpts(
+                            db,
+                            file_path=working_file_path,
+                            doc_file=df,
+                            submission=df.submission,
+                            repository=df.submission.repository if df.submission else None,
+                            harvesting_job_id=job_id,
+                            extraction_config=extraction_config,
+                            delete_source_after=(not retain_file),
+                        )
+                        excerpts_extracted_n = ex_res["excerpts_accepted"]
+                        excerpts_rejected_n = ex_res["excerpts_rejected"]
+                        words_collected_n = ex_res["words_collected"]
+                    elif not retain_file:
+                        working_file_path.unlink(missing_ok=True)
+
                     return {
                         "status": "completed",
                         "bytes": total_downloaded_now,
-                        "local_path": str(dest_path),
+                        "local_path": saved_local_path,
                         "sha256": validation.sha256_checksum,
+                        "excerpts_extracted": excerpts_extracted_n,
+                        "excerpts_rejected": excerpts_rejected_n,
+                        "words_collected": words_collected_n,
                     }
 
             except Exception as exc:
@@ -416,6 +489,11 @@ def execute_harvesting_job(
 
         repo_id = repo.id
         job_type = job.job_type
+        operating_mode = job.operating_mode or "excerpt_only"
+        extraction_cfg = dict(DEFAULT_EXTRACTION_CONFIG)
+        if isinstance(job.extraction_config, dict):
+            extraction_cfg.update(job.extraction_config)
+        target_excerpts_limit = extraction_cfg.get("target_excerpts")
         selected_comm_ids = list(job.selected_community_ids or [])
         selected_coll_ids = list(job.selected_collection_ids or [])
         selected_sub_ids = list(job.selected_submission_ids or [])
@@ -503,7 +581,7 @@ def execute_harvesting_job(
         if job_type == "discovery":
             return {"status": "completed", "eligible_files": len(file_ids)}
 
-        # Phase 3: Concurrent Downloads with Real-Time Metrics & Pause/Resume/Cancel
+        # Phase 3: Concurrent Downloads / Excerpt Extraction with Real-Time Metrics & Pause/Resume/Cancel
         date_field = date_filter_cfg.get("date_field") or "publication"
         lock = threading.Lock()
         start_time = time.monotonic()
@@ -511,6 +589,9 @@ def execute_harvesting_job(
         failed_count = 0
         dup_count = 0
         bytes_total = 0
+        excerpts_extracted_total = 0
+        excerpts_rejected_total = 0
+        words_collected_total = 0
         processed_count = 0
         final_status = "completed"
 
@@ -527,6 +608,8 @@ def execute_harvesting_job(
                     if ctrl in {"paused", "cancelled"}:
                         final_status = ctrl
                         break
+                    if target_excerpts_limit and excerpts_extracted_total >= int(target_excerpts_limit):
+                        break
                     fut = executor.submit(
                         download_single_document,
                         job_id=job_id,
@@ -541,6 +624,8 @@ def execute_harvesting_job(
                         max_file_size_bytes=settings.max_file_size_bytes,
                         allow_private=allow_private,
                         shared_client=shared_client,
+                        operating_mode=operating_mode,
+                        extraction_config=extraction_cfg,
                     )
                     future_map[fut] = fid
 
@@ -551,6 +636,9 @@ def execute_harvesting_job(
                     with lock:
                         bytes_total += b
                         processed_count += 1
+                        excerpts_extracted_total += int(res.get("excerpts_extracted") or 0)
+                        excerpts_rejected_total += int(res.get("excerpts_rejected") or 0)
+                        words_collected_total += int(res.get("words_collected") or 0)
                         if st in {"completed", "skipped_existing"}:
                             completed_count += 1
                         elif st == "duplicate":
@@ -573,6 +661,9 @@ def execute_harvesting_job(
                             j.downloads_completed = completed_count
                             j.downloads_failed = failed_count
                             j.duplicates_skipped = dup_count
+                            j.excerpts_extracted = excerpts_extracted_total
+                            j.excerpts_rejected = excerpts_rejected_total
+                            j.words_collected = words_collected_total
                             j.bytes_transferred = bytes_total
                             j.download_speed_bps = round(speed, 2)
                             j.eta_seconds = eta
@@ -581,6 +672,13 @@ def execute_harvesting_job(
                             if j.status in {"paused", "cancelled"}:
                                 final_status = j.status
                             db.commit()
+
+        # Automatic cleanup of any leftover temporary files from this job
+        if operating_mode == "excerpt_only":
+            temp_root = get_temp_root(out_dir)
+            for leftover in temp_root.glob(f"job_{job_id}_*"):
+                leftover.unlink(missing_ok=True)
+        cleanup_abandoned_temp_files(out_dir, max_age_seconds=3600)
 
         with SessionLocal() as db:
             j = db.get(HarvestingJob, job_id)
@@ -599,14 +697,19 @@ def execute_harvesting_job(
 
         return {
             "status": final_status,
+            "operating_mode": operating_mode,
             "total_eligible": len(file_ids),
             "completed": completed_count,
             "failed": failed_count,
             "duplicates": dup_count,
+            "excerpts_extracted": excerpts_extracted_total,
+            "excerpts_rejected": excerpts_rejected_total,
+            "words_collected": words_collected_total,
             "bytes_transferred": bytes_total,
         }
     except Exception as exc:
         logger.exception("Harvesting job %s failed: %s", job_id, exc)
+        cleanup_abandoned_temp_files(out_dir, max_age_seconds=1800)
         with SessionLocal() as db:
             j = db.get(HarvestingJob, job_id)
             if j:

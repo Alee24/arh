@@ -77,9 +77,28 @@ export const AddRepositoryPage: React.FC = () => {
   const [respectRobots, setRespectRobots] = useState(true);
   const [includeSupplementary, setIncludeSupplementary] = useState(false);
   const [excludeIncompatibleLicenses, setExcludeIncompatibleLicenses] = useState(false);
-  const [allowedFormats, setAllowedFormats] = useState<string[]>(['pdf']);
+  const [allowedFormats, setAllowedFormats] = useState<string[]>(['pdf', 'docx']);
   const [scheduleCron, setScheduleCron] = useState('');
   const [maxItems, setMaxItems] = useState<string>('50');
+
+  // Section 3 & 18: Operating Mode & Excerpt Extraction Config (Mode A is Default!)
+  const [operatingMode, setOperatingMode] = useState<'excerpt_only' | 'full_download' | 'combined'>('excerpt_only');
+  const [wordLengths, setWordLengths] = useState<number[]>([100, 250, 500, 1000]);
+  const [customLengthsText, setCustomLengthsText] = useState('');
+  const [excerptsPerDoc, setExcerptsPerDoc] = useState(1);
+  const [targetExcerpts, setTargetExcerpts] = useState('');
+  const [extractionStrategy, setExtractionStrategy] = useState<'middle_body' | 'random' | 'section_specific' | 'stratified'>('middle_body');
+  const [extractionMethod, setExtractionMethod] = useState<'exact_word_count' | 'sentence_preserving'>('exact_word_count');
+  const [sentenceTolerancePct, setSentenceTolerancePct] = useState(15);
+  const [nestedMode, setNestedMode] = useState(false);
+  const [randomSeed, setRandomSeed] = useState(42);
+  const [minQualityScore, setMinQualityScore] = useState(0.55);
+  const [requiredLanguage, setRequiredLanguage] = useState('');
+  const [simhashMaxDist, setSimhashMaxDist] = useState(5);
+  const [enableOcr, setEnableOcr] = useState(false);
+  const [excludePiiBlocks, setExcludePiiBlocks] = useState(false);
+  const [eligibleSectionsText, setEligibleSectionsText] = useState('');
+  const [excludedSectionsText, setExcludedSectionsText] = useState('abstract,references,bibliography,appendix');
 
   // Hierarchy preview selection
   const [selectedCommExt, setSelectedCommExt] = useState<Set<string>>(new Set());
@@ -213,12 +232,19 @@ export const AddRepositoryPage: React.FC = () => {
           .map((s) => parseInt(s.trim(), 10))
           .filter((n) => !Number.isNaN(n));
         const parsedMax = maxItems.trim() ? parseInt(maxItems.trim(), 10) : null;
+        const customLens = customLengthsText
+          .split(',')
+          .map((s) => parseInt(s.trim(), 10))
+          .filter((n) => !Number.isNaN(n) && n >= 20);
+        const mergedLengths = Array.from(new Set([...wordLengths, ...customLens])).sort((a, b) => a - b);
+        const parsedTargetExcerpts = targetExcerpts.trim() ? parseInt(targetExcerpts.trim(), 10) : null;
 
         await apiRequest('/api/jobs', {
           method: 'POST',
           body: JSON.stringify({
             repository_id: repo.id,
             job_type: 'harvest',
+            operating_mode: operatingMode,
             selected_community_ids: commDbIds,
             selected_collection_ids: collDbIds,
             date_filter_config: {
@@ -237,6 +263,25 @@ export const AddRepositoryPage: React.FC = () => {
             concurrency,
             rate_limit_rps: rateLimitRps,
             max_items: parsedMax && !Number.isNaN(parsedMax) && parsedMax > 0 ? parsedMax : null,
+            extraction_config: {
+              word_lengths: mergedLengths.length ? mergedLengths : [100, 250, 500, 1000],
+              excerpts_per_document: excerptsPerDoc,
+              extraction_strategy: extractionStrategy,
+              extraction_method: extractionMethod,
+              sentence_tolerance_pct: sentenceTolerancePct,
+              eligible_sections: eligibleSectionsText.split(',').map((s) => s.trim()).filter(Boolean),
+              excluded_sections: excludedSectionsText.split(',').map((s) => s.trim()).filter(Boolean),
+              nested_mode: nestedMode,
+              random_seed: randomSeed,
+              enable_ocr: enableOcr,
+              min_quality_score: minQualityScore,
+              required_language: requiredLanguage.trim() || null,
+              simhash_max_distance: simhashMaxDist,
+              cutoff_date: publishedBefore.trim() || '2021-01-01',
+              retain_original_documents: operatingMode !== 'excerpt_only',
+              target_excerpts: parsedTargetExcerpts && !Number.isNaN(parsedTargetExcerpts) ? parsedTargetExcerpts : null,
+              exclusion_rules: { exclude_pii_blocks: excludePiiBlocks },
+            },
           }),
         });
         navigate('/jobs');
@@ -543,6 +588,201 @@ export const AddRepositoryPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Operating Mode & Section 18 Excerpt Extraction Configuration */}
+      <div className="card p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3 dark:border-slate-800">
+          <div>
+            <h2 className="text-sm font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Collection Operating Mode & Excerpt Extraction Settings
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Mode A (Excerpt Extraction Only) is the default — retrieves documents temporarily, extracts clean academic prose, and deletes the temporary source file automatically.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setDateField('publication');
+              setPublishedBefore('2021-01-01');
+              setUploadedBefore('2021-01-01');
+              setExcludeMissingDates(true);
+            }}
+            className="btn-secondary text-xs"
+          >
+            Apply Pre-2021 Research Preset (&lt; 2021-01-01)
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          {[
+            {
+              id: 'excerpt_only',
+              title: 'Mode A: Excerpt Extraction Only (Default)',
+              desc: 'Temporarily retrieve document, extract 100/250/500/1,000-word excerpts, save dataset rows, delete temporary source file.',
+            },
+            {
+              id: 'full_download',
+              title: 'Mode B: Full Document Download',
+              desc: 'Download and permanently retain original verified PDF/DOCX documents organized by publication date and title.',
+            },
+            {
+              id: 'combined',
+              title: 'Mode C: Combined Collection',
+              desc: 'Retain original academic documents AND extract structured research excerpts in a single pass.',
+            },
+          ].map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => setOperatingMode(m.id as any)}
+              className={`rounded-xl border p-3.5 text-left transition ${
+                operatingMode === m.id
+                  ? 'border-brand-600 bg-brand-50/70 dark:bg-brand-950/50'
+                  : 'border-slate-200 hover:border-slate-300 dark:border-slate-800'
+              }`}
+            >
+              <div className="text-xs font-semibold text-slate-900 dark:text-white">{m.title}</div>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">{m.desc}</p>
+            </button>
+          ))}
+        </div>
+
+        {operatingMode !== 'full_download' && (
+          <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-950/40">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="lg:col-span-2">
+                <label className="mb-1.5 block text-xs font-medium">Excerpt Word Lengths</label>
+                <div className="flex flex-wrap items-center gap-2">
+                  {[100, 250, 500, 1000].map((L) => {
+                    const active = wordLengths.includes(L);
+                    return (
+                      <button
+                        key={L}
+                        type="button"
+                        onClick={() =>
+                          setWordLengths((prev) =>
+                            prev.includes(L) ? prev.filter((x) => x !== L) : [...prev, L].sort((a, b) => a - b)
+                          )
+                        }
+                        className={`rounded-md border px-2.5 py-1 font-mono text-xs font-semibold ${
+                          active
+                            ? 'border-brand-600 bg-brand-50 text-brand-700 dark:bg-brand-950 dark:text-brand-300'
+                            : 'border-slate-300 text-slate-600 dark:border-slate-700 dark:text-slate-400'
+                        }`}
+                      >
+                        {L}w
+                      </button>
+                    );
+                  })}
+                  <input
+                    type="text"
+                    value={customLengthsText}
+                    onChange={(e) => setCustomLengthsText(e.target.value)}
+                    placeholder="Custom e.g. 150, 750"
+                    className="input-field w-40 font-mono text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">Extraction Strategy</label>
+                <select value={extractionStrategy} onChange={(e) => setExtractionStrategy(e.target.value as any)} className="input-field text-xs">
+                  <option value="middle_body">Middle Body (30–70% eligible)</option>
+                  <option value="random">Random (Seeded)</option>
+                  <option value="section_specific">Section-Specific</option>
+                  <option value="stratified">Stratified Across Sections</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">Word Count Integrity</label>
+                <select value={extractionMethod} onChange={(e) => setExtractionMethod(e.target.value as any)} className="input-field text-xs">
+                  <option value="exact_word_count">Exact Word Count</option>
+                  <option value="sentence_preserving">Sentence-Preserving (±{sentenceTolerancePct}%)</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Excerpts / Length</label>
+                <input type="number" min={1} max={20} value={excerptsPerDoc} onChange={(e) => setExcerptsPerDoc(Number(e.target.value))} className="input-field font-mono text-xs" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Target Excerpts Cap</label>
+                <input type="number" min={1} value={targetExcerpts} onChange={(e) => setTargetExcerpts(e.target.value)} placeholder="Unlimited" className="input-field font-mono text-xs" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Random Seed</label>
+                <input type="number" value={randomSeed} onChange={(e) => setRandomSeed(Number(e.target.value))} className="input-field font-mono text-xs" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Min Quality (0–1)</label>
+                <input type="number" step="0.05" min={0} max={1} value={minQualityScore} onChange={(e) => setMinQualityScore(Number(e.target.value))} className="input-field font-mono text-xs" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Language Filter</label>
+                <input type="text" value={requiredLanguage} onChange={(e) => setRequiredLanguage(e.target.value)} placeholder="Any (or en)" className="input-field font-mono text-xs" />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Dedup SimHash Dist</label>
+                <input type="number" min={0} max={20} value={simhashMaxDist} onChange={(e) => setSimhashMaxDist(Number(e.target.value))} className="input-field font-mono text-xs" />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Eligible Academic Sections (optional comma-separated)</label>
+                <input
+                  type="text"
+                  value={eligibleSectionsText}
+                  onChange={(e) => setEligibleSectionsText(e.target.value)}
+                  placeholder="Leave blank for all eligible body, or: literature_review, methodology, discussion"
+                  className="input-field font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] font-medium">Excluded Sections</label>
+                <input
+                  type="text"
+                  value={excludedSectionsText}
+                  onChange={(e) => setExcludedSectionsText(e.target.value)}
+                  className="input-field font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+              <div className="flex flex-wrap gap-4 text-slate-600 dark:text-slate-300">
+                <label className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={nestedMode} onChange={(e) => setNestedMode(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+                  Nested excerpts (same passage across lengths)
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={enableOcr} onChange={(e) => setEnableOcr(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+                  Enable OCR for scanned PDFs
+                </label>
+                <label className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={excludePiiBlocks} onChange={(e) => setExcludePiiBlocks(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+                  Exclude blocks containing PII
+                </label>
+              </div>
+              {(() => {
+                const targetDocs = Math.max(1, parseInt(maxItems || '50', 10) || 50);
+                const effDocs = Math.max(1, Math.round(targetDocs * 0.85));
+                const customLens = customLengthsText.split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => !Number.isNaN(n) && n >= 20);
+                const lens = Array.from(new Set([...wordLengths, ...customLens]));
+                const rows = effDocs * excerptsPerDoc * Math.max(lens.length, 1);
+                const estWords = lens.reduce((acc, L) => acc + effDocs * excerptsPerDoc * L, 0);
+                return (
+                  <div className="rounded-lg bg-brand-50 px-3 py-1.5 font-mono text-[11px] font-semibold text-brand-800 dark:bg-brand-950 dark:text-brand-200">
+                    Est. Yield: ~{rows.toLocaleString()} dataset rows · ~{estWords.toLocaleString()} words (from {targetDocs} docs)
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Configuration Grid */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

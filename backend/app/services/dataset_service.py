@@ -21,8 +21,13 @@ from backend.app.models.models import (
     DatasetLabel,
     DatasetMembership,
     DocumentFile,
+    ExtractedExcerpt,
     ProcessingJob,
     ResearchDataset,
+)
+from backend.app.services.corpus_pipeline import (
+    export_excerpts_dataset_bundle,
+    process_local_file_for_excerpts,
 )
 from backend.app.services.date_service import check_historical_cutoff, evaluate_date_filter
 from backend.app.services.discovery_service import get_submission_dates_map
@@ -879,13 +884,82 @@ Documents with an unambiguous publication or repository deposit date strictly pr
 """
             methodology_path.write_text(methodology_md, encoding="utf-8")
 
+            # Export Section 13–16 Academic Excerpt Dataset (human_candidates/, manifests/, reports/, optional original_documents/)
+            repo_ids_filter = filter_cfg.get("repository_ids") or []
+            ex_q = db.query(ExtractedExcerpt)
+            if repo_ids_filter:
+                ex_q = ex_q.filter(ExtractedExcerpt.repository_id.in_(repo_ids_filter))
+            existing_excerpts = ex_q.order_by(ExtractedExcerpt.id.asc()).all()
+            existing_doc_ids = {e.document_file_id for e in existing_excerpts}
+
+            # If included retained documents do not have excerpts yet, extract them on-the-fly
+            extraction_errors_list: List[Dict[str, Any]] = []
+            for rec in included_records:
+                if rec["doc_id"] in existing_doc_ids:
+                    continue
+                df_obj = db.get(DocumentFile, rec["doc_id"])
+                if df_obj and df_obj.local_path and Path(df_obj.local_path).is_file():
+                    try:
+                        ex_out = process_local_file_for_excerpts(
+                            db,
+                            file_path=Path(df_obj.local_path),
+                            doc_file=df_obj,
+                            submission=df_obj.submission,
+                            repository=df_obj.submission.repository if df_obj.submission else None,
+                            dataset_id=ds.id,
+                            dataset_version=ds.version,
+                            extraction_config={
+                                "word_lengths": text_cfg.get("word_lengths") or [100, 250, 500, 1000],
+                                "excerpts_per_document": int(text_cfg.get("excerpts_per_document", 1)),
+                                "extraction_strategy": text_cfg.get("extraction_strategy", "middle_body"),
+                                "extraction_method": text_cfg.get("extraction_method", "exact_word_count"),
+                                "sentence_tolerance_pct": float(text_cfg.get("sentence_tolerance_pct", 15.0)),
+                                "nested_mode": bool(text_cfg.get("nested_mode", False)),
+                                "random_seed": random_seed,
+                                "enable_ocr": enable_ocr,
+                                "min_quality_score": float(text_cfg.get("min_quality_score", 0.55)),
+                                "cutoff_date": cutoff_date,
+                            },
+                            delete_source_after=False,
+                        )
+                        extraction_errors_list.extend(ex_out.get("failures") or [])
+                    except Exception as ex_exc:
+                        extraction_errors_list.append({"document_file_id": rec["doc_id"], "reason": str(ex_exc)})
+
+            # Reload excerpts matching dataset scope (supports Mode A excerpt-only documents too!)
+            ex_q2 = db.query(ExtractedExcerpt)
+            if repo_ids_filter:
+                ex_q2 = ex_q2.filter(ExtractedExcerpt.repository_id.in_(repo_ids_filter))
+            all_excerpts = ex_q2.order_by(ExtractedExcerpt.id.asc()).all()
+            accepted_excerpts = [e for e in all_excerpts if e.validation_status == "accepted"]
+            rejected_excerpts = [e for e in all_excerpts if e.validation_status == "rejected"]
+
+            bundle_summary = export_excerpts_dataset_bundle(
+                db,
+                export_dir=export_dir,
+                dataset_name=ds.name,
+                dataset_version=ds.version,
+                excerpts=accepted_excerpts,
+                rejected_excerpts=rejected_excerpts,
+                extraction_errors=extraction_errors_list,
+                processing_config=text_cfg,
+                split_config=split_cfg,
+                anonymize=bool(text_cfg.get("anonymize", False)),
+                include_linguistic_features=bool(text_cfg.get("include_linguistic_features", True)),
+                retain_original_documents=bool(text_cfg.get("retain_original_documents", False)),
+                group_by_export=text_cfg.get("group_by_export"),
+                random_seed=random_seed,
+            )
+
             ds_row = db.get(ResearchDataset, dataset_id)
             if ds_row:
                 ds_row.status = "ready"
-                ds_row.total_documents = len(included_records)
+                ds_row.total_documents = max(len(included_records), bundle_summary["unique_documents"])
                 ds_row.total_paragraphs = total_paragraphs
+                ds_row.total_excerpts = bundle_summary["total_excerpts"]
+                ds_row.total_words = bundle_summary["total_words"]
                 ds_row.export_dir = str(export_dir)
-                ds_row.manifest_path = str(manifest_path)
+                ds_row.manifest_path = bundle_summary["manifest_path"]
                 ds_row.methodology_path = str(methodology_path)
                 ds_row.error_report_path = str(error_report_path)
             if processing_job_id:
@@ -901,10 +975,12 @@ Documents with an unambiguous publication or repository deposit date strictly pr
             return {
                 "status": "ready",
                 "dataset_id": dataset_id,
-                "total_documents": len(included_records),
+                "total_documents": max(len(included_records), bundle_summary["unique_documents"]),
                 "total_paragraphs": total_paragraphs,
+                "total_excerpts": bundle_summary["total_excerpts"],
+                "total_words": bundle_summary["total_words"],
                 "export_dir": str(export_dir),
-                "manifest_path": str(manifest_path),
+                "manifest_path": bundle_summary["manifest_path"],
             }
     except Exception as exc:
         logger.exception("Dataset build failed for dataset %s: %s", dataset_id, exc)

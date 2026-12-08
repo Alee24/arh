@@ -104,20 +104,119 @@ class PreviewEligibleRequest(BaseModel):
     exclude_incompatible_licenses: bool = False
 
 
+class ExtractionConfigSchema(BaseModel):
+    word_lengths: List[int] = Field(default_factory=lambda: [100, 250, 500, 1000])
+    excerpts_per_document: int = Field(default=1, ge=1, le=20)
+    extraction_strategy: str = Field(
+        default="middle_body",
+        pattern="^(middle_body|random|section_specific|stratified)$",
+    )
+    extraction_method: str = Field(
+        default="exact_word_count",
+        pattern="^(exact_word_count|sentence_preserving)$",
+    )
+    sentence_tolerance_pct: float = Field(default=15.0, ge=0.0, le=50.0)
+    middle_start_pct: float = Field(default=30.0, ge=0.0, le=90.0)
+    middle_end_pct: float = Field(default=70.0, ge=10.0, le=100.0)
+    eligible_sections: List[str] = Field(default_factory=list)
+    excluded_sections: List[str] = Field(default_factory=list)
+    include_abstract: bool = False
+    nested_mode: bool = False
+    allow_overlap: bool = False
+    random_seed: int = Field(default=42, ge=0)
+    enable_ocr: bool = False
+    min_quality_score: float = Field(default=0.55, ge=0.0, le=1.0)
+    required_language: Optional[str] = None
+    simhash_max_distance: int = Field(default=5, ge=0, le=20)
+    minhash_jaccard_threshold: float = Field(default=0.78, ge=0.1, le=1.0)
+    cutoff_date: Optional[str] = "2021-01-01"
+    retain_original_documents: bool = False
+    target_excerpts: Optional[int] = Field(default=None, ge=1, le=500000)
+    document_types: List[str] = Field(default_factory=list)
+    exclusion_rules: Dict[str, Any] = Field(default_factory=dict)
+
+
 class CreateHarvestJobRequest(BaseModel):
     repository_id: int
-    job_type: str = Field(default="harvest", pattern="^(discovery|harvest|incremental_sync|full_rescan)$")
+    job_type: str = Field(default="harvest", pattern="^(discovery|harvest|incremental_sync|full_rescan|local_processing)$")
+    operating_mode: str = Field(
+        default="excerpt_only",
+        pattern="^(excerpt_only|full_download|combined|local_processing)$",
+    )
     selected_community_ids: List[int] = Field(default_factory=list)
     selected_collection_ids: List[int] = Field(default_factory=list)
     selected_submission_ids: List[int] = Field(default_factory=list)
     date_filter_config: DateFilterConfig = Field(default_factory=DateFilterConfig)
-    allowed_formats: List[str] = Field(default_factory=lambda: ["pdf"])
+    allowed_formats: List[str] = Field(default_factory=lambda: ["pdf", "docx"])
     include_supplementary: bool = False
     exclude_incompatible_licenses: bool = False
     output_directory: Optional[str] = None
     concurrency: Optional[int] = Field(default=None, ge=1, le=16)
     rate_limit_rps: Optional[float] = Field(default=None, gt=0.05, le=20.0)
     max_items: Optional[int] = Field(default=None, ge=1, le=100000)
+    extraction_config: ExtractionConfigSchema = Field(default_factory=ExtractionConfigSchema)
+
+
+class EstimateExtractionRequest(BaseModel):
+    target_documents: int = Field(default=50, ge=1, le=100000)
+    word_lengths: List[int] = Field(default_factory=lambda: [100, 250, 500, 1000])
+    excerpts_per_document: int = Field(default=1, ge=1, le=20)
+    estimated_yield_rate: float = Field(default=0.85, gt=0.0, le=1.0)
+
+
+class ReviewExcerptRequest(BaseModel):
+    verification_status: str = Field(pattern="^(unreviewed|approved|rejected|edited)$")
+    authorship_label: Optional[str] = Field(
+        default=None,
+        pattern="^(candidate_human|verified_human|uncertain|excluded|unlabelled)$",
+    )
+    excerpt_text: Optional[str] = None
+    review_notes: Optional[str] = None
+
+
+class ReExtractExcerptRequest(BaseModel):
+    target_word_count: int = Field(default=250, ge=20, le=10000)
+    extraction_strategy: str = Field(default="middle_body", pattern="^(middle_body|random|section_specific|stratified)$")
+    extraction_method: str = Field(default="exact_word_count", pattern="^(exact_word_count|sentence_preserving)$")
+    random_seed: int = Field(default=42, ge=0)
+    eligible_sections: List[str] = Field(default_factory=list)
+
+
+class LocalDirectoryProcessRequest(BaseModel):
+    directory_path: str = Field(min_length=1, max_length=1024)
+    institution_name: str = Field(default="Local Research Corpus", max_length=255)
+    academic_discipline: Optional[str] = None
+    publication_date: Optional[str] = None
+    extraction_config: ExtractionConfigSchema = Field(default_factory=ExtractionConfigSchema)
+
+
+class ExtractFromDocumentsRequest(BaseModel):
+    document_ids: Optional[List[int]] = None
+    repository_id: Optional[int] = None
+    extraction_config: ExtractionConfigSchema = Field(default_factory=ExtractionConfigSchema)
+
+
+class ExportExcerptsRequest(BaseModel):
+    format: str = Field(default="zip", pattern="^(csv|jsonl|parquet|zip|features_csv)$")
+    dataset_name: str = Field(default="academic_corpus", max_length=128)
+    dataset_version: str = Field(default="1.0.0", max_length=64)
+    repository_id: Optional[int] = None
+    harvesting_job_id: Optional[int] = None
+    dataset_id: Optional[int] = None
+    target_word_count: Optional[int] = None
+    section_name: Optional[str] = None
+    validation_status: Optional[str] = "accepted"
+    verification_status: Optional[str] = None
+    anonymize: bool = False
+    include_linguistic_features: bool = True
+    retain_original_documents: bool = False
+    group_by_export: Optional[str] = None
+    train_ratio: float = Field(default=0.70, gt=0.0, lt=1.0)
+    val_ratio: float = Field(default=0.15, ge=0.0, lt=1.0)
+    test_ratio: float = Field(default=0.15, ge=0.0, lt=1.0)
+    split_group_by: str = Field(default="document", pattern="^(document|author|institution)$")
+    holdout_institutions: List[str] = Field(default_factory=list)
+    random_seed: int = Field(default=42, ge=0)
 
 
 class BulkExportRequest(BaseModel):
@@ -147,24 +246,35 @@ class CreateDatasetRequest(BaseModel):
     filter_config: Dict[str, Any] = Field(default_factory=dict)
     text_processing_config: Dict[str, Any] = Field(
         default_factory=lambda: {
+            "word_lengths": [100, 250, 500, 1000],
+            "excerpts_per_document": 1,
+            "extraction_strategy": "middle_body",
+            "extraction_method": "exact_word_count",
+            "sentence_tolerance_pct": 15.0,
+            "nested_mode": False,
             "enable_ocr": False,
             "remove_references": True,
             "remove_appendices": True,
             "remove_repetitive_headers": True,
-            "min_quality_score": 0.15,
+            "min_quality_score": 0.55,
             "min_word_count": 20,
             "paragraph_min_words": 25,
             "deduplication": "near",
             "drop_duplicates": True,
             "export_paragraphs": True,
+            "include_linguistic_features": True,
+            "anonymize": False,
+            "retain_original_documents": False,
+            "group_by_export": None,
         }
     )
     split_config: Dict[str, Any] = Field(
         default_factory=lambda: {
             "group_by": "document",
-            "train_ratio": 0.8,
-            "val_ratio": 0.1,
-            "test_ratio": 0.1,
+            "train_ratio": 0.70,
+            "val_ratio": 0.15,
+            "test_ratio": 0.15,
+            "holdout_institutions": [],
         }
     )
     auto_build: bool = True

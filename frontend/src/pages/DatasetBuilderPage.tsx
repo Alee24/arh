@@ -39,10 +39,15 @@ export const DatasetBuilderPage: React.FC = () => {
   const [removeHeaders, setRemoveHeaders] = useState(true);
   const [dedupMode, setDedupMode] = useState('near');
   const [exportParagraphs, setExportParagraphs] = useState(true);
-  const [groupBy, setGroupBy] = useState<'document' | 'author' | 'institution'>('author');
-  const [trainRatio, setTrainRatio] = useState(0.8);
-  const [valRatio, setValRatio] = useState(0.1);
-  const [testRatio, setTestRatio] = useState(0.1);
+  const [groupBy, setGroupBy] = useState<'document' | 'author' | 'institution'>('document');
+  const [trainRatio, setTrainRatio] = useState(0.70);
+  const [valRatio, setValRatio] = useState(0.15);
+  const [testRatio, setTestRatio] = useState(0.15);
+  const [holdoutInstitutions, setHoldoutInstitutions] = useState('');
+  const [includeLinguisticFeatures, setIncludeLinguisticFeatures] = useState(true);
+  const [anonymizeExport, setAnonymizeExport] = useState(false);
+  const [retainOriginals, setRetainOriginals] = useState(false);
+  const [groupByExport, setGroupByExport] = useState('');
   const [randomSeed, setRandomSeed] = useState(42);
 
   const loadDatasets = async () => {
@@ -96,6 +101,10 @@ export const DatasetBuilderPage: React.FC = () => {
             require_ml_compatible_license: requireMlLicense,
           },
           text_processing_config: {
+            word_lengths: [100, 250, 500, 1000],
+            excerpts_per_document: 1,
+            extraction_strategy: 'middle_body',
+            extraction_method: 'exact_word_count',
             enable_ocr: enableOcr,
             remove_references: removeReferences,
             remove_appendices: removeAppendices,
@@ -103,7 +112,11 @@ export const DatasetBuilderPage: React.FC = () => {
             deduplication: dedupMode,
             drop_duplicates: dedupMode !== 'none',
             export_paragraphs: exportParagraphs,
-            min_quality_score: 0.15,
+            include_linguistic_features: includeLinguisticFeatures,
+            anonymize: anonymizeExport,
+            retain_original_documents: retainOriginals,
+            group_by_export: groupByExport || null,
+            min_quality_score: 0.55,
             min_word_count: 20,
             paragraph_min_words: 25,
           },
@@ -112,6 +125,10 @@ export const DatasetBuilderPage: React.FC = () => {
             train_ratio: trainRatio,
             val_ratio: valRatio,
             test_ratio: testRatio,
+            holdout_institutions: holdoutInstitutions
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
           },
           auto_build: true,
         }),
@@ -293,11 +310,23 @@ export const DatasetBuilderPage: React.FC = () => {
             <div className="pt-1">
               <label className="mb-1 block text-xs font-medium">Duplicate Handling</label>
               <select value={dedupMode} onChange={(e) => setDedupMode(e.target.value)} className="input-field text-xs">
-                <option value="near">Exact + Near-Duplicate Removal (SimHash)</option>
+                <option value="near">Exact + Near-Duplicate Removal (SimHash + MinHash)</option>
                 <option value="exact">Exact Duplicate Removal Only</option>
                 <option value="none">Keep Duplicates (Group in Same Split)</option>
               </select>
             </div>
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={includeLinguisticFeatures} onChange={(e) => setIncludeLinguisticFeatures(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+              Export 20 stylometric & linguistic features (linked by sample_id)
+            </label>
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={anonymizeExport} onChange={(e) => setAnonymizeExport(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+              Anonymize export (exclude author names & PII)
+            </label>
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={retainOriginals} onChange={(e) => setRetainOriginals(e.target.checked)} className="rounded border-slate-300 text-brand-600" />
+              Include original_documents/ folder in export bundle
+            </label>
           </div>
 
           {/* Leakage-Free Split Config */}
@@ -330,6 +359,27 @@ export const DatasetBuilderPage: React.FC = () => {
                 <label className="mb-1 block text-[11px]">Test</label>
                 <input type="number" step="0.05" min={0} max={1} value={testRatio} onChange={(e) => setTestRatio(Number(e.target.value))} className="input-field font-mono text-xs" />
               </div>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium">External University Holdout (test split only, comma-separated)</label>
+              <input
+                type="text"
+                value={holdoutInstitutions}
+                onChange={(e) => setHoldoutInstitutions(e.target.value)}
+                placeholder="e.g. Strathmore University, Makerere University"
+                className="input-field text-xs"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium">Additional Grouped CSV Export (optional)</label>
+              <select value={groupByExport} onChange={(e) => setGroupByExport(e.target.value)} className="input-field text-xs">
+                <option value="">Standard per-length & combined exports only</option>
+                <option value="institution">Also group by Institution</option>
+                <option value="year">Also group by Publication Year</option>
+                <option value="discipline">Also group by Academic Discipline</option>
+                <option value="section">Also group by Academic Section</option>
+                <option value="document_type">Also group by Document Type</option>
+              </select>
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium">Description</label>

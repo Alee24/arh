@@ -9,6 +9,8 @@ import { AddRepositoryPage } from './pages/AddRepositoryPage';
 import { ExplorerPage } from './pages/ExplorerPage';
 import { JobsPage } from './pages/JobsPage';
 import { LibraryPage } from './pages/LibraryPage';
+import { ExcerptReviewPage } from './pages/ExcerptReviewPage';
+import { LocalProcessingPage } from './pages/LocalProcessingPage';
 import { DatasetBuilderPage } from './pages/DatasetBuilderPage';
 import { SettingsLogsPage } from './pages/SettingsLogsPage';
 
@@ -81,8 +83,10 @@ export const App: React.FC = () => {
         >
           <Route index element={<DashboardPage />} />
           <Route path="/repositories/add" element={<AddRepositoryPage />} />
+          <Route path="/local" element={<LocalProcessingPage />} />
           <Route path="/explorer" element={<ExplorerPage />} />
           <Route path="/jobs" element={<JobsPage />} />
+          <Route path="/excerpts" element={<ExcerptReviewPage />} />
           <Route path="/library" element={<LibraryPage />} />
           <Route path="/datasets" element={<DatasetBuilderPage />} />
           <Route path="/settings" element={<SettingsLogsPage currentUser={user} />} />

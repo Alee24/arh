@@ -1,77 +1,63 @@
-# Academic Repository Harvester (ARH)
+# Academic Corpus Harvester & Research Dataset Builder (ARH)
 
-**Academic Repository Harvester (ARH)** is a production-ready research application for ethically discovering, filtering, downloading, organizing, and preparing publicly accessible university repository documents into reproducible machine learning datasets (with specialized provenance and leakage-prevention controls for human-vs-AI academic text research).
+Production-ready academic corpus collection and reproducible machine learning dataset preparation platform built for computational linguistics, stylometric analysis, and AI-generated text detection research.
 
 ## Core Capabilities
 
-- **Multi-Platform Repository Compatibility**: Modular adapters with automatic platform detection and priority discovery (`REST API -> OAI-PMH -> Structured Metadata & Sitemap -> HTML Crawling -> Playwright Browser Automation`) supporting:
-  - DSpace 7 & 8 (HAL REST API)
-  - DSpace 5 & 6 (Legacy REST API)
-  - EPrints
-  - InvenioRDM
-  - Digital Commons (bepress)
-  - OAI-PMH 2.0 repositories
-  - Custom institutional repositories (BeautifulSoup, Scrapy, Playwright)
-  - Direct academic document links
-- **Precision Date Filtering & Provenance**: Independently tracks publication, submission, accession, availability, modification, and download dates. Never fabricates missing date components or substitutes download dates for publication dates.
-- **Structured Research File Organization**: Organizes files cleanly into `datasets/<Institution>/<Community>/<Collection>/<YYYY>/<MM>/<YYYY-MM-DD>_<Document_Title>.<ext>` (with `YYYY`, `YYYY-MM`, and `Unknown_Date` handling and collision-safe stable hashes).
-- **Resilient Background Download Engine (Celery + Redis)**: Concurrent per-repository rate-limited downloads, HTTP Range `.part` interrupted-download recovery, exponential backoff retries, pause/resume/cancel, SHA-256 duplicate detection, disk space monitoring, and magic-byte + PyMuPDF content validation (catching HTML error pages masquerading as PDFs).
-- **Reproducible ML Dataset Builder**: PyMuPDF / python-docx / TXT extraction, optional Tesseract OCR, language & extraction quality scoring, optional removal of references/appendices/headers, exact & SimHash near-duplicate detection, provisional `candidate_human` historical cutoff labeling with provenance & manual review, leakage-free group-aware (`document`, `author`, `institution`) train/val/test splits, document- and paragraph-level JSONL/CSV exports, `manifest.json`, and `methodology_summary.md`.
-- **Security & Responsible Harvesting**: SSRF protection, redirect validation, path traversal prevention, robots.txt compliance, conservative rate limits, bcrypt + JWT authentication, role-based access control (`admin`, `researcher`, `viewer`), and audit logging.
+- **Four Selectable Operating Modes**
+  - **Mode A — Excerpt Extraction Only (Default)**: Streams academic documents into temporary storage, extracts clean 100 / 250 / 500 / 1,000 / custom-word excerpts with full provenance, saves dataset rows to PostgreSQL, and deletes the temporary original file immediately. Includes automatic abandoned-file cleanup after failed or interrupted runs.
+  - **Mode B — Full Document Download**: Permanently retains verified original documents (PDF, DOCX, DOC, TXT, RTF, ODT) organized by institution, community, collection, publication date, and title, with bulk ZIP download support.
+  - **Mode C — Combined Collection**: Retains original academic documents and extracts structured research excerpts in a single pass.
+  - **Mode D — Local Document Processing**: Upload local PDF/DOCX/TXT files or bulk-process a local directory under `datasets/` for excerpt extraction.
+- **Repository Discovery & Built-In Directory Search**
+  - Supports DSpace 5–8 (REST API + XMLUI/JSPUI HTML fallback), EPrints, InvenioRDM, Digital Commons, OAI-PMH 2.0, Custom Web (Sitemap/BS4/Scrapy/Playwright), and Direct Links.
+  - Built-in Open Academic Repository Search (curated institutional directory + live OpenAlex repository lookup).
+  - Respects `robots.txt`, rate limits, concurrency limits, SSRF validation, and access controls (never bypasses authentication, embargoes, or CAPTCHAs).
+- **Intelligent Academic Document Segmentation & Content Exclusion**
+  - Layout-aware PyMuPDF (PDF) and `python-docx` (Word) parsing with optional OCR (`ocrmypdf` / Tesseract).
+  - Multi-signal section detection (front matter, title page, copyright, declaration, dedication, acknowledgments, abstract, TOC, lists of figures/tables/abbreviations, introduction, background, literature review, methodology, results, discussion, conclusions, recommendations, references, bibliography, appendix) with per-section confidence scores.
+  - Configurable exclusion of tables, equations, programming code, captions, footnotes, repeating headers/footers, page numbers, watermarks, questionnaires, block quotes, corrupted OCR, boilerplate, and optional PII while preserving authentic original spelling, punctuation, capitalization, and grammar verbatim.
+- **Reproducible Excerpt Extraction, Quality Validation & Deduplication**
+  - Configurable 100, 250, 500, 1,000, and custom word counts with documented deterministic tokenization.
+  - **Exact Word Count** and **Sentence-Preserving** modes; **Middle Body (30–70% of eligible body)**, **Seeded Random**, **Section-Specific**, and **Stratified** strategies; non-overlapping default and optional controlled **Nested Mode** (`overlap_group_id`).
+  - 12-metric text quality validator + local `langid` language detection; exact SHA-256 + SimHash + MinHash duplicate clustering. Never uses AI-detection scores to filter `candidate_human` historical samples.
+- **46-Column Research Dataset Export, Leak-Free ML Splits & 20 Stylometric Features**
+  - Exports exact `datasets/<name>/human_candidates/{100,250,500,1000}_words.csv`, `combined_dataset.{csv,jsonl,parquet}`, `linguistic_features.csv`, `manifests/{dataset_manifest,collection_methodology,processing_configuration}.json`, `reports/{rejected_samples,duplicate_samples,extraction_errors,quality_report}.csv`, and optional `original_documents/`.
+  - Union-Find leak-free splitting (70% train / 15% val / 15% test default) keeping documents, duplicate clusters, overlap groups, and optional authors/institutions strictly inside one split, with external university holdout support.
+  - Optional anonymized export excluding author names and detected PII.
+
+## Architecture
+
+- **Backend**: Python 3.12, FastAPI, SQLAlchemy 2.0, Alembic, PostgreSQL 16, Celery + Redis 7
+- **Parsing & NLP**: PyMuPDF (`fitz`), `python-docx`, `ocrmypdf` / Tesseract, `spaCy`, `langid`, `pandas`, `pyarrow`
+- **Frontend**: React 18, TypeScript, Vite, Tailwind CSS (Light & Dark themes, zero emojis)
+- **Deployment**: Docker Compose (`arh-postgres`, `arh-redis`, `arh-backend`, `arh-worker`, `arh-beat`, `arh-frontend`) behind Apache HTTPS reverse proxy.
 
 ## Quick Start (Docker Compose)
 
-1. Copy the environment template and set strong credentials:
-
 ```bash
 cp .env.example .env
-# Edit .env and replace ARH_SECRET_KEY and POSTGRES_PASSWORD
-# Tip: openssl rand -hex 32
+# Edit POSTGRES_PASSWORD, ARH_JWT_SECRET, and ARH_API_PORT / ARH_WEB_PORT
+docker compose build
+docker compose up -d
 ```
 
-2. Build and launch the entire stack (PostgreSQL, Redis, FastAPI backend, Celery worker, Celery beat, React/Nginx frontend):
-
-```bash
-docker compose up -d --build
-```
-
-3. Verify service health:
-
-```bash
-docker compose ps
-curl -f http://localhost:8000/api/health
-```
-
-4. Access the application:
-
-- **Web Interface**: `http://localhost:8080`
-- **API & Interactive OpenAPI Docs**: `http://localhost:8000/docs`
-
-5. **Initial Account Setup**:
-   - No default production credentials are hardcoded.
-   - Open `http://localhost:8080` in your browser; when no users exist, ARH automatically displays the **Initial Administrator Account Setup** screen.
-   - Alternatively, set `ARH_INIT_ADMIN_EMAIL` and `ARH_INIT_ADMIN_PASSWORD` in `.env` before first startup so `scripts/init_db.py` creates the initial admin automatically.
-
-## Troubleshooting Commands
-
-```bash
-# View real-time logs across all services
-docker compose logs -f backend worker frontend
-
-# Run database migrations manually
-docker compose exec backend alembic -c backend/alembic.ini upgrade head
-
-# Check Celery worker connectivity
-docker compose exec worker celery -A workers.celery_app:celery_app inspect ping
-
-# Check PostgreSQL health
-docker compose exec postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
-```
+Database migrations (`alembic -c backend/alembic.ini upgrade head`) run automatically on container startup.
 
 ## Running Automated Tests
 
 ```bash
-pytest tests/unit tests/integration -v
+PYTHONPATH=. pytest -v tests/
 ```
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), [docs/BACKUP_AND_RESTORE.md](docs/BACKUP_AND_RESTORE.md), and [docs/RESPONSIBLE_HARVESTING.md](docs/RESPONSIBLE_HARVESTING.md) for complete operational guides.
+## Epistemic & Ethical Safeguards
+
+- Historical documents predating the configured cutoff (e.g. `2021-01-01` preset) are provisionally labeled `candidate_human` with full date precision and provenance — never automatically classified as ground-truth `verified_human`.
+- Missing dates are never fabricated; publication dates are stored independently from repository upload/accession dates.
+- Extracting text from remote PDFs requires transferring file bytes over HTTP; Mode A minimizes permanent disk usage by streaming into temporary storage and deleting the source file immediately upon extraction completion.
+
+## Known Limitations
+
+- Scanned image-only PDFs require enabling the OCR toggle (`enable_ocr=true`), which increases per-document processing latency.
+- Certain repositories without structured heading typography fall back to heuristic front/back-matter detection with reduced section confidence scores.
+- Dependency-tree features (`mean_dependency_distance`) require the `en_core_web_sm` spaCy model; when absent, the stylometric extractor falls back cleanly to deterministic rule-based POS and clause-complexity estimation and records the exact fallback version in metadata.

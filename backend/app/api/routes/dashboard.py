@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+from collections import Counter
 from fastapi import APIRouter, Depends
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -12,6 +13,7 @@ from backend.app.models.models import (
     AcademicSubmission,
     DateMetadata,
     DocumentFile,
+    ExtractedExcerpt,
     HarvestingJob,
     Institution,
     Repository,
@@ -28,6 +30,7 @@ def dashboard_summary(
     _user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
+    """Return all 17 Section 17 research dashboard metrics and distributions."""
     settings = get_settings()
     settings.ensure_directories()
     usage = shutil.disk_usage(settings.data_dir)
@@ -59,7 +62,7 @@ def dashboard_summary(
         .scalar()
         or 0
     )
-    dup_count = (
+    dup_doc_count = (
         db.query(func.count(DocumentFile.id))
         .filter(DocumentFile.is_duplicate == True)  # noqa: E712
         .scalar()
@@ -67,7 +70,7 @@ def dashboard_summary(
     )
     storage_bytes = (
         db.query(func.coalesce(func.sum(DocumentFile.file_size_bytes), 0))
-        .filter(DocumentFile.download_status == "completed")
+        .filter(DocumentFile.download_status == "completed", DocumentFile.local_path.isnot(None))
         .scalar()
         or 0
     )
@@ -79,7 +82,37 @@ def dashboard_summary(
     )
     dataset_count = db.query(func.count(ResearchDataset.id)).scalar() or 0
 
-    # Documents by publication year (actual academic documents only)
+    # Excerpt corpus KPIs (Section 17)
+    extracted_excerpts_count = (
+        db.query(func.count(ExtractedExcerpt.id))
+        .filter(ExtractedExcerpt.validation_status == "accepted")
+        .scalar()
+        or 0
+    )
+    rejected_excerpts_count = (
+        db.query(func.count(ExtractedExcerpt.id))
+        .filter(ExtractedExcerpt.validation_status == "rejected")
+        .scalar()
+        or 0
+    )
+    duplicate_excerpts_count = (
+        db.query(func.count(ExtractedExcerpt.id))
+        .filter(ExtractedExcerpt.is_duplicate == True)  # noqa: E712
+        .scalar()
+        or 0
+    )
+    total_collected_words = (
+        db.query(func.coalesce(func.sum(ExtractedExcerpt.actual_word_count), 0))
+        .filter(ExtractedExcerpt.validation_status == "accepted")
+        .scalar()
+        or 0
+    )
+    processed_docs_with_excerpts = (
+        db.query(func.count(func.distinct(ExtractedExcerpt.document_file_id))).scalar() or 0
+    )
+    processed_documents_count = max(int(downloaded_count), int(processed_docs_with_excerpts))
+
+    # Documents by publication year
     year_rows = (
         db.query(DateMetadata.year, func.count(DocumentFile.id))
         .join(AcademicSubmission, AcademicSubmission.id == DateMetadata.submission_id)
@@ -96,7 +129,7 @@ def dashboard_summary(
     )
     docs_by_year = [{"year": str(y), "count": int(c)} for y, c in year_rows]
 
-    # Documents by institution (actual academic documents only)
+    # Documents by institution
     inst_rows = (
         db.query(Institution.name, func.count(DocumentFile.id))
         .join(Repository, Repository.institution_id == Institution.id)
@@ -112,7 +145,22 @@ def dashboard_summary(
     )
     docs_by_institution = [{"institution": name, "count": int(c)} for name, c in inst_rows]
 
-    # Documents by format (actual academic documents only)
+    # Documents by discipline
+    disc_expr = func.coalesce(
+        AcademicSubmission.academic_discipline,
+        AcademicSubmission.department,
+        "Multidisciplinary",
+    )
+    disc_rows = (
+        db.query(disc_expr, func.count(AcademicSubmission.id))
+        .group_by(disc_expr)
+        .order_by(func.count(AcademicSubmission.id).desc())
+        .limit(10)
+        .all()
+    )
+    docs_by_discipline = [{"discipline": str(d), "count": int(c)} for d, c in disc_rows]
+
+    # Documents by format
     fmt_rows = (
         db.query(func.coalesce(DocumentFile.detected_format, "unknown"), func.count(DocumentFile.id))
         .filter(
@@ -124,6 +172,58 @@ def dashboard_summary(
         .all()
     )
     docs_by_format = [{"format": str(fmt).upper(), "count": int(c)} for fmt, c in fmt_rows]
+
+    # Excerpts by word length
+    len_rows = (
+        db.query(ExtractedExcerpt.target_word_count, func.count(ExtractedExcerpt.id))
+        .filter(ExtractedExcerpt.validation_status == "accepted")
+        .group_by(ExtractedExcerpt.target_word_count)
+        .order_by(ExtractedExcerpt.target_word_count.asc())
+        .all()
+    )
+    excerpts_by_length = [{"length": f"{int(L)} words", "count": int(c)} for L, c in len_rows]
+
+    # Excerpts by academic section
+    sec_rows = (
+        db.query(ExtractedExcerpt.section_name, func.count(ExtractedExcerpt.id))
+        .filter(ExtractedExcerpt.validation_status == "accepted")
+        .group_by(ExtractedExcerpt.section_name)
+        .order_by(func.count(ExtractedExcerpt.id).desc())
+        .limit(10)
+        .all()
+    )
+    excerpts_by_section = [
+        {"section": str(s).replace("_", " ").title(), "count": int(c)} for s, c in sec_rows
+    ]
+
+    # Text quality score distribution histogram
+    q_scores = [
+        float(r[0])
+        for r in db.query(ExtractedExcerpt.quality_score).all()
+        if r[0] is not None
+    ]
+    q_buckets = Counter()
+    for qs in q_scores:
+        if qs >= 0.90:
+            q_buckets["0.90 - 1.00"] += 1
+        elif qs >= 0.75:
+            q_buckets["0.75 - 0.89"] += 1
+        elif qs >= 0.55:
+            q_buckets["0.55 - 0.74"] += 1
+        else:
+            q_buckets["< 0.55 (Rejected)"] += 1
+    quality_distribution = [
+        {"bucket": k, "count": q_buckets.get(k, 0)}
+        for k in ("0.90 - 1.00", "0.75 - 0.89", "0.55 - 0.74", "< 0.55 (Rejected)")
+    ]
+
+    # Dataset split distribution
+    split_rows = (
+        db.query(func.coalesce(ExtractedExcerpt.dataset_split, "unassigned"), func.count(ExtractedExcerpt.id))
+        .group_by(func.coalesce(ExtractedExcerpt.dataset_split, "unassigned"))
+        .all()
+    )
+    split_distribution = [{"split": str(sp), "count": int(c)} for sp, c in split_rows]
 
     # Active and recent jobs
     recent_jobs = (
@@ -138,17 +238,18 @@ def dashboard_summary(
             "repository_id": j.repository_id,
             "repository_name": j.repository.name if j.repository else "Unknown",
             "job_type": j.job_type,
+            "operating_mode": j.operating_mode or "excerpt_only",
             "status": j.status,
-            "total_discovered": j.total_discovered,
             "total_eligible": j.total_eligible,
             "downloads_completed": j.downloads_completed,
             "downloads_failed": j.downloads_failed,
-            "duplicates_skipped": j.duplicates_skipped,
+            "excerpts_extracted": j.excerpts_extracted or 0,
+            "excerpts_rejected": j.excerpts_rejected or 0,
+            "words_collected": j.words_collected or 0,
             "bytes_transferred": j.bytes_transferred,
             "download_speed_bps": j.download_speed_bps,
             "eta_seconds": j.eta_seconds,
             "current_stage": j.current_stage,
-            "current_item": j.current_item,
             "created_at": j.created_at.isoformat(),
         }
         for j in recent_jobs
@@ -159,9 +260,14 @@ def dashboard_summary(
             "registered_repositories": int(repo_count),
             "discovered_submissions": int(sub_count),
             "eligible_documents": int(eligible_count),
+            "processed_documents": int(processed_documents_count),
             "downloaded_documents": int(downloaded_count),
+            "extracted_excerpts": int(extracted_excerpts_count),
+            "total_collected_words": int(total_collected_words),
+            "rejected_samples": int(rejected_excerpts_count),
+            "duplicate_samples": int(dup_doc_count + duplicate_excerpts_count),
             "failed_downloads": int(failed_count),
-            "duplicate_documents": int(dup_count),
+            "duplicate_documents": int(dup_doc_count),
             "total_storage_bytes": int(storage_bytes),
             "active_harvesting_jobs": int(active_jobs_count),
             "research_datasets": int(dataset_count),
@@ -174,6 +280,11 @@ def dashboard_summary(
         },
         "documents_by_year": docs_by_year,
         "documents_by_institution": docs_by_institution,
+        "documents_by_discipline": docs_by_discipline,
         "documents_by_format": docs_by_format,
+        "excerpts_by_length": excerpts_by_length,
+        "excerpts_by_section": excerpts_by_section,
+        "quality_distribution": quality_distribution,
+        "split_distribution": split_distribution,
         "recent_jobs": active_jobs,
     }

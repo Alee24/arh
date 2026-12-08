@@ -10,7 +10,8 @@ from backend.app.api.deps import get_current_user, record_audit_log, require_rol
 from backend.app.core.security import SecurityError, validate_output_directory
 from backend.app.db.session import get_db
 from backend.app.models.models import DocumentFile, DownloadAttempt, HarvestingJob, Repository, User
-from backend.app.schemas.schemas import CreateHarvestJobRequest
+from backend.app.schemas.schemas import CreateHarvestJobRequest, EstimateExtractionRequest
+from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from workers.tasks import dispatch_harvest_job
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
@@ -24,6 +25,7 @@ def _serialize_job(j: HarvestingJob) -> Dict[str, Any]:
         "repository_name": j.repository.name if j.repository else None,
         "institution_name": j.repository.institution.name if j.repository and j.repository.institution else None,
         "job_type": j.job_type,
+        "operating_mode": j.operating_mode or "excerpt_only",
         "status": j.status,
         "celery_task_id": j.celery_task_id,
         "selected_community_ids": j.selected_community_ids,
@@ -31,6 +33,7 @@ def _serialize_job(j: HarvestingJob) -> Dict[str, Any]:
         "selected_submission_ids": j.selected_submission_ids,
         "date_filter_config": j.date_filter_config,
         "format_filter_config": j.format_filter_config,
+        "extraction_config": j.extraction_config or {},
         "output_directory": j.output_directory,
         "concurrency": j.concurrency,
         "rate_limit_rps": j.rate_limit_rps,
@@ -40,6 +43,9 @@ def _serialize_job(j: HarvestingJob) -> Dict[str, Any]:
         "downloads_remaining": remaining,
         "downloads_failed": j.downloads_failed,
         "duplicates_skipped": j.duplicates_skipped,
+        "excerpts_extracted": j.excerpts_extracted or 0,
+        "excerpts_rejected": j.excerpts_rejected or 0,
+        "words_collected": j.words_collected or 0,
         "bytes_transferred": j.bytes_transferred,
         "download_speed_bps": j.download_speed_bps,
         "eta_seconds": j.eta_seconds,
@@ -69,6 +75,39 @@ def list_jobs(
         q = q.filter(HarvestingJob.repository_id == repository_id)
     jobs = q.order_by(HarvestingJob.created_at.desc()).limit(min(limit, 200)).all()
     return [_serialize_job(j) for j in jobs]
+
+
+@router.post("/estimate")
+def estimate_extraction_yield(
+    payload: EstimateExtractionRequest,
+    _user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Estimate expected dataset rows and word counts for a given extraction configuration (Section 18)."""
+    lengths = sorted({int(x) for x in payload.word_lengths if int(x) >= 20}) or [250]
+    effective_docs = max(1, int(round(payload.target_documents * payload.estimated_yield_rate)))
+    per_length_rows = effective_docs * payload.excerpts_per_document
+    total_rows = per_length_rows * len(lengths)
+    total_words = sum(per_length_rows * L for L in lengths)
+    return {
+        "target_documents": payload.target_documents,
+        "estimated_eligible_documents": effective_docs,
+        "word_lengths": lengths,
+        "excerpts_per_document": payload.excerpts_per_document,
+        "estimated_dataset_rows": total_rows,
+        "estimated_total_words": total_words,
+        "breakdown_by_length": [
+            {"word_length": L, "estimated_rows": per_length_rows, "estimated_words": per_length_rows * L}
+            for L in lengths
+        ],
+    }
+
+
+@router.post("/cleanup-temp")
+def cleanup_temp_files_endpoint(
+    force_all: bool = False,
+    _user: User = Depends(require_roles("admin", "researcher")),
+) -> Dict[str, Any]:
+    return cleanup_abandoned_temp_files(force_all=force_all)
 
 
 @router.get("/{job_id}")
@@ -103,6 +142,7 @@ def create_harvest_job(
         repository_id=repo.id,
         created_by_user_id=user.id,
         job_type=payload.job_type,
+        operating_mode=payload.operating_mode,
         status="queued",
         selected_community_ids=payload.selected_community_ids,
         selected_collection_ids=payload.selected_collection_ids,
@@ -114,6 +154,7 @@ def create_harvest_job(
             "exclude_incompatible_licenses": payload.exclude_incompatible_licenses,
             "max_items": payload.max_items,
         },
+        extraction_config=payload.extraction_config.model_dump(),
         output_directory=payload.output_directory or repo.output_directory,
         concurrency=payload.concurrency or repo.concurrency_limit,
         rate_limit_rps=payload.rate_limit_rps or repo.rate_limit_rps,

@@ -28,6 +28,10 @@ celery_app.conf.update(
         "incremental-repository-sync-check": {
             "task": "workers.tasks.run_scheduled_syncs",
             "schedule": crontab(minute="0", hour="*/6"),
-        }
+        },
+        "cleanup-abandoned-temp-files": {
+            "task": "workers.tasks.cleanup_temp_files",
+            "schedule": crontab(minute="30", hour="*"),
+        },
     },
 )

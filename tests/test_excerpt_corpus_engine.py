@@ -1,0 +1,550 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import zipfile
+from pathlib import Path
+from typing import List
+
+import docx
+import fitz  # PyMuPDF
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app.db.base import Base
+from backend.app.db.session import SessionLocal, engine
+from backend.app.main import app
+from backend.app.models.models import (
+    AcademicSubmission,
+    DateMetadata,
+    DocumentFile,
+    ExtractedExcerpt,
+    Institution,
+    Repository,
+    User,
+)
+from backend.app.services.content_exclusion import apply_content_exclusion
+from backend.app.services.corpus_pipeline import (
+    EXCERPT_CSV_COLUMNS,
+    assign_leak_free_excerpt_splits,
+    cleanup_abandoned_temp_files,
+    export_excerpts_dataset_bundle,
+    process_local_file_for_excerpts,
+)
+from backend.app.services.document_parser import parse_academic_document
+from backend.app.services.excerpt_engine import count_words, extract_academic_excerpts
+from backend.app.services.quality_dedup_service import (
+    compute_minhash_signature,
+    compute_simhash64,
+    compute_text_sha256,
+    evaluate_excerpt_quality,
+    find_duplicate_match,
+)
+from backend.app.services.segmentation_engine import segment_academic_document
+from backend.app.services.stylometrics_service import extract_linguistic_features
+
+
+def _generate_academic_prose(topic_seed: str, sentence_count: int) -> str:
+    """Generate varied, grammatical, clean academic prose with known distinctive vocabulary."""
+    templates = [
+        f"In contemporary empirical investigations of {topic_seed}, scholars consistently observe nuanced institutional dynamics across longitudinal university archives.",
+        f"Careful examination of regional fieldwork reveals that methodological triangulation substantially strengthens interpretive validity within {topic_seed} research.",
+        f"Furthermore, comparative historical evidence demonstrates that structural reforms in public higher education influence graduate research productivity over multi-year intervals.",
+        f"Researchers examining qualitative interviews alongside quantitative indicators note meaningful heterogeneity across faculties, laboratories, and regional cohorts.",
+        f"Although early theoretical models assumed homogeneous institutional behavior, subsequent analyses highlight the decisive role of local governance and resource allocation.",
+        f"Consequently, rigorous documentation of sampling frames, archival provenance, and analytical assumptions remains indispensable for transparent scholarly replication.",
+        f"Empirical findings from multi-campus surveys corroborate these observations while identifying subtle contextual variations between urban and rural academic centers.",
+        f"When evaluating policy interventions across developing research ecosystems, analysts emphasize sustained infrastructure investment and collaborative mentorship programs.",
+    ]
+    out: List[str] = []
+    for i in range(sentence_count):
+        base = templates[i % len(templates)]
+        out.append(f"{base[:-1]} in cohort phase {i + 1}.")
+    return " ".join(out)
+
+
+def _create_controlled_academic_pdf(path: Path, topic: str = "agricultural hydrology") -> Path:
+    """Build a multi-page synthetic academic thesis PDF with known front matter,
+    eligible body chapters, tables, equations, code, captions, footnotes, headers/footers,
+    questionnaires, references, and appendices."""
+    doc = fitz.open()
+
+    def add_page(header_text: str, blocks: List[tuple[str, float, float, float]]):
+        page = doc.new_page(width=612, height=792)
+        # Repeating running header & footer page number
+        page.insert_text((72, 36), header_text, fontsize=9)
+        page.insert_text((295, 765), str(doc.page_count), fontsize=9)
+        y = 72.0
+        for text, fsize, x_indent, gap in blocks:
+            rect = fitz.Rect(x_indent, y, 540, 725)
+            rc = page.insert_textbox(rect, text, fontsize=fsize, fontname="helv")
+            est_lines = max(1, (len(text) // max(int(460 / max(fsize * 0.52, 4)), 25)) + text.count("\n") + 1)
+            y += est_lines * (fsize * 1.35) + gap
+            if y > 700:
+                break
+
+    running_hdr = "UNIVERSITY OF RESEARCH ARCHIVES - THESIS SERIES 2019"
+
+    # Page 1: Title page
+    add_page(
+        running_hdr,
+        [
+            ("AN EMPIRICAL INVESTIGATION OF REGIONAL ACADEMIC SYSTEMS", 16, 72, 18),
+            ("A Thesis Submitted in Partial Fulfillment of the Requirements for the Award of the Degree of Doctor of Philosophy", 11, 72, 14),
+            ("Faculty of Science and Technology, Department of Applied Research", 11, 72, 14),
+            ("Copyright 2019 All Rights Reserved", 10, 72, 10),
+        ],
+    )
+
+    # Page 2: Front matter (Declaration, Acknowledgments, Abstract, TOC)
+    add_page(
+        running_hdr,
+        [
+            ("DECLARATION", 15, 72, 8),
+            ("I declare that this thesis is my original work and has not been submitted to any other university for academic credit.", 11, 72, 14),
+            ("ACKNOWLEDGMENTS", 15, 72, 8),
+            ("I sincerely thank my supervisors, family members, and colleagues for their tireless support throughout this study.", 11, 72, 14),
+            ("ABSTRACT", 15, 72, 8),
+            ("This abstract summarizes the entire dissertation and must be excluded from research excerpts by default.", 11, 72, 14),
+            ("TABLE OF CONTENTS", 15, 72, 8),
+            ("CHAPTER ONE INTRODUCTION .................... 3\nCHAPTER TWO LITERATURE REVIEW .................... 4", 10, 72, 10),
+        ],
+    )
+
+    # Page 3: Chapter 1 Introduction + contamination traps (table, equation, code, caption)
+    add_page(
+        running_hdr,
+        [
+            ("CHAPTER ONE: INTRODUCTION", 16, 72, 10),
+            (_generate_academic_prose(topic, 18), 11, 72, 12),
+            ("Figure 1.1: Conceptual overview of regional irrigation channels across study basins.", 10, 72, 8),
+            ("y_i = ∑_{j=1}^n β_j x_{ij} + ε_i  (1.1)", 11, 90, 10),
+            ("def compute_index(values):\n    return sum(values) / len(values);", 10, 90, 10),
+        ],
+    )
+
+    # Page 4: Chapter 2 Literature Review (dense clean prose)
+    add_page(
+        running_hdr,
+        [
+            ("CHAPTER TWO: LITERATURE REVIEW", 16, 72, 10),
+            (_generate_academic_prose(f"{topic} literature", 26), 11, 72, 12),
+        ],
+    )
+
+    # Page 5: Chapter 3 Research Methodology (clean prose + questionnaire trap)
+    add_page(
+        running_hdr,
+        [
+            ("CHAPTER THREE: RESEARCH METHODOLOGY", 16, 72, 10),
+            (_generate_academic_prose(f"{topic} methodology", 26), 11, 72, 12),
+            ("Q1. Please tick where appropriate: [ ] Strongly Agree [ ] Agree [ ] Neutral [ ] Strongly Disagree", 10, 72, 8),
+        ],
+    )
+
+    # Page 6: Chapter 4 Results and Discussion
+    add_page(
+        running_hdr,
+        [
+            ("CHAPTER FOUR: DISCUSSION", 16, 72, 10),
+            (_generate_academic_prose(f"{topic} discussion", 26), 11, 72, 12),
+        ],
+    )
+
+    # Page 7: Chapter 5 Conclusions
+    add_page(
+        running_hdr,
+        [
+            ("CHAPTER FIVE: CONCLUSIONS", 16, 72, 10),
+            (_generate_academic_prose(f"{topic} conclusions", 14), 11, 72, 12),
+        ],
+    )
+
+    # Page 8: References & Appendix
+    add_page(
+        running_hdr,
+        [
+            ("REFERENCES", 16, 72, 10),
+            ("Smith, J. A. (2018). Regional research archives and open scholarship. Journal of Academic Studies, 14(2), pp. 101-124. doi: 10.1234/jas.2018.01", 10, 72, 8),
+            ("Ochieng, P. K. (2017). Institutional repository adoption in East Africa. Higher Education Review, 9(4), pp. 45-62.", 10, 72, 12),
+            ("APPENDIX A: SURVEY INSTRUMENT", 15, 72, 8),
+            ("This appendix contains raw interview consent checklists and supplementary tables not intended for prose sampling.", 10, 72, 8),
+        ],
+    )
+
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+def _create_controlled_academic_docx(path: Path, topic: str = "computational stylometry") -> Path:
+    d = docx.Document()
+    d.add_heading("TITLE PAGE", level=1)
+    d.add_paragraph("A Dissertation Submitted in Partial Fulfillment of the Requirements for the Degree of Master of Science.")
+    d.add_heading("ABSTRACT", level=1)
+    d.add_paragraph("This abstract should be excluded by default unless explicitly enabled by the researcher.")
+    d.add_heading("1. Introduction", level=1)
+    d.add_paragraph(_generate_academic_prose(f"{topic} intro", 22))
+    # Insert a real Word table (must be automatically excluded!)
+    tbl = d.add_table(rows=2, cols=3)
+    tbl.rows[0].cells[0].text = "Metric"
+    tbl.rows[0].cells[1].text = "Baseline"
+    tbl.rows[0].cells[2].text = "Proposed"
+    tbl.rows[1].cells[0].text = "F1 Score"
+    tbl.rows[1].cells[1].text = "0.78"
+    tbl.rows[1].cells[2].text = "0.94"
+    d.add_heading("2. Literature Review", level=1)
+    d.add_paragraph(_generate_academic_prose(f"{topic} review", 28))
+    d.add_heading("3. Methodology", level=1)
+    d.add_paragraph(_generate_academic_prose(f"{topic} methods", 28))
+    d.add_heading("References", level=1)
+    d.add_paragraph("Brown, T. (2016). Stylometric analysis of university theses. Linguistic Computing, 12(1), pp. 12-30.")
+    d.save(str(path))
+    return path
+
+
+def test_pdf_and_docx_parsing_segmentation_and_content_exclusion(tmp_path: Path):
+    pdf_path = _create_controlled_academic_pdf(tmp_path / "controlled_thesis.pdf")
+    parsed_pdf = parse_academic_document(pdf_path, detected_format="pdf")
+    assert parsed_pdf.page_count == 8
+    assert len(parsed_pdf.blocks) > 10
+
+    sections = segment_academic_document(parsed_pdf, include_abstract=False)
+    sec_names = [s.section_name for s in sections]
+    assert "declaration" in sec_names
+    assert "abstract" in sec_names
+    assert "introduction" in sec_names
+    assert "literature_review" in sec_names
+    assert "methodology" in sec_names
+    assert "discussion" in sec_names
+    assert "references" in sec_names
+    assert "appendix" in sec_names
+
+    # Verify confidence scores assigned to every section
+    for s in sections:
+        assert 0.0 < s.confidence_score <= 1.0
+        if s.section_name in {"declaration", "acknowledgments", "abstract", "toc", "references", "appendix"}:
+            assert s.is_eligible_body is False
+
+    excl = apply_content_exclusion(sections)
+    combined_clean = " ".join(seg.text for seg in excl.segments)
+    # Verify front matter, back matter, captions, equations, code, questionnaires, and headers were excluded
+    assert "must be excluded from research excerpts" not in combined_clean
+    assert "def compute_index" not in combined_clean
+    assert "Figure 1.1:" not in combined_clean
+    assert "Strongly Disagree" not in combined_clean
+    assert "10.1234/jas.2018.01" not in combined_clean
+    assert "THESIS SERIES 2019" not in combined_clean
+    assert "agricultural hydrology" in combined_clean
+
+    # Verify DOCX parsing & table exclusion
+    docx_path = _create_controlled_academic_docx(tmp_path / "controlled_thesis.docx")
+    parsed_docx = parse_academic_document(docx_path, detected_format="docx")
+    assert parsed_docx.excluded_table_count == 1
+    docx_secs = segment_academic_document(parsed_docx, include_abstract=False)
+    docx_excl = apply_content_exclusion(docx_secs)
+    docx_clean = " ".join(seg.text for seg in docx_excl.segments)
+    assert "F1 Score" not in docx_clean
+    assert "computational stylometry" in docx_clean
+
+
+def test_exact_word_count_sentence_preserving_non_overlapping_and_nested_extraction(tmp_path: Path):
+    pdf_path = _create_controlled_academic_pdf(tmp_path / "sampling_thesis.pdf", topic="sustainable urban transport")
+    parsed = parse_academic_document(pdf_path, detected_format="pdf")
+    sections = segment_academic_document(parsed, include_abstract=False)
+    excl = apply_content_exclusion(sections)
+
+    # 1. Exact word count mode across 100, 250, 500, 1000 words (non-overlapping default)
+    out_exact = extract_academic_excerpts(
+        excl.segments,
+        word_lengths=[100, 250, 500, 1000],
+        excerpts_per_length=1,
+        strategy="middle_body",
+        extraction_method="exact_word_count",
+        seed=42,
+        document_key="test_exact",
+    )
+    assert len(out_exact.excerpts) == 4
+    for ex in out_exact.excerpts:
+        assert ex.actual_word_count == ex.target_word_count
+        assert count_words(ex.excerpt_text) == ex.target_word_count
+
+    # Verify strictly non-overlapping intervals
+    intervals = sorted((e.start_word_offset, e.end_word_offset) for e in out_exact.excerpts)
+    for i in range(len(intervals) - 1):
+        assert intervals[i][1] <= intervals[i + 1][0], f"Overlap detected: {intervals}"
+
+    # 2. Sentence-preserving mode within tolerance
+    out_sent = extract_academic_excerpts(
+        excl.segments,
+        word_lengths=[100, 250],
+        extraction_method="sentence_preserving",
+        sentence_tolerance_pct=20.0,
+        strategy="random",
+        seed=99,
+        document_key="test_sent",
+    )
+    assert len(out_sent.excerpts) == 2
+    for ex in out_sent.excerpts:
+        assert ex.excerpt_text.rstrip()[-1] in ".!?"
+        assert abs(ex.actual_word_count - ex.target_word_count) <= max(25, int(ex.target_word_count * 0.25))
+
+    # 3. Controlled nested mode (same underlying passage anchor with shared overlap_group_id)
+    out_nested = extract_academic_excerpts(
+        excl.segments,
+        word_lengths=[100, 250, 500],
+        nested_mode=True,
+        extraction_method="exact_word_count",
+        seed=7,
+        document_key="test_nested",
+    )
+    assert len(out_nested.excerpts) == 3
+    gids = {e.overlap_group_id for e in out_nested.excerpts}
+    assert len(gids) == 1 and None not in gids
+    assert all(e.is_nested for e in out_nested.excerpts)
+    assert out_nested.excerpts[1].excerpt_text.startswith(out_nested.excerpts[0].excerpt_text[:80])
+
+    # 4. Honest failure recording when insufficient prose exists (never pads or fabricates!)
+    out_too_long = extract_academic_excerpts(
+        excl.segments,
+        word_lengths=[99999],
+        extraction_method="exact_word_count",
+        seed=42,
+        document_key="test_fail",
+    )
+    assert len(out_too_long.excerpts) == 0
+    assert len(out_too_long.failures) == 1
+    assert out_too_long.failures[0].target_word_count == 99999
+
+
+def test_quality_validation_duplicate_detection_and_stylometric_features():
+    good_text = _generate_academic_prose("renewable energy policy", 12)
+    q_good = evaluate_excerpt_quality(good_text)
+    assert q_good.validation_status == "accepted"
+    assert q_good.quality_score >= 0.70
+    assert q_good.language == "en"
+
+    # Corrupted OCR / numeric garbage must be rejected with clear reasons
+    bad_ocr = "§§§ \ufffd\ufffd\ufffd 12345 998877 443322 110022 554433 \ufffd broken text 987654321"
+    q_bad = evaluate_excerpt_quality(bad_ocr)
+    assert q_bad.validation_status == "rejected"
+    assert len(q_bad.rejection_reasons) >= 1
+
+    # Exact & near duplicate detection (SHA-256 + SimHash + MinHash)
+    sha = compute_text_sha256(good_text)
+    sim = compute_simhash64(good_text)
+    mh = compute_minhash_signature(good_text)
+
+    slightly_edited = good_text.replace("cohort phase 1", "cohort phase one")
+    is_dup_near, gid_near, reason_near = find_duplicate_match(
+        text_sha256=compute_text_sha256(slightly_edited),
+        simhash64=compute_simhash64(slightly_edited),
+        minhash_sig=compute_minhash_signature(slightly_edited),
+        existing_candidates=[(1, sha, sim, mh, "DUP-CLUSTER-01")],
+    )
+    assert is_dup_near is True
+    assert gid_near == "DUP-CLUSTER-01"
+    assert reason_near in {"near_simhash", "near_minhash"}
+
+    # All 20 stylometric features without modifying text
+    orig_copy = str(good_text)
+    feats = extract_linguistic_features(good_text)
+    assert good_text == orig_copy
+    for key in (
+        "word_count",
+        "sentence_count",
+        "char_count",
+        "avg_sentence_length",
+        "sentence_length_variance",
+        "avg_word_length",
+        "type_token_ratio",
+        "mattr",
+        "lexical_diversity",
+        "punctuation_frequency",
+        "punctuation_entropy",
+        "vocabulary_richness",
+        "hapax_legomena",
+        "pos_distribution",
+        "dependency_distribution",
+        "syntactic_complexity",
+        "sentence_length_burstiness",
+        "readability_scores",
+        "function_word_frequency",
+        "ngram_distributions",
+        "extractor_metadata",
+    ):
+        assert key in feats
+
+
+def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout(tmp_path: Path):
+    Base.metadata.create_all(bind=engine)
+    db = SessionLocal()
+    try:
+        inst1 = Institution(name="University Alpha Test", country="KE")
+        inst2 = Institution(name="University Holdout Beta", country="UG")
+        db.add_all([inst1, inst2])
+        db.flush()
+
+        repo1 = Repository(
+            institution_id=inst1.id,
+            name="Alpha Repo",
+            base_url="https://alpha.example.edu",
+            entry_url=f"https://alpha.example.edu/{tmp_path.name}",
+            platform_type="dspace_7_8",
+        )
+        repo2 = Repository(
+            institution_id=inst2.id,
+            name="Beta Holdout Repo",
+            base_url="https://beta.example.edu",
+            entry_url=f"https://beta.example.edu/{tmp_path.name}",
+            platform_type="dspace_7_8",
+        )
+        db.add_all([repo1, repo2])
+        db.flush()
+
+        created_excerpts: List[ExtractedExcerpt] = []
+        for idx, (repo, topic, year) in enumerate(
+            [
+                (repo1, "climate adaptation", 2018),
+                (repo1, "public health informatics", 2019),
+                (repo1, "financial inclusion modeling", 2020),
+                (repo2, "lake basin ecology", 2017),
+            ]
+        ):
+            pdf_file = _create_controlled_academic_pdf(tmp_path / f"temp_doc_{idx}.pdf", topic=topic)
+            assert pdf_file.exists()
+
+            sub = AcademicSubmission(
+                repository_id=repo.id,
+                external_id=f"sub-{tmp_path.name}-{idx}",
+                title=f"Study on {topic}",
+                academic_discipline=topic.title(),
+                submission_url=f"{repo.base_url}/handle/1/{idx}",
+                rights_compatible_ml=True,
+            )
+            db.add(sub)
+            db.flush()
+            db.add(
+                DateMetadata(
+                    submission_id=sub.id,
+                    date_role="publication",
+                    raw_value=f"{year}-05-10",
+                    normalized_iso=f"{year}-05-10",
+                    year=year,
+                    month=5,
+                    day=10,
+                    precision="day",
+                    source_field="dc.date.issued",
+                )
+            )
+            df = DocumentFile(
+                submission_id=sub.id,
+                repository_id=repo.id,
+                original_filename=pdf_file.name,
+                download_url=f"{repo.base_url}/bitstream/{idx}.pdf",
+                detected_format="pdf",
+                download_status="completed",
+                local_path=None,  # Mode A excerpt-only!
+            )
+            db.add(df)
+            db.flush()
+
+            # Mode A: extract excerpts and DELETE temporary PDF immediately
+            res = process_local_file_for_excerpts(
+                db,
+                file_path=pdf_file,
+                doc_file=df,
+                submission=sub,
+                repository=repo,
+                extraction_config={
+                    "word_lengths": [100, 250],
+                    "excerpts_per_document": 1,
+                    "extraction_strategy": "middle_body",
+                    "extraction_method": "exact_word_count",
+                    "cutoff_date": "2021-01-01",
+                    "random_seed": 42,
+                },
+                delete_source_after=True,
+            )
+            # Confirm temporary PDF was automatically deleted!
+            assert not pdf_file.exists()
+            assert res["excerpts_accepted"] == 2
+            ex_rows = db.query(ExtractedExcerpt).filter(ExtractedExcerpt.document_file_id == df.id).all()
+            assert all(e.authorship_label == "candidate_human" for e in ex_rows)
+            created_excerpts.extend(ex_rows)
+
+        # Leak-free split with external university holdout
+        split_map = assign_leak_free_excerpt_splits(
+            created_excerpts,
+            train_ratio=0.70,
+            val_ratio=0.15,
+            test_ratio=0.15,
+            group_by="document",
+            holdout_institutions=["University Holdout Beta"],
+            seed=42,
+        )
+        # All excerpts from same document belong to identical split
+        doc_splits = {}
+        for ex in created_excerpts:
+            sp = split_map[ex.id]
+            doc_splits.setdefault(ex.document_file_id, set()).add(sp)
+            if ex.repository_id == repo2.id:
+                assert sp == "test", "Held-out university must be exclusively in test split!"
+        assert all(len(s) == 1 for s in doc_splits.values()), "Same document crossed splits!"
+
+        # Export full Section 13–14 bundle (retain_original_documents=False -> NO original_documents dir)
+        exp_dir = tmp_path / "exported_dataset"
+        summary = export_excerpts_dataset_bundle(
+            db,
+            export_dir=exp_dir,
+            dataset_name="Pilot Thesis Corpus",
+            dataset_version="1.0.0",
+            excerpts=created_excerpts,
+            split_config={
+                "train_ratio": 0.70,
+                "val_ratio": 0.15,
+                "test_ratio": 0.15,
+                "group_by": "document",
+                "holdout_institutions": ["University Holdout Beta"],
+            },
+            anonymize=True,
+            include_linguistic_features=True,
+            retain_original_documents=False,
+            random_seed=42,
+        )
+        assert summary["total_excerpts"] == len(created_excerpts)
+        assert (exp_dir / "human_candidates" / "100_words.csv").is_file()
+        assert (exp_dir / "human_candidates" / "250_words.csv").is_file()
+        assert (exp_dir / "human_candidates" / "500_words.csv").is_file()
+        assert (exp_dir / "human_candidates" / "1000_words.csv").is_file()
+        assert (exp_dir / "human_candidates" / "combined_dataset.csv").is_file()
+        assert (exp_dir / "human_candidates" / "combined_dataset.jsonl").is_file()
+        assert (exp_dir / "human_candidates" / "linguistic_features.csv").is_file()
+        assert (exp_dir / "manifests" / "dataset_manifest.json").is_file()
+        assert (exp_dir / "manifests" / "collection_methodology.json").is_file()
+        assert (exp_dir / "manifests" / "processing_configuration.json").is_file()
+        assert (exp_dir / "reports" / "rejected_samples.csv").is_file()
+        assert (exp_dir / "reports" / "duplicate_samples.csv").is_file()
+        assert (exp_dir / "reports" / "extraction_errors.csv").is_file()
+        assert (exp_dir / "reports" / "quality_report.csv").is_file()
+        assert not (exp_dir / "original_documents").exists()
+
+        # Verify exact 46-column CSV header & anonymization
+        with (exp_dir / "human_candidates" / "combined_dataset.csv").open("r", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            assert reader.fieldnames == EXCERPT_CSV_COLUMNS
+            rows = list(reader)
+            assert len(rows) == len(created_excerpts)
+            assert all(r["author"] == "[ANONYMIZED]" for r in rows)
+
+        # Verify abandoned temp file cleanup
+        abandoned_dir = tmp_path / ".arh_temp"
+        abandoned_dir.mkdir(parents=True, exist_ok=True)
+        stale_f = abandoned_dir / "orphaned.pdf"
+        stale_f.write_bytes(b"%PDF-1.4 stale")
+        clean_res = cleanup_abandoned_temp_files(tmp_path, force_all=True)
+        assert clean_res["removed_files"] >= 1
+        assert not stale_f.exists()
+    finally:
+        db.close()

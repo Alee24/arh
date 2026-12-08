@@ -8,11 +8,17 @@ from typing import Any, Dict, Optional
 from backend.app.core.config import get_settings
 from backend.app.db.session import SessionLocal
 from backend.app.models.models import HarvestingJob, Repository
+from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.services.dataset_service import build_research_dataset
 from backend.app.services.download_engine import execute_harvesting_job
 from workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+
+@celery_app.task(name="workers.tasks.cleanup_temp_files")
+def cleanup_temp_files_task() -> Dict[str, Any]:
+    return cleanup_abandoned_temp_files(max_age_seconds=3600)
 
 
 @celery_app.task(name="workers.tasks.run_harvest_job", bind=True)

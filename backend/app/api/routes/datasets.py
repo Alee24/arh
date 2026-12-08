@@ -41,6 +41,8 @@ def _serialize_dataset(ds: ResearchDataset) -> Dict[str, Any]:
         "software_version": ds.software_version,
         "total_documents": ds.total_documents,
         "total_paragraphs": ds.total_paragraphs,
+        "total_excerpts": ds.total_excerpts or 0,
+        "total_words": ds.total_words or 0,
         "export_dir": ds.export_dir,
         "has_manifest": bool(ds.manifest_path and Path(ds.manifest_path).exists()),
         "has_methodology": bool(ds.methodology_path and Path(ds.methodology_path).exists()),

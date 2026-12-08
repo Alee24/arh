@@ -9,7 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.api.routes import auth, dashboard, datasets, documents, jobs, repositories, settings as settings_routes
+from backend.app.api.routes import auth, dashboard, datasets, documents, excerpts, jobs, repositories, settings as settings_routes
+from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.core.config import get_settings
 from backend.app.core.logging_config import configure_logging
 from backend.app.db.base import Base
@@ -26,7 +27,9 @@ async def lifespan(_app: FastAPI):
     app_settings.ensure_directories()
     # Ensure schema exists for local non-alembic development runs (Docker runs alembic upgrade head)
     Base.metadata.create_all(bind=engine)
-    logger.info("Academic Repository Harvester v%s started (%s)", app_settings.app_version, app_settings.arh_env)
+    # Clean up any abandoned temporary files from crashed/interrupted previous runs
+    cleanup_abandoned_temp_files(max_age_seconds=3600)
+    logger.info("Academic Corpus Harvester v%s started (%s)", app_settings.app_version, app_settings.arh_env)
     yield
     logger.info("Academic Repository Harvester shutting down.")
 
@@ -61,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(repositories.router)
     app.include_router(jobs.router)
     app.include_router(documents.router)
+    app.include_router(excerpts.router)
     app.include_router(datasets.router)
     app.include_router(settings_routes.router)
 

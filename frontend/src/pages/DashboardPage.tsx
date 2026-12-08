@@ -3,11 +3,13 @@ import { Link } from 'react-router-dom';
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
   Copy,
   Database,
   Download,
   ExternalLink,
+  FileCheck2,
   FileText,
   HardDrive,
   Library,
@@ -25,7 +27,12 @@ interface DashboardSummary {
     registered_repositories: number;
     discovered_submissions: number;
     eligible_documents: number;
+    processed_documents: number;
     downloaded_documents: number;
+    extracted_excerpts: number;
+    total_collected_words: number;
+    rejected_samples: number;
+    duplicate_samples: number;
     failed_downloads: number;
     duplicate_documents: number;
     total_storage_bytes: number;
@@ -40,7 +47,12 @@ interface DashboardSummary {
   };
   documents_by_year: { year: string; count: number }[];
   documents_by_institution: { institution: string; count: number }[];
+  documents_by_discipline: { discipline: string; count: number }[];
   documents_by_format: { format: string; count: number }[];
+  excerpts_by_length: { length: string; count: number }[];
+  excerpts_by_section: { section: string; count: number }[];
+  quality_distribution: { bucket: string; count: number }[];
+  split_distribution: { split: string; count: number }[];
   recent_jobs: any[];
 }
 
@@ -96,13 +108,15 @@ export const DashboardPage: React.FC = () => {
   const m = data?.metrics;
   const statCards = [
     { label: 'Registered Repositories', value: m?.registered_repositories ?? 0, icon: Library, tone: 'text-brand-600' },
-    { label: 'Discovered Submissions', value: m?.discovered_submissions ?? 0, icon: FileText, tone: 'text-indigo-600' },
+    { label: 'Discovered Documents', value: m?.discovered_submissions ?? 0, icon: FileText, tone: 'text-indigo-600' },
     { label: 'Eligible Documents', value: m?.eligible_documents ?? 0, icon: Database, tone: 'text-sky-600' },
-    { label: 'Downloaded Documents', value: m?.downloaded_documents ?? 0, icon: CheckCircle2, tone: 'text-emerald-600' },
-    { label: 'Failed Downloads', value: m?.failed_downloads ?? 0, icon: AlertTriangle, tone: 'text-red-600' },
-    { label: 'Duplicate Documents', value: m?.duplicate_documents ?? 0, icon: Copy, tone: 'text-purple-600' },
+    { label: 'Processed Documents', value: m?.processed_documents ?? 0, icon: CheckCircle2, tone: 'text-emerald-600' },
+    { label: 'Extracted Excerpts', value: m?.extracted_excerpts ?? 0, icon: FileCheck2, tone: 'text-brand-600' },
+    { label: 'Total Collected Words', value: m?.total_collected_words ?? 0, icon: BookOpen, tone: 'text-teal-600' },
+    { label: 'Rejected Samples', value: m?.rejected_samples ?? 0, icon: AlertTriangle, tone: 'text-red-600' },
+    { label: 'Duplicate Samples', value: m?.duplicate_samples ?? 0, icon: Copy, tone: 'text-purple-600' },
     { label: 'Storage Consumed', value: formatBytes(m?.total_storage_bytes), icon: HardDrive, tone: 'text-slate-700 dark:text-slate-300' },
-    { label: 'Active Harvesting Jobs', value: m?.active_harvesting_jobs ?? 0, icon: Activity, tone: 'text-amber-600' },
+    { label: 'Active Extraction Jobs', value: m?.active_harvesting_jobs ?? 0, icon: Activity, tone: 'text-amber-600' },
   ];
 
   const diskPct = data?.disk.total_bytes
@@ -113,19 +127,23 @@ export const DashboardPage: React.FC = () => {
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">Dashboard</h1>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">Research Dashboard</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Overview of university repository discovery, verified downloads, and corpus readiness.
+            Academic corpus collection metrics, excerpt quality distributions, leak-free split balances, and repository downloads.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button type="button" onClick={load} className="btn-secondary">
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
             Refresh
           </button>
+          <Link to="/excerpts" className="btn-secondary">
+            <FileCheck2 className="h-4 w-4" />
+            Excerpt Review
+          </Link>
           <Link to="/repositories/add" className="btn-primary">
             <PlusCircle className="h-4 w-4" />
-            Add Repository
+            Add & Configure Repository
           </Link>
         </div>
       </div>
@@ -136,24 +154,67 @@ export const DashboardPage: React.FC = () => {
         </div>
       )}
 
-      {/* KPI Grid */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      {/* KPI Grid (Section 17) */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
         {statCards.map((card) => {
           const Icon = card.icon;
           return (
-            <div key={card.label} className="card p-5">
+            <div key={card.label} className="card p-4">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <span className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   {card.label}
                 </span>
                 <Icon className={`h-4 w-4 ${card.tone}`} />
               </div>
-              <div className="mt-2 text-2xl font-bold text-slate-900 dark:text-white">
+              <div className="mt-2 text-xl font-bold text-slate-900 dark:text-white">
                 {typeof card.value === 'number' ? card.value.toLocaleString() : card.value}
               </div>
             </div>
           );
         })}
+      </div>
+
+      {/* Excerpt & Corpus Distribution Charts (Section 17) */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-4">
+        <SimpleBarChart
+          title="Excerpts by Word Length"
+          subtitle="100 / 250 / 500 / 1,000-word buckets"
+          data={(data?.excerpts_by_length || []).map((x) => ({ label: x.length, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Excerpts by Academic Section"
+          subtitle="Segmented eligible body sections"
+          data={(data?.excerpts_by_section || []).map((x) => ({ label: x.section, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Text Quality Distribution"
+          subtitle="12-metric excerpt validation scores"
+          data={(data?.quality_distribution || []).map((x) => ({ label: x.bucket, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Dataset Split Distribution"
+          subtitle="Leak-free train / validation / test"
+          data={(data?.split_distribution || []).map((x) => ({ label: x.split, value: x.count }))}
+        />
+      </div>
+
+      {/* Document Provenance Charts */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <SimpleBarChart
+          title="Documents by Publication Year"
+          subtitle="Grouped by original publication date"
+          data={(data?.documents_by_year || []).map((x) => ({ label: x.year, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Documents by Institution"
+          subtitle="Top contributing university repositories"
+          data={(data?.documents_by_institution || []).map((x) => ({ label: x.institution, value: x.count }))}
+        />
+        <SimpleBarChart
+          title="Documents by Discipline"
+          subtitle="Academic faculties & departments"
+          data={(data?.documents_by_discipline || []).map((x) => ({ label: x.discipline, value: x.count }))}
+        />
       </div>
 
       {/* Registered Repositories — Quick Document Download */}
@@ -165,7 +226,7 @@ export const DashboardPage: React.FC = () => {
                 Scanned Repositories & Direct Document Downloads
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Download all harvested academic documents (PDF, DOCX, DOC, TXT — no images or metadata files) from any scanned repository.
+                Download retained academic documents (PDF, DOCX, DOC, TXT — no images or metadata files) or inspect extracted excerpts.
               </p>
             </div>
             <Link to="/library" className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-400">
@@ -178,7 +239,7 @@ export const DashboardPage: React.FC = () => {
                 <tr>
                   <th className="px-5 py-3">Repository</th>
                   <th className="px-4 py-3">Platform</th>
-                  <th className="px-4 py-3">Downloaded Documents</th>
+                  <th className="px-4 py-3">Retained Documents</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
@@ -208,10 +269,7 @@ export const DashboardPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-2">
-                          <Link
-                            to={`/explorer?repoId=${repo.id}`}
-                            className="btn-secondary py-1.5 text-xs"
-                          >
+                          <Link to={`/explorer?repoId=${repo.id}`} className="btn-secondary py-1.5 text-xs">
                             Explore
                           </Link>
                           <button
@@ -220,11 +278,7 @@ export const DashboardPage: React.FC = () => {
                             onClick={() => handleDownloadRepoDocuments(repo)}
                             className="btn-primary py-1.5 text-xs"
                           >
-                            {isBusy ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
+                            {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
                             {isBusy ? 'Packaging ZIP...' : `Download All (${dlCount})`}
                           </button>
                         </div>
@@ -238,32 +292,13 @@ export const DashboardPage: React.FC = () => {
         </div>
       )}
 
-      {/* Analytics Charts */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <SimpleBarChart
-          title="Documents by Year"
-          subtitle="Grouped by original publication date"
-          data={(data?.documents_by_year || []).map((x) => ({ label: x.year, value: x.count }))}
-        />
-        <SimpleBarChart
-          title="Documents by Institution"
-          subtitle="Top contributing university repositories"
-          data={(data?.documents_by_institution || []).map((x) => ({ label: x.institution, value: x.count }))}
-        />
-        <SimpleBarChart
-          title="Documents by Format"
-          subtitle="Verified academic document types"
-          data={(data?.documents_by_format || []).map((x) => ({ label: x.format, value: x.count }))}
-        />
-      </div>
-
       {/* Active & Recent Jobs + Storage Health */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="card overflow-hidden lg:col-span-2">
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Recent Harvesting Jobs</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">Live progress across active and completed runs</p>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Recent Extraction & Harvesting Jobs</h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">Live progress across excerpt-only, full-download, and combined runs</p>
             </div>
             <Link to="/jobs" className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-400">
               View all jobs
@@ -274,17 +309,17 @@ export const DashboardPage: React.FC = () => {
               <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
                 <tr>
                   <th className="px-5 py-3">Repository</th>
-                  <th className="px-4 py-3">Type</th>
+                  <th className="px-4 py-3">Mode</th>
                   <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Progress</th>
-                  <th className="px-4 py-3">ETA</th>
+                  <th className="px-4 py-3">Docs / Excerpts</th>
+                  <th className="px-4 py-3">Words</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {(data?.recent_jobs || []).length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-5 py-8 text-center text-xs text-slate-400">
-                      No harvesting jobs launched yet. Register a repository to begin.
+                      No jobs launched yet. Register a repository to begin excerpt extraction or harvesting.
                     </td>
                   </tr>
                 ) : (
@@ -293,17 +328,17 @@ export const DashboardPage: React.FC = () => {
                       <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">
                         {job.repository_name}
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600 dark:text-slate-400">
-                        {job.job_type.replace(/_/g, ' ')}
+                      <td className="px-4 py-3 font-mono text-[11px] uppercase text-slate-600 dark:text-slate-400">
+                        {(job.operating_mode || 'excerpt_only').replace(/_/g, ' ')}
                       </td>
                       <td className="px-4 py-3">
                         <StatusBadge status={job.status} />
                       </td>
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
-                        {job.downloads_completed}/{job.total_eligible} ({job.downloads_failed} failed)
+                        {job.downloads_completed}/{job.total_eligible} docs · {job.excerpts_extracted || 0} excerpts
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
-                        {job.status === 'running' ? formatDuration(job.eta_seconds) : '—'}
+                      <td className="px-4 py-3 font-mono text-xs text-slate-500 dark:text-slate-400">
+                        {job.status === 'running' ? formatDuration(job.eta_seconds) : (job.words_collected || 0).toLocaleString()}
                       </td>
                     </tr>
                   ))
@@ -354,7 +389,7 @@ export const DashboardPage: React.FC = () => {
           </div>
 
           <div className="mt-6 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-            Responsible harvesting defaults are active: robots.txt compliance is enabled and conservative rate limits protect university infrastructure.
+            Default Mode A (Excerpt Extraction Only) deletes temporary original documents immediately after extraction and labels pre-cutoff historical prose as <span className="font-mono">candidate_human</span>.
           </div>
         </div>
       </div>

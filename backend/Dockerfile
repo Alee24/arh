@@ -7,7 +7,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install system dependencies for PostgreSQL, PyMuPDF, Tesseract OCR, and Playwright
+# Install system dependencies for PostgreSQL, PyMuPDF, Tesseract/OCRmyPDF, and Playwright
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     curl \
@@ -16,10 +16,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxslt1-dev \
     tesseract-ocr \
     tesseract-ocr-eng \
+    ghostscript \
+    qpdf \
     && rm -rf /var/lib/apt/lists/*
 
 COPY backend/requirements.txt /app/backend/requirements.txt
-RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
+RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt && \
+    python -m spacy download en_core_web_sm || true
 
 # Install Playwright Chromium browser for JS-rendered repository fallback (best-effort)
 RUN playwright install chromium && playwright install-deps chromium || true

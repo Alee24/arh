@@ -4,7 +4,9 @@ import {
   Activity,
   BookOpen,
   Database,
+  FileCheck2,
   FolderTree,
+  FolderUp,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -25,10 +27,12 @@ interface LayoutProps {
 }
 
 const NAV_ITEMS = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/repositories/add', label: 'Add Repository', icon: PlusCircle },
+  { to: '/', label: 'Research Dashboard', icon: LayoutDashboard, end: true },
+  { to: '/repositories/add', label: 'Add & Configure', icon: PlusCircle },
+  { to: '/local', label: 'Local Processing', icon: FolderUp },
   { to: '/explorer', label: 'Repository Explorer', icon: FolderTree },
-  { to: '/jobs', label: 'Harvesting Jobs', icon: Activity },
+  { to: '/jobs', label: 'Extraction Jobs', icon: Activity },
+  { to: '/excerpts', label: 'Excerpt Review', icon: FileCheck2 },
   { to: '/library', label: 'Document Library', icon: BookOpen },
   { to: '/datasets', label: 'Dataset Builder', icon: Database },
   { to: '/settings', label: 'Settings & Logs', icon: Settings },
@@ -48,7 +52,7 @@ export const Layout: React.FC<LayoutProps> = ({ user, darkMode, onToggleDarkMode
             ARH Workbench
           </div>
           <div className="truncate text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            Academic Repository Harvester
+            Academic Corpus Harvester
           </div>
         </div>
       </div>
