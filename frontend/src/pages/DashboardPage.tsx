@@ -59,7 +59,10 @@ interface DashboardSummary {
 export const DashboardPage: React.FC = () => {
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
+  const [selectedRepoIds, setSelectedRepoIds] = useState<Set<number>>(new Set());
   const [downloadingRepoId, setDownloadingRepoId] = useState<number | null>(null);
+  const [downloadingCsvKey, setDownloadingCsvKey] = useState<string | null>(null);
+  const [downloadingBulkZip, setDownloadingBulkZip] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,6 +83,24 @@ export const DashboardPage: React.FC = () => {
     }
   };
 
+  const toggleRepoSelect = (repoId: number) => {
+    setSelectedRepoIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(repoId)) next.delete(repoId);
+      else next.add(repoId);
+      return next;
+    });
+  };
+
+  const allReposSelected = repos.length > 0 && repos.every((r) => selectedRepoIds.has(r.id));
+  const toggleSelectAllRepos = () => {
+    if (allReposSelected) {
+      setSelectedRepoIds(new Set());
+    } else {
+      setSelectedRepoIds(new Set(repos.map((r) => r.id)));
+    }
+  };
+
   const handleDownloadRepoDocuments = async (repo: Repository) => {
     setError(null);
     setDownloadingRepoId(repo.id);
@@ -96,6 +117,49 @@ export const DashboardPage: React.FC = () => {
       setError(err.message || 'Failed to download repository documents.');
     } finally {
       setDownloadingRepoId(null);
+    }
+  };
+
+  const handleDownloadBulkRepoFiles = async (useAll: boolean) => {
+    setError(null);
+    setDownloadingBulkZip(true);
+    try {
+      const ids = useAll ? null : Array.from(selectedRepoIds);
+      await apiDownloadBlob('/api/documents/download-files', 'all_repositories_documents.zip', {
+        method: 'POST',
+        body: JSON.stringify({
+          download_all_matching: true,
+          repository_ids: ids && ids.length > 0 ? ids : null,
+          preserve_folders: true,
+        }),
+      });
+    } catch (err: any) {
+      setError(err.message || 'Failed to download files for selected repositories.');
+    } finally {
+      setDownloadingBulkZip(false);
+    }
+  };
+
+  const handleDownloadExcerptsCsv = async (repoIds: number[] | null, key: string, nameTag: string) => {
+    setError(null);
+    setDownloadingCsvKey(key);
+    try {
+      await apiDownloadBlob('/api/excerpts/export', `${nameTag}_thesis_excerpts.csv`, {
+        method: 'POST',
+        body: JSON.stringify({
+          format: 'csv',
+          dataset_name: nameTag,
+          repository_ids: repoIds && repoIds.length > 0 ? repoIds : null,
+          auto_extract_missing: true,
+          validation_status: 'accepted',
+          include_linguistic_features: false,
+        }),
+      });
+      await load();
+    } catch (err: any) {
+      setError(err.message || 'Failed to export thesis excerpts CSV.');
+    } finally {
+      setDownloadingCsvKey(null);
     }
   };
 
@@ -217,39 +281,136 @@ export const DashboardPage: React.FC = () => {
         />
       </div>
 
-      {/* Registered Repositories — Quick Document Download */}
-      {repos.length > 0 && (
+      {/* Registered Repositories — Checkbox Multi-Select CSV & ZIP Downloads */}
+      {repos.length > 0 && (() => {
+        const selectedRepos = repos.filter((r) => selectedRepoIds.has(r.id));
+        const selectedExcerptsCount = selectedRepos.reduce((acc, r) => acc + (r.stats?.extracted_excerpts ?? 0), 0);
+        const selectedFilesCount = selectedRepos.reduce((acc, r) => acc + (r.stats?.downloaded_files ?? 0), 0);
+        const totalExcerptsAcrossRepos = repos.reduce((acc, r) => acc + (r.stats?.extracted_excerpts ?? 0), 0);
+        const totalFilesAcrossRepos = repos.reduce((acc, r) => acc + (r.stats?.downloaded_files ?? 0), 0);
+
+        return (
         <div className="card overflow-hidden">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
             <div>
               <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                Scanned Repositories & Direct Document Downloads
+                Scanned Repositories — Bulk Thesis Excerpts (CSV) & Document Downloads
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Download retained academic documents (PDF, DOCX, DOC, TXT — no images or metadata files) or inspect extracted excerpts.
+                Check one, several, or all repositories to download all extracted thesis excerpts in a single 46-column CSV (automatically extracting any unextracted documents) or download the original PDF/DOCX files as a ZIP.
               </p>
             </div>
-            <Link to="/library" className="text-xs font-medium text-brand-600 hover:underline dark:text-brand-400">
-              Open Document Library
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={selectedRepoIds.size === 0 || downloadingCsvKey !== null}
+                onClick={() =>
+                  handleDownloadExcerptsCsv(
+                    Array.from(selectedRepoIds),
+                    'selected_csv',
+                    `selected_${selectedRepoIds.size}_repos`
+                  )
+                }
+                className="btn-primary py-1.5 text-xs"
+                title="Download all extracted thesis excerpts for checked repositories in CSV"
+              >
+                {downloadingCsvKey === 'selected_csv' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <FileCheck2 className="h-3.5 w-3.5" />
+                )}
+                {downloadingCsvKey === 'selected_csv'
+                  ? 'Building CSV...'
+                  : `Selected Excerpts CSV (${selectedRepoIds.size} repos · ${selectedExcerptsCount.toLocaleString()})`}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  (totalExcerptsAcrossRepos === 0 && totalFilesAcrossRepos === 0) ||
+                  downloadingCsvKey !== null
+                }
+                onClick={() => handleDownloadExcerptsCsv(null, 'all_csv', 'all_repositories')}
+                className="btn-secondary py-1.5 text-xs"
+                title="Download extracted thesis excerpts from ALL repositories in a single CSV"
+              >
+                {downloadingCsvKey === 'all_csv' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {downloadingCsvKey === 'all_csv'
+                  ? 'Building All CSV...'
+                  : `All Repositories Excerpts CSV (${totalExcerptsAcrossRepos.toLocaleString()})`}
+              </button>
+              <button
+                type="button"
+                disabled={
+                  (selectedRepoIds.size > 0 ? selectedFilesCount === 0 : totalFilesAcrossRepos === 0) ||
+                  downloadingBulkZip
+                }
+                onClick={() => handleDownloadBulkRepoFiles(selectedRepoIds.size === 0)}
+                className="btn-secondary py-1.5 text-xs"
+                title="Download actual PDF/DOCX files from checked repositories (or all repositories if none checked)"
+              >
+                {downloadingBulkZip ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {downloadingBulkZip
+                  ? 'Packaging ZIP...'
+                  : selectedRepoIds.size > 0
+                  ? `Selected Files ZIP (${selectedFilesCount})`
+                  : `All Files ZIP (${totalFilesAcrossRepos})`}
+              </button>
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-200 text-sm dark:divide-slate-800">
               <thead className="bg-slate-50 text-left text-xs font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950/60 dark:text-slate-400">
                 <tr>
-                  <th className="px-5 py-3">Repository</th>
+                  <th className="w-11 px-4 py-3">
+                    <input
+                      type="checkbox"
+                      checked={allReposSelected}
+                      onChange={toggleSelectAllRepos}
+                      title="Select all repositories"
+                      aria-label="Select all repositories"
+                      className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                    />
+                  </th>
+                  <th className="px-4 py-3">Repository</th>
                   <th className="px-4 py-3">Platform</th>
-                  <th className="px-4 py-3">Retained Documents</th>
+                  <th className="px-4 py-3">Extracted Thesis Excerpts</th>
+                  <th className="px-4 py-3">Retained Files</th>
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {repos.map((repo) => {
                   const dlCount = repo.stats?.downloaded_files ?? 0;
-                  const isBusy = downloadingRepoId === repo.id;
+                  const exCount = repo.stats?.extracted_excerpts ?? 0;
+                  const wordsCount = repo.stats?.collected_words ?? 0;
+                  const isBusyZip = downloadingRepoId === repo.id;
+                  const isBusyCsv = downloadingCsvKey === `repo_${repo.id}`;
+                  const isChecked = selectedRepoIds.has(repo.id);
                   return (
-                    <tr key={repo.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="px-5 py-3">
+                    <tr
+                      key={repo.id}
+                      className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                        isChecked ? 'bg-brand-50/40 dark:bg-brand-950/20' : ''
+                      }`}
+                    >
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleRepoSelect(repo.id)}
+                          aria-label={`Select ${repo.name}`}
+                          className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+                        />
+                      </td>
+                      <td className="px-4 py-3">
                         <div className="font-medium text-slate-900 dark:text-slate-100">{repo.name}</div>
                         <a
                           href={repo.entry_url}
@@ -264,22 +425,55 @@ export const DashboardPage: React.FC = () => {
                       <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-400">
                         {repo.platform_type}
                       </td>
+                      <td className="px-4 py-3 font-mono text-xs">
+                        <span className="font-semibold text-brand-700 dark:text-brand-400">
+                          {exCount.toLocaleString()} excerpts
+                        </span>
+                        {wordsCount > 0 && (
+                          <div className="text-[10px] text-slate-400">{wordsCount.toLocaleString()} words</div>
+                        )}
+                      </td>
                       <td className="px-4 py-3 font-mono text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                        {dlCount.toLocaleString()} ready
+                        {dlCount.toLocaleString()} files
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-2">
-                          <Link to={`/explorer?repoId=${repo.id}`} className="btn-secondary py-1.5 text-xs">
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <Link to={`/explorer?repoId=${repo.id}`} className="btn-secondary py-1 text-xs">
                             Explore
                           </Link>
                           <button
                             type="button"
-                            disabled={dlCount === 0 || isBusy}
-                            onClick={() => handleDownloadRepoDocuments(repo)}
-                            className="btn-primary py-1.5 text-xs"
+                            disabled={(exCount === 0 && dlCount === 0) || isBusyCsv}
+                            onClick={() =>
+                              handleDownloadExcerptsCsv(
+                                [repo.id],
+                                `repo_${repo.id}`,
+                                repo.name.replace(/[^A-Za-z0-9]+/g, '_').slice(0, 40)
+                              )
+                            }
+                            className="btn-primary py-1 text-xs"
+                            title="Download all extracted thesis excerpts from this repository as CSV"
                           >
-                            {isBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                            {isBusy ? 'Packaging ZIP...' : `Download All (${dlCount})`}
+                            {isBusyCsv ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <FileCheck2 className="h-3.5 w-3.5" />
+                            )}
+                            {isBusyCsv ? 'CSV...' : `Excerpts CSV (${exCount})`}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={dlCount === 0 || isBusyZip}
+                            onClick={() => handleDownloadRepoDocuments(repo)}
+                            className="btn-secondary py-1 text-xs"
+                            title="Download actual PDF/DOCX files from this repository as ZIP"
+                          >
+                            {isBusyZip ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                            {isBusyZip ? 'ZIP...' : `Files (${dlCount})`}
                           </button>
                         </div>
                       </td>
@@ -290,7 +484,8 @@ export const DashboardPage: React.FC = () => {
             </table>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Active & Recent Jobs + Storage Health */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">

@@ -739,10 +739,51 @@ def export_excerpts_endpoint(
     db: Session = Depends(get_db),
 ):
     """Export excerpts in CSV (46-column schema), JSONL, Parquet, linguistic features CSV,
-    or complete Section 14 ZIP dataset bundle (human_candidates/, manifests/, reports/, optional original_documents/)."""
+    or complete Section 14 ZIP dataset bundle (human_candidates/, manifests/, reports/, optional original_documents/).
+    Supports multi-repository selection (repository_ids) and automatic excerpt extraction for any
+    downloaded documents in scope that have not yet been extracted (auto_extract_missing=True)."""
+    repo_ids: Optional[List[int]] = None
+    if payload.repository_ids:
+        repo_ids = [int(r) for r in payload.repository_ids if int(r) > 0]
+    elif payload.repository_id:
+        repo_ids = [int(payload.repository_id)]
+
+    # Automatically extract excerpts for any downloaded documents in scope that lack excerpts
+    if payload.auto_extract_missing:
+        existing_doc_id_rows = db.query(ExtractedExcerpt.document_file_id).distinct().all()
+        already_extracted_ids = {r[0] for r in existing_doc_id_rows}
+
+        doc_q = db.query(DocumentFile).filter(
+            DocumentFile.download_status == "completed",
+            DocumentFile.local_path.isnot(None),
+            DocumentFile.is_supplementary == False,  # noqa: E712
+        )
+        if repo_ids:
+            doc_q = doc_q.filter(DocumentFile.repository_id.in_(repo_ids))
+        missing_docs = [
+            d for d in doc_q.order_by(DocumentFile.id.asc()).all()
+            if d.id not in already_extracted_ids and d.local_path and Path(d.local_path).is_file()
+        ]
+        extract_cfg = dict(DEFAULT_EXTRACTION_CONFIG)
+        extract_cfg["word_lengths"] = payload.word_lengths or [100, 250, 500, 1000]
+        extract_cfg["random_seed"] = payload.random_seed
+        for df in missing_docs:
+            try:
+                process_local_file_for_excerpts(
+                    db,
+                    file_path=Path(df.local_path),
+                    doc_file=df,
+                    submission=df.submission,
+                    repository=df.submission.repository if df.submission else None,
+                    extraction_config=extract_cfg,
+                    delete_source_after=False,
+                )
+            except Exception:
+                continue
+
     q = db.query(ExtractedExcerpt)
-    if payload.repository_id:
-        q = q.filter(ExtractedExcerpt.repository_id == payload.repository_id)
+    if repo_ids:
+        q = q.filter(ExtractedExcerpt.repository_id.in_(repo_ids))
     if payload.harvesting_job_id:
         q = q.filter(ExtractedExcerpt.harvesting_job_id == payload.harvesting_job_id)
     if payload.dataset_id:
@@ -763,7 +804,16 @@ def export_excerpts_endpoint(
         rejected = [e for e in all_matching if e.validation_status == "rejected"]
 
     if not accepted and not rejected:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No extracted excerpts match your export filters.")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No extracted excerpts found for the selected repositories yet. Harvest or download documents first.",
+        )
+
+    # Skip heavy spaCy feature calculation for plain CSV/JSONL/Parquet exports so downloads stay instantaneous
+    compute_features = (
+        payload.format == "features_csv"
+        or (payload.format == "zip" and payload.include_linguistic_features)
+    )
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="arh_export_"))
     try:
@@ -782,7 +832,7 @@ def export_excerpts_endpoint(
                 "holdout_institutions": payload.holdout_institutions,
             },
             anonymize=payload.anonymize,
-            include_linguistic_features=payload.include_linguistic_features or (payload.format == "features_csv"),
+            include_linguistic_features=compute_features,
             retain_original_documents=payload.retain_original_documents,
             group_by_export=payload.group_by_export,
             random_seed=payload.random_seed,
@@ -794,7 +844,7 @@ def export_excerpts_endpoint(
             action="excerpts.exported",
             resource_type="extracted_excerpt",
             request=request,
-            details={"format": payload.format, "count": len(accepted), "anonymize": payload.anonymize},
+            details={"format": payload.format, "count": len(accepted), "repository_ids": repo_ids, "anonymize": payload.anonymize},
         )
         db.commit()
 

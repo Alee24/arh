@@ -36,6 +36,8 @@ export interface Repository {
     collections: number;
     submissions: number;
     downloaded_files: number;
+    extracted_excerpts?: number;
+    collected_words?: number;
   };
   created_at: string;
 }

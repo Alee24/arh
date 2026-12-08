@@ -17,6 +17,7 @@ from backend.app.models.models import (
     Collection,
     Community,
     DocumentFile,
+    ExtractedExcerpt,
     Repository,
     User,
 )
@@ -46,7 +47,35 @@ router = APIRouter(prefix="/api/repositories", tags=["repositories"])
 
 def _serialize_repo(repo: Repository, db: Session) -> Dict[str, Any]:
     sub_count = db.query(func.count(AcademicSubmission.id)).filter(AcademicSubmission.repository_id == repo.id).scalar() or 0
-    doc_count = db.query(func.count(DocumentFile.id)).filter(DocumentFile.repository_id == repo.id, DocumentFile.download_status == "completed").scalar() or 0
+    doc_count = (
+        db.query(func.count(DocumentFile.id))
+        .filter(
+            DocumentFile.repository_id == repo.id,
+            DocumentFile.download_status == "completed",
+            DocumentFile.local_path.isnot(None),
+            DocumentFile.is_supplementary == False,  # noqa: E712
+        )
+        .scalar()
+        or 0
+    )
+    excerpt_count = (
+        db.query(func.count(ExtractedExcerpt.id))
+        .filter(
+            ExtractedExcerpt.repository_id == repo.id,
+            ExtractedExcerpt.validation_status == "accepted",
+        )
+        .scalar()
+        or 0
+    )
+    words_count = (
+        db.query(func.coalesce(func.sum(ExtractedExcerpt.actual_word_count), 0))
+        .filter(
+            ExtractedExcerpt.repository_id == repo.id,
+            ExtractedExcerpt.validation_status == "accepted",
+        )
+        .scalar()
+        or 0
+    )
     comm_count = db.query(func.count(Community.id)).filter(Community.repository_id == repo.id).scalar() or 0
     coll_count = db.query(func.count(Collection.id)).filter(Collection.repository_id == repo.id).scalar() or 0
     return {
@@ -78,6 +107,8 @@ def _serialize_repo(repo: Repository, db: Session) -> Dict[str, Any]:
             "collections": int(coll_count),
             "submissions": int(sub_count),
             "downloaded_files": int(doc_count),
+            "extracted_excerpts": int(excerpt_count),
+            "collected_words": int(words_count),
         },
         "created_at": repo.created_at.isoformat(),
     }

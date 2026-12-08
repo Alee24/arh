@@ -201,6 +201,9 @@ class ExportExcerptsRequest(BaseModel):
     dataset_name: str = Field(default="academic_corpus", max_length=128)
     dataset_version: str = Field(default="1.0.0", max_length=64)
     repository_id: Optional[int] = None
+    repository_ids: Optional[List[int]] = None
+    auto_extract_missing: bool = False
+    word_lengths: List[int] = Field(default_factory=lambda: [100, 250, 500, 1000])
     harvesting_job_id: Optional[int] = None
     dataset_id: Optional[int] = None
     target_word_count: Optional[int] = None
@@ -229,6 +232,7 @@ class BulkDownloadFilesRequest(BaseModel):
     document_ids: Optional[List[int]] = None
     download_all_matching: bool = False
     repository_id: Optional[int] = None
+    repository_ids: Optional[List[int]] = None
     institution_id: Optional[int] = None
     detected_format: Optional[str] = None
     year: Optional[int] = None

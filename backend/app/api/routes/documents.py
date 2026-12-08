@@ -6,7 +6,7 @@ import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
@@ -64,6 +64,7 @@ def _build_filtered_documents_query(
     *,
     search: Optional[str] = None,
     repository_id: Optional[int] = None,
+    repository_ids: Optional[List[int]] = None,
     institution_id: Optional[int] = None,
     download_status: Optional[str] = None,
     detected_format: Optional[str] = None,
@@ -88,7 +89,9 @@ def _build_filtered_documents_query(
                 Institution.name.ilike(term),
             )
         )
-    if repository_id:
+    if repository_ids:
+        q = q.filter(DocumentFile.repository_id.in_(repository_ids))
+    elif repository_id:
         q = q.filter(DocumentFile.repository_id == repository_id)
     if institution_id:
         q = q.filter(Repository.institution_id == institution_id)
@@ -294,6 +297,7 @@ def download_bulk_document_files(
             db,
             search=payload.search,
             repository_id=payload.repository_id,
+            repository_ids=payload.repository_ids,
             institution_id=payload.institution_id,
             download_status="completed",
             detected_format=payload.detected_format,
@@ -374,8 +378,15 @@ def download_bulk_document_files(
     db.commit()
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    scope_tag = "all"
-    if payload.repository_id:
+    scope_tag = "all_repositories"
+    if payload.repository_ids and len(payload.repository_ids) == 1:
+        repo = db.get(Repository, payload.repository_ids[0])
+        if repo and repo.name:
+            slug = re.sub(r"[^A-Za-z0-9]+", "_", repo.name).strip("_")[:48]
+            scope_tag = slug or f"repo_{payload.repository_ids[0]}"
+    elif payload.repository_ids and len(payload.repository_ids) > 1:
+        scope_tag = f"{len(payload.repository_ids)}_repositories"
+    elif payload.repository_id:
         repo = db.get(Repository, payload.repository_id)
         if repo and repo.name:
             slug = re.sub(r"[^A-Za-z0-9]+", "_", repo.name).strip("_")[:48]
