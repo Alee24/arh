@@ -748,38 +748,51 @@ def export_excerpts_endpoint(
     elif payload.repository_id:
         repo_ids = [int(payload.repository_id)]
 
-    # Automatically extract excerpts for any downloaded documents in scope that lack excerpts
+    # Automatically extract excerpts ONLY for genuinely unprocessed downloaded documents
+    # (skipping any file already extracted, already segmented, or already parsed with <100 words),
+    # capped so CSV downloads stay instantaneous (<2s) and never hit HTTP timeouts.
     if payload.auto_extract_missing:
-        existing_doc_id_rows = db.query(ExtractedExcerpt.document_file_id).distinct().all()
-        already_extracted_ids = {r[0] for r in existing_doc_id_rows}
+        already_extracted_ids = {
+            r[0] for r in db.query(ExtractedExcerpt.document_file_id).distinct().all()
+        }
+        already_segmented_ids = {
+            r[0] for r in db.query(DocumentSection.document_file_id).distinct().all()
+        }
+        already_processed_ids = already_extracted_ids | already_segmented_ids
 
         doc_q = db.query(DocumentFile).filter(
             DocumentFile.download_status == "completed",
             DocumentFile.local_path.isnot(None),
             DocumentFile.is_supplementary == False,  # noqa: E712
+            DocumentFile.word_count.is_(None),
         )
         if repo_ids:
             doc_q = doc_q.filter(DocumentFile.repository_id.in_(repo_ids))
         missing_docs = [
             d for d in doc_q.order_by(DocumentFile.id.asc()).all()
-            if d.id not in already_extracted_ids and d.local_path and Path(d.local_path).is_file()
-        ]
-        extract_cfg = dict(DEFAULT_EXTRACTION_CONFIG)
-        extract_cfg["word_lengths"] = payload.word_lengths or [100, 250, 500, 1000]
-        extract_cfg["random_seed"] = payload.random_seed
-        for df in missing_docs:
-            try:
-                process_local_file_for_excerpts(
-                    db,
-                    file_path=Path(df.local_path),
-                    doc_file=df,
-                    submission=df.submission,
-                    repository=df.submission.repository if df.submission else None,
-                    extraction_config=extract_cfg,
-                    delete_source_after=False,
-                )
-            except Exception:
-                continue
+            if d.id not in already_processed_ids
+            and d.local_path
+            and (d.file_size_bytes or 0) <= 10 * 1024 * 1024
+            and Path(d.local_path).is_file()
+        ][:10]
+        if missing_docs:
+            extract_cfg = dict(DEFAULT_EXTRACTION_CONFIG)
+            extract_cfg["word_lengths"] = payload.word_lengths or [100, 250, 500, 1000]
+            extract_cfg["random_seed"] = payload.random_seed
+            extract_cfg["enable_ocr"] = False
+            for df in missing_docs:
+                try:
+                    process_local_file_for_excerpts(
+                        db,
+                        file_path=Path(df.local_path),
+                        doc_file=df,
+                        submission=df.submission,
+                        repository=df.submission.repository if df.submission else None,
+                        extraction_config=extract_cfg,
+                        delete_source_after=False,
+                    )
+                except Exception:
+                    continue
 
     q = db.query(ExtractedExcerpt)
     if repo_ids:
