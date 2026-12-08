@@ -593,11 +593,11 @@ def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout
         assert (exp_dir / "reports" / "quality_report.csv").is_file()
         assert not (exp_dir / "original_documents").exists()
 
-        # Verify exact 96-column master CSV header (46 core + 50 stylometric/linguistic/AI) & anonymization
+        # Verify exact 170-column master CSV header (46 core + 124 stylometric/linguistic/AI) & anonymization
         with (exp_dir / "human_candidates" / "combined_dataset.csv").open("r", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
             assert reader.fieldnames == FULL_DATASET_CSV_COLUMNS
-            assert len(reader.fieldnames) == 96
+            assert len(reader.fieldnames) == 170
             rows = list(reader)
             assert len(rows) == len(created_excerpts)
             assert all(r["author"] == "[ANONYMIZED]" for r in rows)
