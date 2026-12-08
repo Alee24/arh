@@ -97,25 +97,13 @@ def _generate_academic_prose(topic_seed: str, sentence_count: int) -> str:
         "under strict protocols for transparent empirical replication",
         "during extended periods of field observation and archival audit",
     ]
-    contexts = [
-        "in contemporary scholarship on",
-        "concerning historical patterns within",
-        "addressing institutional dimensions of",
-        "examining regional trajectories in",
-        "evaluating long-term dynamics across",
-        "investigating structural factors behind",
-        "assessing empirical developments within",
-        "exploring methodological foundations of",
-        "analyzing comparative outcomes across",
-    ]
     out: List[str] = []
     for i in range(sentence_count):
         s = subjects[i % len(subjects)]
-        ctx = contexts[(i * 2 + 1) % len(contexts)]
         v = verbs[(i * 5 + 1) % len(verbs)]
         c = clauses[(i * 7 + 3) % len(clauses)]
         m = modifiers[(i * 3 + 2) % len(modifiers)]
-        out.append(f"{s} {ctx} {topic_seed} {v} {c}, {m} during cohort cycle {i + 1}.")
+        out.append(f"{s} of {topic_seed} {v} {c}, {m} in phase {i + 1}.")
     return " ".join(out)
 
 
