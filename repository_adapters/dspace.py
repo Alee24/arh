@@ -165,9 +165,10 @@ class DSpace78Adapter(BaseRepositoryAdapter):
                 yield item
             page_info = data.get("page") or {}
             total_pages = page_info.get("totalPages")
-            if total_pages is not None and page + 1 >= int(total_pages):
-                break
-            if new_count == 0 or len(items) < int(q["size"]):
+            if total_pages is not None:
+                if page + 1 >= int(total_pages):
+                    break
+            elif new_count == 0 or len(items) < int(q["size"]):
                 break
             page += 1
 
@@ -412,9 +413,10 @@ class DSpace78Adapter(BaseRepositoryAdapter):
                         return
                 page_info = sr.get("page") or {}
                 total_pages = page_info.get("totalPages")
-                if total_pages is not None and page + 1 >= int(total_pages):
-                    break
-                if len(objects) < 50:
+                if total_pages is not None:
+                    if page + 1 >= int(total_pages):
+                        break
+                elif len(objects) < 50:
                     break
                 page += 1
 

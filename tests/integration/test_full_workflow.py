@@ -136,6 +136,7 @@ def test_end_to_end_harvest_resume_export_and_reproducible_dataset(tmp_path: Pat
                 timeout_seconds=15,
                 max_file_size_bytes=50 * 1024 * 1024,
                 allow_private=True,
+                operating_mode="full_download",
             )
             assert res_resume["status"] == "completed"
             assert Path(res_resume["local_path"]).exists()
@@ -148,6 +149,7 @@ def test_end_to_end_harvest_resume_export_and_reproducible_dataset(tmp_path: Pat
             json={
                 "repository_id": repo_id,
                 "job_type": "harvest",
+                "operating_mode": "full_download",
                 "date_filter_config": {"date_field": "publication", "published_before": "2021-01-01"},
                 "allowed_formats": ["pdf"],
                 "include_supplementary": False,

@@ -46,21 +46,50 @@ from backend.app.services.stylometrics_service import extract_linguistic_feature
 
 
 def _generate_academic_prose(topic_seed: str, sentence_count: int) -> str:
-    """Generate varied, grammatical, clean academic prose with known distinctive vocabulary."""
-    templates = [
-        f"In contemporary empirical investigations of {topic_seed}, scholars consistently observe nuanced institutional dynamics across longitudinal university archives.",
-        f"Careful examination of regional fieldwork reveals that methodological triangulation substantially strengthens interpretive validity within {topic_seed} research.",
-        f"Furthermore, comparative historical evidence demonstrates that structural reforms in public higher education influence graduate research productivity over multi-year intervals.",
-        f"Researchers examining qualitative interviews alongside quantitative indicators note meaningful heterogeneity across faculties, laboratories, and regional cohorts.",
-        f"Although early theoretical models assumed homogeneous institutional behavior, subsequent analyses highlight the decisive role of local governance and resource allocation.",
-        f"Consequently, rigorous documentation of sampling frames, archival provenance, and analytical assumptions remains indispensable for transparent scholarly replication.",
-        f"Empirical findings from multi-campus surveys corroborate these observations while identifying subtle contextual variations between urban and rural academic centers.",
-        f"When evaluating policy interventions across developing research ecosystems, analysts emphasize sustained infrastructure investment and collaborative mentorship programs.",
+    """Generate non-repeating, grammatical academic prose with varied vocabulary per sentence."""
+    subjects = [
+        "Empirical investigations", "Longitudinal field studies", "Comparative archival surveys",
+        "Interdisciplinary research teams", "Methodological evaluations", "Institutional case analyses",
+        "Regional policy assessments", "Quantitative econometric models", "Qualitative interview syntheses",
+        "Historical curriculum reviews", "Multi-campus observational cohorts", "Systematic literature syntheses",
+        "Statistical variance decompositions", "Demographic panel investigations", "Ecological baseline audits",
+        "Computational linguistic inquiries", "Applied engineering trials", "Public health surveillance programs",
+    ]
+    verbs = [
+        "consistently demonstrate", "frequently reveal", "systematically document", "carefully corroborate",
+        "critically examine", "rigorously establish", "substantively illuminate", "independently validate",
+        "clearly articulate", "repeatedly confirm", "broadly highlight", "precisely quantify",
+    ]
+    clauses = [
+        "meaningful institutional variation across provincial faculties and doctoral laboratories",
+        "how governance reforms reshape graduate supervision and scholarly publication output",
+        "the decisive interplay between fieldwork sampling rigor and interpretive reliability",
+        "persistent structural disparities separating metropolitan campuses from rural research stations",
+        "why transparent provenance records remain essential for reproducible scientific inference",
+        "gradual methodological convergence across multidisciplinary postgraduate departments",
+        "measurable productivity gains following sustained library digitization initiatives",
+        "complex feedback loops linking community partnerships with applied experimental outcomes",
+        "notable shifts in analytical frameworks adopted by emerging scholars over two decades",
+        "strong empirical alignment between theoretical predictions and observed cohort trajectories",
+        "practical constraints affecting long-term archival preservation across public universities",
+        "the importance of rigorous peer verification prior to drawing causal policy conclusions",
+    ]
+    modifiers = [
+        "particularly during transitional funding periods",
+        "especially when cross-validated against independent archival records",
+        "under evolving regulatory standards and ethical review guidelines",
+        "within diverse socioeconomic and geographic research environments",
+        "across multiple academic cycles spanning several institutional cohorts",
+        "even after controlling for baseline departmental size and staffing",
+        "despite considerable heterogeneity in regional infrastructure availability",
     ]
     out: List[str] = []
     for i in range(sentence_count):
-        base = templates[i % len(templates)]
-        out.append(f"{base[:-1]} in cohort phase {i + 1}.")
+        s = subjects[i % len(subjects)]
+        v = verbs[(i * 5 + 1) % len(verbs)]
+        c = clauses[(i * 7 + 3) % len(clauses)]
+        m = modifiers[(i * 3 + 2) % len(modifiers)]
+        out.append(f"{s} of {topic_seed} {v} {c}, {m} in phase {i + 1}.")
     return " ".join(out)
 
 
@@ -124,44 +153,62 @@ def _create_controlled_academic_pdf(path: Path, topic: str = "agricultural hydro
         ],
     )
 
-    # Page 4: Chapter 2 Literature Review (dense clean prose)
+    # Page 4–5: Chapter 2 Literature Review (~750 words across 2 pages)
     add_page(
         running_hdr,
         [
             ("CHAPTER TWO: LITERATURE REVIEW", 16, 72, 10),
-            (_generate_academic_prose(f"{topic} literature", 26), 11, 72, 12),
+            (_generate_academic_prose(f"{topic} theoretical literature", 14), 10.5, 72, 10),
+        ],
+    )
+    add_page(
+        running_hdr,
+        [
+            (_generate_academic_prose(f"{topic} empirical scholarship", 16), 10.5, 72, 10),
         ],
     )
 
-    # Page 5: Chapter 3 Research Methodology (clean prose + questionnaire trap)
+    # Page 6–7: Chapter 3 Research Methodology (~750 words + questionnaire trap)
     add_page(
         running_hdr,
         [
             ("CHAPTER THREE: RESEARCH METHODOLOGY", 16, 72, 10),
-            (_generate_academic_prose(f"{topic} methodology", 26), 11, 72, 12),
+            (_generate_academic_prose(f"{topic} research design", 14), 10.5, 72, 10),
             ("Q1. Please tick where appropriate: [ ] Strongly Agree [ ] Agree [ ] Neutral [ ] Strongly Disagree", 10, 72, 8),
         ],
     )
+    add_page(
+        running_hdr,
+        [
+            (_generate_academic_prose(f"{topic} sampling methodology", 16), 10.5, 72, 10),
+        ],
+    )
 
-    # Page 6: Chapter 4 Results and Discussion
+    # Page 8–9: Chapter 4 Discussion (~750 words across 2 pages)
     add_page(
         running_hdr,
         [
             ("CHAPTER FOUR: DISCUSSION", 16, 72, 10),
-            (_generate_academic_prose(f"{topic} discussion", 26), 11, 72, 12),
+            (_generate_academic_prose(f"{topic} analytical discussion", 15), 10.5, 72, 10),
+        ],
+    )
+    add_page(
+        running_hdr,
+        [
+            (_generate_academic_prose(f"{topic} comparative findings", 16), 10.5, 72, 10),
         ],
     )
 
-    # Page 7: Chapter 5 Conclusions
+    # Page 10: Chapter 5 Conclusions
     add_page(
         running_hdr,
         [
             ("CHAPTER FIVE: CONCLUSIONS", 16, 72, 10),
-            (_generate_academic_prose(f"{topic} conclusions", 14), 11, 72, 12),
+            (_generate_academic_prose(f"{topic} conclusions", 14), 10.5, 72, 10),
         ],
     )
 
-    # Page 8: References & Appendix
+    # Page 11: References & Appendix
     add_page(
         running_hdr,
         [
@@ -207,7 +254,7 @@ def _create_controlled_academic_docx(path: Path, topic: str = "computational sty
 def test_pdf_and_docx_parsing_segmentation_and_content_exclusion(tmp_path: Path):
     pdf_path = _create_controlled_academic_pdf(tmp_path / "controlled_thesis.pdf")
     parsed_pdf = parse_academic_document(pdf_path, detected_format="pdf")
-    assert parsed_pdf.page_count == 8
+    assert parsed_pdf.page_count == 11
     assert len(parsed_pdf.blocks) > 10
 
     sections = segment_academic_document(parsed_pdf, include_abstract=False)
