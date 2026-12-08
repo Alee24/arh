@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
+from backend.app.core.security import sanitize_path_segment
 from backend.app.models.models import (
     AcademicSubmission,
     DocumentFile,
@@ -41,7 +42,7 @@ from backend.app.services.excerpt_engine import (
     TOKENIZATION_RULE_DOC,
     extract_academic_excerpts,
 )
-from backend.app.services.file_organizer import build_organized_filepath, sanitize_component
+from backend.app.services.file_organizer import build_organized_filepath
 from backend.app.services.file_validator import validate_downloaded_file
 from backend.app.services.quality_dedup_service import (
     DEFAULT_QUALITY_THRESHOLDS,
@@ -854,7 +855,7 @@ def export_excerpts_dataset_bundle(
 
     # Optional grouped exports
     if group_by_export:
-        grp_dir = hc_dir / f"grouped_by_{sanitize_component(group_by_export)}"
+        grp_dir = hc_dir / f"grouped_by_{sanitize_path_segment(group_by_export)}"
         groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         col_map = {
             "institution": "institution",
@@ -869,7 +870,7 @@ def export_excerpts_dataset_bundle(
             val = str(r.get(key_col) or "unknown")
             if group_by_export == "year" and len(val) >= 4:
                 val = val[:4]
-            groups[sanitize_component(val) or "unknown"].append(r)
+            groups[sanitize_path_segment(val) or "unknown"].append(r)
         for gname, grows in groups.items():
             gp = grp_dir / f"{gname}.csv"
             _write_csv_utf8(gp, EXCERPT_CSV_COLUMNS, grows)
@@ -923,12 +924,12 @@ def export_excerpts_dataset_bundle(
             if not src.is_file():
                 continue
             repo = ex.repository or (sub.repository if sub else None)
-            inst_name = sanitize_component(repo.institution.name if repo and repo.institution else (repo.name if repo else "Institution"))
+            inst_name = sanitize_path_segment(repo.institution.name if repo and repo.institution else (repo.name if repo else "Institution"))
             dates_map = get_submission_dates_map(sub) if sub else {}
             pub = dates_map.get("publication")
             year_dir = str(pub.year) if pub and pub.year else "Unknown_Year"
             date_prefix = pub.normalized_iso if pub and pub.normalized_iso else "Undated"
-            title_slug = sanitize_component(sub.title if sub else src.stem, max_len=90)
+            title_slug = sanitize_path_segment(sub.title if sub else src.stem, max_len=90)
             dest = orig_root / inst_name / year_dir / f"{date_prefix}_{title_slug}{src.suffix}"
             dest.parent.mkdir(parents=True, exist_ok=True)
             if not dest.exists():
