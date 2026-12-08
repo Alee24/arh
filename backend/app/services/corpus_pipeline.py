@@ -1030,11 +1030,23 @@ def export_excerpts_dataset_bundle(
                 base_row = serialize_excerpt_to_csv_row(rep_ex, anonymize=anonymize, dataset_version_override=dataset_version)
                 df_obj = rep_ex.document_file
 
-                # Blend cached spaCy POS ratios & mean dependency distance weighted by excerpt word count
+                # Blend cached spaCy POS ratios & dependency/parse-tree metrics weighted by excerpt word count
+                pos_keys = (
+                    "noun", "propn", "verb", "aux", "adj", "adv", "pron", "adp",
+                    "det", "cconj", "sconj", "num", "pos_entropy", "pos_bigram_entropy",
+                )
+                syn_avg_keys = (
+                    "mean_dependency_distance", "dependency_distance_std",
+                    "mean_parse_tree_depth", "relative_clause_per_sentence",
+                    "adv_clause_per_sentence", "prep_phrase_per_sentence",
+                    "passive_voice_ratio", "noun_chunk_avg_length", "left_branching_ratio",
+                )
                 total_w = 0.0
-                weighted_pos: Dict[str, float] = {k: 0.0 for k in ("noun", "verb", "adj", "adv", "pron", "adp")}
-                dep_num = 0.0
-                dep_den = 0.0
+                weighted_pos: Dict[str, float] = {k: 0.0 for k in pos_keys}
+                syn_num: Dict[str, float] = {k: 0.0 for k in syn_avg_keys}
+                syn_den: Dict[str, float] = {k: 0.0 for k in syn_avg_keys}
+                max_dd = 0
+                max_td = 0
                 for e in doc_exs:
                     ef = e.linguistic_features if isinstance(e.linguistic_features, dict) else {}
                     w = float(e.actual_word_count or ef.get("word_count") or 0)
@@ -1043,20 +1055,29 @@ def export_excerpts_dataset_bundle(
                     epos = ef.get("pos_ratios")
                     if isinstance(epos, dict):
                         total_w += w
-                        for pk in weighted_pos:
-                            weighted_pos[pk] += w * float(epos.get(pk, 0.0))
-                    mdd = (ef.get("syntactic_complexity") or {}).get("mean_dependency_distance")
-                    if mdd is not None:
-                        dep_num += w * float(mdd)
-                        dep_den += w
+                        for pk in pos_keys:
+                            weighted_pos[pk] += w * float(epos.get(pk, 0.0) or 0.0)
+                    esyn = ef.get("syntactic_complexity") or {}
+                    for sk in syn_avg_keys:
+                        val = esyn.get(sk)
+                        if val is not None and val != "":
+                            syn_num[sk] += w * float(val)
+                            syn_den[sk] += w
+                    max_dd = max(max_dd, int(esyn.get("max_dependency_distance") or 0))
+                    max_td = max(max_td, int(esyn.get("max_parse_tree_depth") or 0))
                 if total_w > 0:
                     doc_feats["pos_ratios"] = {pk: round(val / total_w, 4) for pk, val in weighted_pos.items()}
                     doc_feats["lexical_density"] = round(
                         (weighted_pos["noun"] + weighted_pos["verb"] + weighted_pos["adj"] + weighted_pos["adv"]) / total_w,
                         4,
                     )
-                if dep_den > 0:
-                    doc_feats["syntactic_complexity"]["mean_dependency_distance"] = round(dep_num / dep_den, 4)
+                for sk in syn_avg_keys:
+                    if syn_den[sk] > 0:
+                        doc_feats["syntactic_complexity"][sk] = round(syn_num[sk] / syn_den[sk], 4)
+                if max_dd > 0:
+                    doc_feats["syntactic_complexity"]["max_dependency_distance"] = max_dd
+                if max_td > 0:
+                    doc_feats["syntactic_complexity"]["max_parse_tree_depth"] = max_td
 
                 ex_ai_scores = [
                     float(((e.linguistic_features or {}).get("ai_predictability") or {}).get("ai_predictability_score", 0.0))

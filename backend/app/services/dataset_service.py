@@ -4,12 +4,58 @@ import csv
 import hashlib
 import json
 import logging
+import os
 import random
 import re
+import uuid
+import zipfile
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+ALREADY_COMPRESSED_EXTS = {".pdf", ".parquet", ".zip", ".gz", ".bz2", ".xz", ".png", ".jpg", ".jpeg", ".webp", ".docx"}
+BUNDLE_ZIP_NAME = "_dataset_bundle.zip"
+
+
+def ensure_dataset_bundle_zip(export_root: Path, *, force_rebuild: bool = False) -> Path:
+    """Build (or return cached) dataset ZIP archive on disk so downloads stream directly
+    via FileResponse with zero RAM buffering and sub-second start latency."""
+    export_root = export_root.resolve()
+    zip_path = export_root / BUNDLE_ZIP_NAME
+    if not force_rebuild and zip_path.is_file() and zip_path.stat().st_size > 22:
+        # Check if core manifest/dataset file is newer than cached zip
+        zip_mtime = zip_path.stat().st_mtime
+        newest_src = 0.0
+        for probe in (
+            export_root / "manifest.json",
+            export_root / "human_candidates" / "combined_dataset.csv",
+            export_root / "research_dataset" / "exports" / "dataset_manifest.json",
+        ):
+            if probe.is_file():
+                newest_src = max(newest_src, probe.stat().st_mtime)
+        if zip_mtime >= newest_src:
+            return zip_path
+
+    tmp_zip = export_root / f".bundle_tmp_{uuid.uuid4().hex[:10]}.zip"
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
+            for file_path in sorted(export_root.rglob("*")):
+                if not file_path.is_file():
+                    continue
+                if file_path.name == BUNDLE_ZIP_NAME or file_path.name.startswith(".bundle_tmp_"):
+                    continue
+                arcname = file_path.relative_to(export_root).as_posix()
+                comp = zipfile.ZIP_STORED if file_path.suffix.lower() in ALREADY_COMPRESSED_EXTS else zipfile.ZIP_DEFLATED
+                zf.write(file_path, arcname=arcname, compress_type=comp)
+        os.replace(tmp_zip, zip_path)
+    finally:
+        if tmp_zip.exists():
+            try:
+                tmp_zip.unlink()
+            except OSError:
+                pass
+    return zip_path
 
 from sqlalchemy.orm import Session
 
@@ -29,6 +75,7 @@ from backend.app.services.corpus_pipeline import (
     export_excerpts_dataset_bundle,
     process_local_file_for_excerpts,
 )
+from backend.app.services.research_export_service import export_research_dataset_bundle
 from backend.app.services.date_service import check_historical_cutoff, evaluate_date_filter
 from backend.app.services.discovery_service import get_submission_dates_map
 
@@ -950,6 +997,28 @@ Documents with an unambiguous publication or repository deposit date strictly pr
                 group_by_export=text_cfg.get("group_by_export"),
                 random_seed=random_seed,
             )
+
+            # Also include pure-prose .txt files + detector_testing_dataset.csv inside export_dir/research_dataset/
+            try:
+                export_research_dataset_bundle(
+                    db,
+                    export_root=export_dir,
+                    dataset_name=ds.name,
+                    dataset_version=ds.version,
+                    excerpts=accepted_excerpts,
+                    rejected_excerpts=rejected_excerpts,
+                    extraction_errors=extraction_errors_list,
+                    processing_config=text_cfg,
+                    filename_style=str(text_cfg.get("filename_style", "doc_id")),
+                    retain_original_documents=False,
+                    historical_cutoff_date=cutoff_date,
+                    include_linguistic_features=False,
+                )
+            except Exception as rd_exc:
+                logger.warning("research_dataset sub-bundle skipped for dataset %s: %s", dataset_id, rd_exc)
+
+            # Pre-build cached ZIP bundle on disk so ZIP download starts instantaneously via FileResponse
+            ensure_dataset_bundle_zip(export_dir, force_rebuild=True)
 
             ds_row = db.get(ResearchDataset, dataset_id)
             if ds_row:

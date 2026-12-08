@@ -2,8 +2,11 @@ import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   ExternalLink,
@@ -12,6 +15,7 @@ import {
   FileText,
   FolderArchive,
   History,
+  List,
   Loader2,
   RefreshCw,
   RotateCcw,
@@ -24,6 +28,10 @@ import {
 } from 'lucide-react';
 import { apiDownloadBlob, apiRequest } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
+import {
+  FeatureDimensionDef,
+  StylometricFeatureModal,
+} from '../components/StylometricFeatureModal';
 import type { ExtractedExcerptRow, Repository } from '../types';
 
 const WORD_LENGTH_OPTIONS = [100, 250, 500, 1000];
@@ -40,6 +48,20 @@ const SECTION_OPTIONS = [
 ];
 
 export const ExcerptReviewPage: React.FC = () => {
+  const [viewMode, setViewMode] = useState<'by_document' | 'table'>('by_document');
+  const [docGroups, setDocGroups] = useState<any[]>([]);
+  const [docTotal, setDocTotal] = useState(0);
+  const [docPage, setDocPage] = useState(1);
+  const [docTotalPages, setDocTotalPages] = useState(1);
+  const [expandedDocs, setExpandedDocs] = useState<Set<number>>(new Set());
+  const [featureDims, setFeatureDims] = useState<FeatureDimensionDef[]>([]);
+  const [featureModalItem, setFeatureModalItem] = useState<{
+    excerpt: any;
+    title?: string;
+    institution?: string;
+    submissionUrl?: string | null;
+  } | null>(null);
+
   const [items, setItems] = useState<ExtractedExcerptRow[]>([]);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [total, setTotal] = useState(0);
@@ -85,7 +107,53 @@ export const ExcerptReviewPage: React.FC = () => {
 
   useEffect(() => {
     apiRequest<Repository[]>('/api/repositories').then(setRepos).catch(() => {});
+    apiRequest<{ dimensions: FeatureDimensionDef[] }>('/api/excerpts/feature-catalog')
+      .then((res) => setFeatureDims(res.dimensions || []))
+      .catch(() => {});
   }, []);
+
+  const loadDocumentGroups = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({
+        page: String(docPage),
+        page_size: '20',
+        validation_status: valFilter || 'accepted',
+      });
+      if (search.trim()) qs.set('search', search.trim());
+      if (repoFilter) qs.set('repository_id', repoFilter);
+      if (lengthFilter) qs.set('target_word_count', lengthFilter);
+      const res = await apiRequest<any>(`/api/excerpts/by-document?${qs.toString()}`);
+      setDocGroups(res.items || []);
+      setDocTotal(res.total_documents || 0);
+      setDocTotalPages(res.total_pages || 1);
+      if (res.items && res.items.length > 0 && expandedDocs.size === 0) {
+        setExpandedDocs(new Set(res.items.slice(0, 2).map((d: any) => d.document_file_id)));
+      }
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const openFeaturesModal = async (excerptId: number, fallbackTitle?: string, fallbackInst?: string, fallbackUrl?: string | null) => {
+    try {
+      const detail = await apiRequest<any>(`/api/excerpts/${excerptId}`);
+      if (detail.feature_dimensions && detail.feature_dimensions.length > 0) {
+        setFeatureDims(detail.feature_dimensions);
+      }
+      setFeatureModalItem({
+        excerpt: detail,
+        title: detail.document_title || fallbackTitle,
+        institution: detail.institution || fallbackInst,
+        submissionUrl: detail.submission_url || fallbackUrl,
+      });
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
 
   const loadExcerpts = async () => {
     setLoading(true);
@@ -117,6 +185,12 @@ export const ExcerptReviewPage: React.FC = () => {
   useEffect(() => {
     loadExcerpts();
   }, [page, repoFilter, lengthFilter, sectionFilter, valFilter, verFilter, labelFilter, duplicatesOnly]);
+
+  useEffect(() => {
+    if (viewMode === 'by_document') {
+      loadDocumentGroups();
+    }
+  }, [viewMode, docPage, repoFilter, lengthFilter, valFilter]);
 
   const openDetail = async (id: number) => {
     setError(null);
@@ -372,10 +446,10 @@ export const ExcerptReviewPage: React.FC = () => {
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Excerpt Review Workspace
+            Document Excerpts &amp; Stylometric Features
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Inspect extracted academic prose excerpts (100 / 250 / 500 / 1,000 words), review quality metrics & contamination flags, approve or revise samples with audit history, and export ML-ready datasets.
+            View every excerpt created from each pre-AI academic document (100 / 250 / 500 / 1,000 words), inspect all 124 stylometric &amp; linguistic features, export pure text for AI detector testing, and import detector outputs.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -427,7 +501,7 @@ export const ExcerptReviewPage: React.FC = () => {
             <input type="file" accept=".csv,.jsonl,.json" onChange={handleImportDetectorResults} className="hidden" />
           </label>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('csv')} className="btn-secondary text-xs">
-            Stylometrics CSV (96 cols)
+            Stylometrics CSV (124+ features)
           </button>
           <button type="button" disabled={exporting || total === 0} onClick={() => handleExport('document_summary_csv')} className="btn-secondary text-xs">
             Per-File AI CSV
@@ -441,9 +515,35 @@ export const ExcerptReviewPage: React.FC = () => {
         </div>
       </div>
 
-      {/* TXT Archive Grouping & Anonymization Options Bar (Section 12 & 16) */}
+      {/* View Mode & TXT Archive Options Bar */}
       <div className="card flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
         <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-md border border-slate-200 p-0.5 dark:border-slate-700">
+            <button
+              type="button"
+              onClick={() => setViewMode('by_document')}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium ${
+                viewMode === 'by_document'
+                  ? 'bg-brand-600 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              Grouped by Document ({docTotal})
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium ${
+                viewMode === 'table'
+                  ? 'bg-brand-600 text-white'
+                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              <List className="h-3.5 w-3.5" />
+              All Excerpts Table ({total})
+            </button>
+          </div>
           <span className="font-semibold text-slate-700 dark:text-slate-300">
             {selectedIds.size > 0 ? `${selectedIds.size} excerpt(s) selected for export` : 'Exporting all filtered excerpts'}
           </span>
@@ -496,7 +596,9 @@ export const ExcerptReviewPage: React.FC = () => {
         onSubmit={(e) => {
           e.preventDefault();
           setPage(1);
+          setDocPage(1);
           loadExcerpts();
+          if (viewMode === 'by_document') loadDocumentGroups();
         }}
         className="card p-4 space-y-3"
       >
@@ -572,7 +674,175 @@ export const ExcerptReviewPage: React.FC = () => {
         </div>
       </form>
 
-      {/* Excerpts Table */}
+      {/* Grouped by Document View (Default — shows all excerpts created per source document) */}
+      {viewMode === 'by_document' ? (
+        <div className="space-y-3">
+          {loading ? (
+            <div className="card flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Loading documents and their extracted excerpts...
+            </div>
+          ) : docGroups.length === 0 ? (
+            <div className="card px-6 py-12 text-center text-xs text-slate-400">
+              No extracted excerpts found yet. Launch a harvest or click &quot;Extract From Downloaded Docs&quot; above.
+            </div>
+          ) : (
+            docGroups.map((doc: any) => {
+              const isOpen = expandedDocs.has(doc.document_file_id);
+              const sum = doc.doc_stylo_summary || {};
+              return (
+                <div key={doc.document_file_id} className="card overflow-hidden">
+                  <div
+                    onClick={() =>
+                      setExpandedDocs((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(doc.document_file_id)) next.delete(doc.document_file_id);
+                        else next.add(doc.document_file_id);
+                        return next;
+                      })
+                    }
+                    className="flex cursor-pointer flex-wrap items-center justify-between gap-3 bg-slate-50/80 px-4 py-3 hover:bg-slate-100/80 dark:bg-slate-900/70 dark:hover:bg-slate-800/70"
+                  >
+                    <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                      {isOpen ? (
+                        <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                      ) : (
+                        <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-[11px] font-semibold text-brand-600 dark:text-brand-400">
+                            {doc.document_code}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                            {doc.title}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+                          <span>{doc.institution || 'Repository Document'}</span>
+                          {doc.publication_date && <span>· {doc.publication_date}</span>}
+                          <span>· {doc.excerpt_count} excerpts:</span>
+                          <span className="inline-flex gap-1">
+                            {(doc.word_lengths || []).map((wl: number) => (
+                              <span
+                                key={wl}
+                                className="rounded bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-700 ring-1 ring-slate-200 dark:bg-slate-800 dark:text-brand-300 dark:ring-slate-700"
+                              >
+                                {wl}w
+                              </span>
+                            ))}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                      <span>MTLD: <b>{sum.mtld ?? '—'}</b></span>
+                      <span>Burst CV: <b>{sum.burstiness_cv ?? '—'}</b></span>
+                      <span>Formality: <b>{sum.heylighen_formality_f ?? '—'}</b></span>
+                      <span>Passive: <b>{sum.passive_voice_pct != null ? `${sum.passive_voice_pct}%` : '—'}</b></span>
+                      <span>Entropy: <b>{sum.shannon_token_entropy ?? '—'}</b></span>
+                    </div>
+                  </div>
+                  {isOpen && (
+                    <div className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {(doc.excerpts || []).map((ex: any) => (
+                        <div key={ex.id} className="p-4 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <input
+                                type="checkbox"
+                                checked={selectedIds.has(ex.id)}
+                                onChange={() => toggleSelectRow(ex.id)}
+                                className="rounded border-slate-300 text-brand-600"
+                              />
+                              <span className="rounded bg-brand-50 px-2 py-0.5 font-mono text-[11px] font-bold text-brand-700 dark:bg-brand-950/60 dark:text-brand-300">
+                                {ex.target_word_count}w ({ex.actual_word_count})
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500">{ex.sample_id}</span>
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] capitalize text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                {(ex.section_name || 'body').replace(/_/g, ' ')}
+                              </span>
+                              {ex.start_page != null && (
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  p.{ex.start_page}–{ex.end_page ?? ex.start_page}
+                                </span>
+                              )}
+                              <span className="font-mono text-[10px] text-slate-500">
+                                MTLD {ex.stylo_mtld ?? '—'} · Burst {ex.ling_burstiness_cv ?? '—'} · Formality {ex.stylo_heylighen_formality_f ?? '—'}
+                              </span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => openFeaturesModal(ex.id, doc.title, doc.institution, doc.submission_url)}
+                                className="btn-primary px-2.5 py-1 text-[11px]"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                Inspect All 124 Features
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyExcerpt(ex)}
+                                className="btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                {copiedId === ex.id ? <Check className="h-3 w-3 text-emerald-600" /> : <Copy className="h-3 w-3" />}
+                                {copiedId === ex.id ? 'Copied' : 'Copy'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDownloadSingleTxt(ex)}
+                                className="btn-secondary px-2 py-1 text-[11px]"
+                              >
+                                <FileDown className="h-3 w-3" />
+                                .txt
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openDetail(ex.id)}
+                                className="btn-secondary px-2 py-1 text-[11px]"
+                                title="Re-extract or inspect revision history"
+                              >
+                                <FileSearch className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                          <p className="line-clamp-3 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                            {ex.excerpt_text}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+          <div className="card flex items-center justify-between px-4 py-3 text-xs">
+            <span className="text-slate-500">
+              Document Page {docPage} of {docTotalPages} ({docTotal} source documents)
+            </span>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={docPage <= 1}
+                onClick={() => setDocPage((p) => Math.max(1, p - 1))}
+                className="btn-secondary py-1 text-xs"
+              >
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={docPage >= docTotalPages}
+                onClick={() => setDocPage((p) => Math.min(docTotalPages, p + 1))}
+                className="btn-secondary py-1 text-xs"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+      /* Excerpts Table */
       <div className="card overflow-hidden">
         <div className="overflow-x-auto">
           <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
@@ -591,9 +861,9 @@ export const ExcerptReviewPage: React.FC = () => {
                 <th className="px-4 py-3">Excerpt Preview</th>
                 <th className="px-4 py-3">Section & Pages</th>
                 <th className="px-4 py-3">Words</th>
-                <th className="px-4 py-3">Quality & AI Score</th>
-                <th className="px-4 py-3">Authorship</th>
-                <th className="px-4 py-3">Review</th>
+                <th className="px-4 py-3">Quality & Pred</th>
+                <th className="px-4 py-3">Corpus Provenance</th>
+                <th className="px-4 py-3">Stylometrics</th>
                 <th className="px-4 py-3 text-right">Actions</th>
               </tr>
             </thead>
@@ -678,11 +948,21 @@ export const ExcerptReviewPage: React.FC = () => {
                         <div className="mt-1 font-mono text-[10px] uppercase text-slate-400">split: {ex.dataset_split}</div>
                       )}
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3">
-                      <StatusBadge status={ex.verification_status} />
+                    <td className="whitespace-nowrap px-4 py-3 font-mono text-[10px] text-slate-600 dark:text-slate-300">
+                      <div>MTLD: {(ex as any).stylo_mtld ?? '—'} · F: {(ex as any).stylo_heylighen_formality_f ?? '—'}</div>
+                      <div>Burst: {(ex as any).ling_burstiness_cv ?? '—'} · H: {(ex as any).ai_shannon_token_entropy ?? '—'}</div>
                     </td>
                     <td className="whitespace-nowrap px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => openFeaturesModal(ex.id, ex.document_title, ex.institution, ex.submission_url)}
+                          className="rounded bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700 hover:bg-brand-100 dark:bg-brand-950/60 dark:text-brand-300"
+                          title="Inspect all 124 stylometric & linguistic features"
+                        >
+                          <Sparkles className="inline h-3 w-3 mr-1" />
+                          124 Features
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleCopyExcerpt(ex)}
@@ -722,25 +1002,9 @@ export const ExcerptReviewPage: React.FC = () => {
                         )}
                         <button
                           type="button"
-                          onClick={() => handleReviewAction(ex.id, 'approved')}
-                          className="rounded p-1.5 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950"
-                          title="Approve excerpt"
-                        >
-                          <Check className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleReviewAction(ex.id, 'rejected')}
-                          className="rounded p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-950"
-                          title="Reject excerpt"
-                        >
-                          <XCircle className="h-4 w-4" />
-                        </button>
-                        <button
-                          type="button"
                           onClick={() => openDetail(ex.id)}
                           className="rounded p-1.5 text-brand-600 hover:bg-brand-50 dark:text-brand-400 dark:hover:bg-brand-950"
-                          title="Inspect, edit, re-extract, or view details"
+                          title="Re-extract or inspect revision history"
                         >
                           <FileSearch className="h-4 w-4" />
                         </button>
@@ -765,6 +1029,19 @@ export const ExcerptReviewPage: React.FC = () => {
           </div>
         </div>
       </div>
+      )}
+
+      {/* 124-Feature Stylometric Inspector Modal */}
+      {featureModalItem && (
+        <StylometricFeatureModal
+          excerpt={featureModalItem.excerpt}
+          dimensions={featureDims}
+          title={featureModalItem.title}
+          institution={featureModalItem.institution}
+          submissionUrl={featureModalItem.submissionUrl}
+          onClose={() => setFeatureModalItem(null)}
+        />
+      )}
 
       {/* Rich Excerpt Review & Stylometrics Modal */}
       {active && (

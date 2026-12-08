@@ -148,6 +148,8 @@ export interface ResearchDataset {
   total_excerpts?: number;
   total_words?: number;
   export_dir?: string | null;
+  has_zip_bundle?: boolean;
+  zip_size_bytes?: number;
   has_manifest: boolean;
   has_methodology: boolean;
   created_at: string;

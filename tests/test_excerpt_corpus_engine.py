@@ -849,3 +849,71 @@ def test_section_9_10_11_12_txt_storage_research_tree_detector_export_import_and
             assert all(n.endswith(".txt") and "Hydrological" not in n for n in names)
     finally:
         db.close()
+
+
+def test_v3_124_stylometric_features_false_positive_cohens_d_and_cached_dataset_zip(tmp_path: Path):
+    from backend.app.services.dataset_service import BUNDLE_ZIP_NAME, ensure_dataset_bundle_zip
+    from backend.app.services.stylometrics_service import (
+        FEATURE_DIMENSIONS,
+        FEATURE_SCHEMA_VERSION,
+        STYLOMETRIC_AI_CSV_COLUMNS,
+        compute_false_positive_feature_comparison,
+        flatten_stylometric_and_ai_columns,
+    )
+
+    assert FEATURE_SCHEMA_VERSION == "3.0"
+    assert len(STYLOMETRIC_AI_CSV_COLUMNS) >= 120
+    assert len(FEATURE_DIMENSIONS) == 9
+
+    formal_text = (
+        "Furthermore, the implementation of institutional governance frameworks was examined across provincial universities. "
+        "Consequently, the administration of financial resources was determined to be significantly associated with sustainability outcomes. "
+        "Moreover, the evaluation of methodological consistency indicates that formalization and standardization were established across cohorts. "
+        "Therefore, these findings demonstrate that structured institutional intervention plays a crucial role in long-term archival preservation."
+    )
+    varied_text = (
+        "Wait—why did our field interviews diverge so sharply? In 2016, we visited twelve small rural stations across Kisumu and Eldoret! "
+        "Most librarians didn't follow the central manual; instead, they improvised handwritten ledgers, patched leaking roofs, and shared USB drives with students. "
+        "I observed this firsthand during rainy-season audits. Short notes, quirky abbreviations, and candid margin comments appeared everywhere."
+    )
+
+    f_formal = flatten_stylometric_and_ai_columns(extract_linguistic_features(formal_text))
+    f_varied = flatten_stylometric_and_ai_columns(extract_linguistic_features(varied_text))
+
+    for col in STYLOMETRIC_AI_CSV_COLUMNS:
+        assert col in f_formal and f_formal[col] != ""
+        assert col in f_varied and f_varied[col] != ""
+
+    assert f_formal["stylo_heylighen_formality_f"] > f_varied["stylo_heylighen_formality_f"]
+    assert f_formal["stylo_nominalization_ratio"] > f_varied["stylo_nominalization_ratio"]
+    assert f_formal["stylo_first_person_pronoun_per_1k"] < f_varied["stylo_first_person_pronoun_per_1k"]
+    assert f_formal["ling_additive_transition_per_1k"] > f_varied["ling_additive_transition_per_1k"]
+
+    # Verify Cohen's d false-positive feature comparison ranks separating features cleanly
+    rows = [
+        {"is_false_positive": True, **f_formal},
+        {"is_false_positive": True, **{**f_formal, "stylo_heylighen_formality_f": f_formal["stylo_heylighen_formality_f"] + 0.5}},
+        {"is_false_positive": False, **f_varied},
+        {"is_false_positive": False, **{**f_varied, "stylo_heylighen_formality_f": f_varied["stylo_heylighen_formality_f"] - 0.5}},
+    ]
+    comp = compute_false_positive_feature_comparison(rows, group_key="is_false_positive")
+    assert len(comp) > 20
+    assert comp[0]["abs_cohens_d"] >= comp[-1]["abs_cohens_d"]
+    assert any(r["feature"] == "stylo_heylighen_formality_f" and r["cohens_d"] > 0 for r in comp)
+
+    # Verify cached dataset ZIP archive builder
+    exp_dir = tmp_path / "ds_export"
+    (exp_dir / "human_candidates").mkdir(parents=True)
+    (exp_dir / "human_candidates" / "combined_dataset.csv").write_text("sample_id,text\nARH-1,Hello world\n", encoding="utf-8")
+    (exp_dir / "manifest.json").write_text('{"dataset_name": "test"}', encoding="utf-8")
+
+    z1 = ensure_dataset_bundle_zip(exp_dir)
+    assert z1.name == BUNDLE_ZIP_NAME and z1.is_file()
+    mtime1 = z1.stat().st_mtime
+    z2 = ensure_dataset_bundle_zip(exp_dir)
+    assert z2.stat().st_mtime == mtime1  # Cached reuse without re-zipping!
+    with zipfile.ZipFile(z1) as zf:
+        names = set(zf.namelist())
+        assert "manifest.json" in names
+        assert "human_candidates/combined_dataset.csv" in names
+        assert BUNDLE_ZIP_NAME not in names

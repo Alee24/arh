@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import defaultdict
 import json
 import os
 import shutil
+import statistics
 import tempfile
 import uuid
 import zipfile
@@ -68,8 +70,11 @@ from backend.app.services.research_export_service import (
     serialize_excerpt_research_row,
 )
 from backend.app.services.stylometrics_service import (
+    FEATURE_DIMENSIONS,
+    STYLOMETRIC_AI_CSV_COLUMNS,
     extract_linguistic_features,
     extract_linguistic_features_batch,
+    flatten_stylometric_and_ai_columns,
     is_current_feature_schema,
 )
 
@@ -137,13 +142,20 @@ def _serialize_excerpt(ex: ExtractedExcerpt, *, include_detail: bool = False) ->
         "ai_predictability_pct": ai_info.get("ai_predictability_pct"),
         "ai_predictability_band": ai_info.get("ai_predictability_band"),
         "stylo_mattr": feats.get("mattr"),
+        "stylo_mtld": feats.get("mtld"),
+        "stylo_heylighen_formality_f": (feats.get("register_formality") or {}).get("heylighen_formality_f"),
+        "ling_passive_voice_ratio": (feats.get("syntactic_complexity") or {}).get("passive_voice_ratio"),
         "ling_burstiness_index": burst_info.get("burstiness_index"),
+        "ling_burstiness_cv": burst_info.get("coefficient_of_variation"),
         "ling_flesch_reading_ease": read_info.get("flesch_reading_ease"),
+        "ai_shannon_token_entropy": ai_info.get("shannon_token_entropy"),
         "detector_results": det_res,
     }
     if include_detail:
         payload["quality_metrics"] = ex.quality_metrics or {}
         payload["linguistic_features"] = ex.linguistic_features
+        payload["flat_features"] = flatten_stylometric_and_ai_columns(ex.linguistic_features)
+        payload["feature_dimensions"] = FEATURE_DIMENSIONS
         payload["revisions"] = [
             {
                 "id": rev.id,
@@ -377,6 +389,104 @@ def list_excerpts(
         "page_size": page_size,
         "total_pages": max((total + page_size - 1) // page_size, 1),
         "items": [_serialize_excerpt(e) for e in items],
+    }
+
+
+@router.get("/feature-catalog")
+def get_stylometric_feature_catalog(
+    _user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """Return the full catalog of stylometric, linguistic & information-theoretic features."""
+    return {
+        "total_features": len(STYLOMETRIC_AI_CSV_COLUMNS),
+        "columns": STYLOMETRIC_AI_CSV_COLUMNS,
+        "dimensions": FEATURE_DIMENSIONS,
+    }
+
+
+@router.get("/by-document")
+def list_excerpts_by_document(
+    search: Optional[str] = None,
+    repository_id: Optional[int] = None,
+    target_word_count: Optional[int] = None,
+    validation_status: Optional[str] = "accepted",
+    page: int = 1,
+    page_size: int = 20,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return excerpts grouped by their source academic document, with all created word lengths
+    (100w, 250w, 500w, 1000w), stylometric summaries, and any imported external AI detector scores."""
+    q = db.query(ExtractedExcerpt).join(AcademicSubmission, AcademicSubmission.id == ExtractedExcerpt.submission_id)
+    if validation_status:
+        q = q.filter(ExtractedExcerpt.validation_status == validation_status)
+    if repository_id:
+        q = q.filter(ExtractedExcerpt.repository_id == repository_id)
+    if target_word_count:
+        q = q.filter(ExtractedExcerpt.target_word_count == target_word_count)
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        q = q.filter(
+            or_(
+                AcademicSubmission.title.ilike(term),
+                ExtractedExcerpt.sample_id.ilike(term),
+                ExtractedExcerpt.section_name.ilike(term),
+                ExtractedExcerpt.excerpt_text.ilike(term),
+            )
+        )
+
+    all_rows = q.order_by(ExtractedExcerpt.document_file_id.desc(), ExtractedExcerpt.target_word_count.asc()).all()
+    by_doc: Dict[int, List[ExtractedExcerpt]] = defaultdict(list)
+    for ex in all_rows:
+        by_doc[ex.document_file_id].append(ex)
+
+    docs_out: List[Dict[str, Any]] = []
+    for doc_id, doc_exs in by_doc.items():
+        rep = doc_exs[0]
+        serialized = [_serialize_excerpt(e, include_detail=False) for e in doc_exs]
+        mtld_vals = [float(x["stylo_mtld"]) for x in serialized if isinstance(x.get("stylo_mtld"), (int, float))]
+        burst_vals = [float(x["ling_burstiness_cv"]) for x in serialized if isinstance(x.get("ling_burstiness_cv"), (int, float))]
+        form_vals = [float(x["stylo_heylighen_formality_f"]) for x in serialized if isinstance(x.get("stylo_heylighen_formality_f"), (int, float))]
+        pass_vals = [float(x["ling_passive_voice_ratio"]) for x in serialized if isinstance(x.get("ling_passive_voice_ratio"), (int, float))]
+        ent_vals = [float(x["ai_shannon_token_entropy"]) for x in serialized if isinstance(x.get("ai_shannon_token_entropy"), (int, float))]
+        pred_vals = [float(x["ai_predictability_pct"]) for x in serialized if isinstance(x.get("ai_predictability_pct"), (int, float))]
+
+        docs_out.append(
+            {
+                "document_file_id": doc_id,
+                "document_code": format_document_code(doc_id),
+                "title": serialized[0].get("document_title") or f"Document #{doc_id}",
+                "institution": serialized[0].get("institution") or "",
+                "academic_discipline": serialized[0].get("academic_discipline") or "",
+                "publication_date": serialized[0].get("publication_date") or "",
+                "submission_url": serialized[0].get("submission_url") or "",
+                "has_original_file": serialized[0].get("has_original_file", False),
+                "word_lengths": sorted({int(e.target_word_count) for e in doc_exs}),
+                "excerpt_count": len(serialized),
+                "doc_stylo_summary": {
+                    "mtld": round(statistics.fmean(mtld_vals), 2) if mtld_vals else None,
+                    "burstiness_cv": round(statistics.fmean(burst_vals), 3) if burst_vals else None,
+                    "heylighen_formality_f": round(statistics.fmean(form_vals), 1) if form_vals else None,
+                    "passive_voice_pct": round(statistics.fmean(pass_vals) * 100.0, 1) if pass_vals else None,
+                    "shannon_token_entropy": round(statistics.fmean(ent_vals), 2) if ent_vals else None,
+                    "ai_predictability_pct": round(statistics.fmean(pred_vals), 1) if pred_vals else None,
+                },
+                "excerpts": serialized,
+            }
+        )
+
+    total_docs = len(docs_out)
+    page = max(1, page)
+    page_size = max(1, min(page_size, 100))
+    start = (page - 1) * page_size
+    return {
+        "total_documents": total_docs,
+        "total_excerpts": len(all_rows),
+        "feature_count": len(STYLOMETRIC_AI_CSV_COLUMNS),
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max((total_docs + page_size - 1) // page_size, 1),
+        "items": docs_out[start : start + page_size],
     }
 
 

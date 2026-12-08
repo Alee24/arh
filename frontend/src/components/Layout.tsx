@@ -32,7 +32,7 @@ const NAV_ITEMS = [
   { to: '/local', label: 'Local Processing', icon: FolderUp },
   { to: '/explorer', label: 'Repository Explorer', icon: FolderTree },
   { to: '/jobs', label: 'Extraction Jobs', icon: Activity },
-  { to: '/excerpts', label: 'Excerpt Review', icon: FileCheck2 },
+  { to: '/excerpts', label: 'Excerpts & Features', icon: FileCheck2 },
   { to: '/library', label: 'Document Library', icon: BookOpen },
   { to: '/datasets', label: 'Dataset Builder', icon: Database },
   { to: '/settings', label: 'Settings & Logs', icon: Settings },
