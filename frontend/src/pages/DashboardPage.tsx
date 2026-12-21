@@ -18,7 +18,7 @@ import {
   PlusCircle,
   RefreshCw,
 } from 'lucide-react';
-import { apiDownloadBlob, apiRequest, formatBytes, formatDuration } from '../lib/api';
+import { apiDownloadBlob, apiRequest, downloadDocumentsStream, formatBytes, formatDuration } from '../lib/api';
 import { SimpleBarChart } from '../components/SimpleBarChart';
 import { StatusBadge } from '../components/StatusBadge';
 import type { Repository } from '../types';
@@ -117,13 +117,10 @@ export const DashboardPage: React.FC = () => {
     setError(null);
     setDownloadingRepoId(repo.id);
     try {
-      await apiDownloadBlob('/api/documents/download-files', `repo_${repo.id}_documents.zip`, {
-        method: 'POST',
-        body: JSON.stringify({
-          download_all_matching: true,
-          repository_id: repo.id,
-          preserve_folders: true,
-        }),
+      await downloadDocumentsStream({
+        download_all_matching: true,
+        repository_id: repo.id,
+        preserve_folders: true,
       });
     } catch (err: any) {
       setError(err.message || 'Failed to download repository documents.');
@@ -137,13 +134,10 @@ export const DashboardPage: React.FC = () => {
     setDownloadingBulkZip(true);
     try {
       const ids = useAll ? null : Array.from(selectedRepoIds);
-      await apiDownloadBlob('/api/documents/download-files', 'all_repositories_documents.zip', {
-        method: 'POST',
-        body: JSON.stringify({
-          download_all_matching: true,
-          repository_ids: ids && ids.length > 0 ? ids : null,
-          preserve_folders: true,
-        }),
+      await downloadDocumentsStream({
+        download_all_matching: true,
+        repository_ids: ids && ids.length > 0 ? ids : null,
+        preserve_folders: true,
       });
     } catch (err: any) {
       setError(err.message || 'Failed to download files for selected repositories.');

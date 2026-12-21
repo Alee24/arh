@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FileDown,
   FolderArchive,
   Loader2,
   Pause,
@@ -16,10 +17,13 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { apiRequest, formatBytes } from '../lib/api';
+import {
+  apiRequest,
+  downloadSingleDocumentStream,
+  formatBytes,
+  triggerBrowserDownload,
+} from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
-
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 const DISCIPLINES = [
   'Computing & Engineering',
@@ -75,10 +79,13 @@ export const ThesisCampaignPage: React.FC = () => {
   const [reviewItems, setReviewItems] = useState<any[]>([]);
   const [loadingReview, setLoadingReview] = useState(false);
 
-  // Bundle export options
+  // Bundle & PDF document download options
   const [uploadWordCap, setUploadWordCap] = useState(6000);
   const [uploadBatchSize, setUploadBatchSize] = useState(25);
+  const [pdfScope, setPdfScope] = useState<'included' | 'all_downloaded'>('included');
   const [exportingBundleId, setExportingBundleId] = useState<number | null>(null);
+  const [downloadingPdfsId, setDownloadingPdfsId] = useState<number | 'ALL' | null>(null);
+  const [downloadingSingleDocId, setDownloadingSingleDocId] = useState<number | null>(null);
   const [retryingId, setRetryingId] = useState<number | null>(null);
 
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
@@ -223,10 +230,18 @@ export const ThesisCampaignPage: React.FC = () => {
     }
   };
 
-  const handleExportThesisBundle = async (camp: any) => {
+  const handleDownloadThesisBundle = async (camp: any, forceRebuild = false) => {
     setError(null);
     setExportingBundleId(camp.id);
     try {
+      if (!forceRebuild && camp.has_thesis_bundle) {
+        const cached = await apiRequest<any>(`/api/campaigns/${camp.id}/bundle-download-link`);
+        triggerBrowserDownload(cached.download_url, cached.filename);
+        setStatusBanner(
+          `Streaming cached MSc Thesis Bundle (${formatBytes(cached.bundle_zip_size_bytes)}) directly to your drive.`
+        );
+        return;
+      }
       const res = await apiRequest<any>(`/api/campaigns/${camp.id}/export-thesis-bundle`, {
         method: 'POST',
         body: JSON.stringify({
@@ -234,20 +249,66 @@ export const ThesisCampaignPage: React.FC = () => {
           upload_batch_size: uploadBatchSize,
         }),
       });
-      const a = document.createElement('a');
-      a.href = `${API_BASE}${res.download_url}`;
-      a.download = res.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      triggerBrowserDownload(res.download_url, res.filename);
       setStatusBanner(
-        `Exported & streaming MSc Thesis Bundle (${res.total_included} INCLUDED / ${res.total_discovered} total, ${formatBytes(res.bundle_zip_size_bytes)}).`
+        `Built & streaming MSc Thesis Bundle (${res.total_included} INCLUDED / ${res.total_discovered} total, ${formatBytes(res.bundle_zip_size_bytes)}) directly to your drive.`
       );
       await loadAll(false);
     } catch (err: any) {
       setError(`Thesis bundle export failed: ${err.message}`);
     } finally {
       setExportingBundleId(null);
+    }
+  };
+
+  const handleDownloadCampaignPdfs = async (camp: any) => {
+    setError(null);
+    setDownloadingPdfsId(camp.id);
+    try {
+      const res = await apiRequest<any>(`/api/campaigns/${camp.id}/download-documents-ticket`, {
+        method: 'POST',
+        body: JSON.stringify({ scope: pdfScope }),
+      });
+      triggerBrowserDownload(res.download_url, res.filename);
+      setStatusBanner(
+        `Streaming ${res.file_count.toLocaleString()} harvested PDF(s) (${formatBytes(res.estimated_zip_bytes)}) from "${camp.name}" directly to your drive — check your browser Downloads bar for live progress.`
+      );
+    } catch (err: any) {
+      setError(`Campaign document download failed: ${err.message}`);
+    } finally {
+      setDownloadingPdfsId(null);
+    }
+  };
+
+  const handleDownloadAllCampaignsPdfs = async () => {
+    setError(null);
+    setDownloadingPdfsId('ALL');
+    try {
+      const res = await apiRequest<any>('/api/campaigns/download-all-documents-ticket', {
+        method: 'POST',
+        body: JSON.stringify({ scope: pdfScope }),
+      });
+      triggerBrowserDownload(res.download_url, res.filename);
+      setStatusBanner(
+        `Streaming ${res.file_count.toLocaleString()} harvested campaign document(s) (${formatBytes(res.estimated_zip_bytes)}) directly to your drive via ZIP64 streaming.`
+      );
+    } catch (err: any) {
+      setError(`All-campaigns download failed: ${err.message}`);
+    } finally {
+      setDownloadingPdfsId(null);
+    }
+  };
+
+  const handleDownloadReviewPdf = async (docFileId: number) => {
+    setError(null);
+    setDownloadingSingleDocId(docFileId);
+    try {
+      const tok = await downloadSingleDocumentStream(docFileId);
+      setStatusBanner(`Streaming "${tok.filename}" (${formatBytes(tok.size_bytes)}) directly to your drive.`);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDownloadingSingleDocId(null);
     }
   };
 
@@ -297,6 +358,20 @@ export const ThesisCampaignPage: React.FC = () => {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={downloadingPdfsId === 'ALL' || campaigns.length === 0}
+            onClick={handleDownloadAllCampaignsPdfs}
+            className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs"
+            title="Stream all harvested original PDF documents across all campaigns straight to your drive (ZIP64, no size limit)"
+          >
+            {downloadingPdfsId === 'ALL' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            Download All Campaign Documents
+          </button>
           <button type="button" disabled={repairing} onClick={handleRepairCanonical} className="btn-secondary text-xs">
             {repairing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wrench className="h-3.5 w-3.5" />}
             Repair Canonical Institutions
@@ -537,6 +612,17 @@ export const ThesisCampaignPage: React.FC = () => {
           </h2>
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <label className="inline-flex items-center gap-1.5 text-slate-500">
+              <span>PDF Scope:</span>
+              <select
+                value={pdfScope}
+                onChange={(e) => setPdfScope(e.target.value as 'included' | 'all_downloaded')}
+                className="input-field py-0.5 text-xs"
+              >
+                <option value="included">Included Verified PDFs</option>
+                <option value="all_downloaded">All Downloaded Campaign PDFs</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-500">
               <span>Upload Word Cap:</span>
               <select value={uploadWordCap} onChange={(e) => setUploadWordCap(Number(e.target.value))} className="input-field py-0.5 text-xs">
                 <option value={6000}>6,000 words (sentence trim)</option>
@@ -575,6 +661,8 @@ export const ThesisCampaignPage: React.FC = () => {
                 campaigns.map((c) => {
                   const snap = c.progress_snapshot || {};
                   const admitted = snap.admitted_total ?? c.screening_funnel?.funnel_counts?.final_admitted_n ?? 0;
+                  const pdfCount = pdfScope === 'included' ? (c.included_pdf_count ?? 0) : (c.all_downloaded_pdf_count ?? 0);
+                  const pdfBytes = pdfScope === 'included' ? (c.included_pdf_bytes ?? 0) : (c.all_downloaded_pdf_bytes ?? 0);
                   return (
                     <tr
                       key={c.id}
@@ -587,6 +675,9 @@ export const ThesisCampaignPage: React.FC = () => {
                         <div className="font-semibold text-slate-900 dark:text-white">{c.name}</div>
                         <div className="text-[11px] text-slate-500">
                           {c.repository_ids?.length || 0} repos · min {c.min_body_words}w · qual &ge; {c.min_extraction_quality}
+                          {c.all_downloaded_pdf_count > 0 && (
+                            <> · {c.included_pdf_count} verified / {c.all_downloaded_pdf_count} total PDFs ({formatBytes(c.all_downloaded_pdf_bytes)})</>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3"><StatusBadge status={c.status} /></td>
@@ -598,14 +689,39 @@ export const ThesisCampaignPage: React.FC = () => {
                         <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                           <button
                             type="button"
+                            disabled={downloadingPdfsId === c.id || (c.all_downloaded_pdf_count ?? 0) === 0}
+                            onClick={() => handleDownloadCampaignPdfs(c)}
+                            className="btn-primary bg-emerald-600 hover:bg-emerald-700 px-2.5 py-1 text-[11px]"
+                            title="Stream all harvested original PDF documents for this campaign directly to your drive (ZIP64, no size limit)"
+                          >
+                            {downloadingPdfsId === c.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                            Download PDFs ({pdfCount > 0 ? `${pdfCount} · ${formatBytes(pdfBytes)}` : c.all_downloaded_pdf_count ?? 0})
+                          </button>
+                          <button
+                            type="button"
                             disabled={exportingBundleId === c.id}
-                            onClick={() => handleExportThesisBundle(c)}
+                            onClick={() => handleDownloadThesisBundle(c, false)}
                             className="btn-primary px-2.5 py-1 text-[11px]"
-                            title="Export Turnitin/DrillBit DOCX + View A + corpus_metadata.csv + screening_funnel.json + commercial template ZIP"
+                            title="Download Turnitin/DrillBit DOCX + View A + corpus_metadata.csv + screening_funnel.json + commercial template ZIP"
                           >
                             {exportingBundleId === c.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderArchive className="h-3.5 w-3.5" />}
-                            MSc Thesis Bundle ZIP
+                            MSc Thesis Bundle ZIP{c.has_thesis_bundle && c.thesis_bundle_size_bytes > 0 ? ` (${formatBytes(c.thesis_bundle_size_bytes)})` : ''}
                           </button>
+                          {c.has_thesis_bundle && (
+                            <button
+                              type="button"
+                              disabled={exportingBundleId === c.id}
+                              onClick={() => handleDownloadThesisBundle(c, true)}
+                              className="btn-secondary px-2 py-1 text-[11px]"
+                              title="Rebuild MSc Thesis Bundle with current Word Cap / Batch Size settings"
+                            >
+                              <RefreshCw className={`h-3.5 w-3.5 ${exportingBundleId === c.id ? 'animate-spin' : ''}`} />
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={retryingId === c.id}
@@ -842,7 +958,22 @@ export const ThesisCampaignPage: React.FC = () => {
                               </select>
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-right">
-                              <div className="inline-flex gap-1">
+                              <div className="inline-flex items-center gap-1">
+                                {it.has_local_file && it.document_file_id && (
+                                  <button
+                                    type="button"
+                                    disabled={downloadingSingleDocId === it.document_file_id}
+                                    onClick={() => handleDownloadReviewPdf(it.document_file_id)}
+                                    className="btn-secondary px-2 py-1 text-[10px] text-emerald-700"
+                                    title={`Download original PDF (${formatBytes(it.file_size_bytes)})`}
+                                  >
+                                    {downloadingSingleDocId === it.document_file_id ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <FileDown className="h-3 w-3" />
+                                    )}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>

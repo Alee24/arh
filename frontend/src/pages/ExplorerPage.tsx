@@ -11,7 +11,7 @@ import {
   Play,
   RefreshCw,
 } from 'lucide-react';
-import { apiDownloadBlob, apiRequest, formatBytes } from '../lib/api';
+import { apiRequest, downloadDocumentsStream, formatBytes } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
 import type { Repository } from '../types';
 
@@ -324,13 +324,10 @@ export const ExplorerPage: React.FC = () => {
               setError(null);
               setDownloadingRepoZip(true);
               try {
-                await apiDownloadBlob('/api/documents/download-files', `arh_repo_${selectedRepoId}_documents.zip`, {
-                  method: 'POST',
-                  body: JSON.stringify({
-                    download_all_matching: true,
-                    repository_id: selectedRepoId,
-                    preserve_folders: true,
-                  }),
+                await downloadDocumentsStream({
+                  download_all_matching: true,
+                  repository_id: selectedRepoId,
+                  preserve_folders: true,
                 });
               } catch (err: any) {
                 setError(err.message);

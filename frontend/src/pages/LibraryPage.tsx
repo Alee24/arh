@@ -11,7 +11,14 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { apiDownloadBlob, apiRequest, formatBytes, getToken } from '../lib/api';
+import {
+  apiDownloadBlob,
+  apiRequest,
+  downloadDocumentsStream,
+  downloadSingleDocumentStream,
+  formatBytes,
+  openSingleDocumentPreview,
+} from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
 import type { DocumentRow, Repository } from '../types';
 
@@ -20,6 +27,7 @@ export const LibraryPage: React.FC = () => {
   const [repos, setRepos] = useState<Repository[]>([]);
   const [total, setTotal] = useState(0);
   const [completedTotal, setCompletedTotal] = useState(0);
+  const [completedTotalBytes, setCompletedTotalBytes] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
@@ -37,6 +45,7 @@ export const LibraryPage: React.FC = () => {
   const [downloadingDocId, setDownloadingDocId] = useState<number | null>(null);
   const [inspectDoc, setInspectDoc] = useState<DocumentRow | null>(null);
   const [loading, setLoading] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -62,6 +71,7 @@ export const LibraryPage: React.FC = () => {
       setItems(res.items || []);
       setTotal(res.total || 0);
       setCompletedTotal(res.completed_total ?? 0);
+      setCompletedTotalBytes(res.completed_total_bytes ?? 0);
       setTotalPages(res.total_pages || 1);
     } catch (err: any) {
       setError(err.message);
@@ -110,10 +120,8 @@ export const LibraryPage: React.FC = () => {
     setError(null);
     setDownloadingDocId(doc.document_file_id);
     try {
-      const fallbackName = doc.local_path
-        ? doc.local_path.split('/').pop() || `document_${doc.document_file_id}.pdf`
-        : `document_${doc.document_file_id}.${doc.file_format || 'pdf'}`;
-      await apiDownloadBlob(`/api/documents/${doc.document_file_id}/download`, fallbackName);
+      const tok = await downloadSingleDocumentStream(doc.document_file_id);
+      setStatusBanner(`Streaming "${tok.filename}" (${formatBytes(tok.size_bytes)}) directly to your drive.`);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -126,19 +134,19 @@ export const LibraryPage: React.FC = () => {
     setDownloadingZip(true);
     try {
       const useAll = downloadAll || selectAllMatching;
-      await apiDownloadBlob('/api/documents/download-files', 'arh_harvested_documents.zip', {
-        method: 'POST',
-        body: JSON.stringify({
-          document_ids: useAll ? null : Array.from(selectedIds),
-          download_all_matching: useAll,
-          repository_id: repoFilter ? Number(repoFilter) : null,
-          detected_format: formatFilter || null,
-          year: yearFilter ? Number(yearFilter) : null,
-          search: search.trim() || null,
-          ml_compatible_only: mlOnly,
-          preserve_folders: true,
-        }),
+      const ticket = await downloadDocumentsStream({
+        document_ids: useAll ? null : Array.from(selectedIds),
+        download_all_matching: useAll,
+        repository_id: repoFilter ? Number(repoFilter) : null,
+        detected_format: formatFilter || null,
+        year: yearFilter ? Number(yearFilter) : null,
+        search: search.trim() || null,
+        ml_compatible_only: mlOnly,
+        preserve_folders: true,
       });
+      setStatusBanner(
+        `Streaming ${ticket.file_count.toLocaleString()} document(s) (${formatBytes(ticket.estimated_zip_bytes)}) directly to your drive via native browser download — check your browser Downloads bar for live progress.`
+      );
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -147,15 +155,9 @@ export const LibraryPage: React.FC = () => {
   };
 
   const openFilePreview = async (docId: number) => {
+    setError(null);
     try {
-      const token = getToken();
-      const resp = await fetch(`/api/documents/${docId}/preview`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!resp.ok) throw new Error(`Preview unavailable (${resp.status})`);
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      window.open(url, '_blank', 'noopener,noreferrer');
+      await openSingleDocumentPreview(docId);
     } catch (err: any) {
       setError(err.message);
     }
@@ -227,11 +229,16 @@ export const LibraryPage: React.FC = () => {
             type="button"
             disabled={downloadingZip || completedTotal === 0}
             onClick={() => handleDownloadBulkFiles(true)}
-            className="btn-secondary text-xs"
-            title="Download all successfully harvested files matching current filters as a ZIP archive"
+            className="btn-primary text-xs bg-emerald-600 hover:bg-emerald-700"
+            title="Stream all successfully harvested files matching current filters directly to your drive as a ZIP64 archive (no size limit)"
           >
-            <FolderArchive className="h-4 w-4" />
-            Download All Harvested ({completedTotal.toLocaleString()})
+            {downloadingZip ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <FolderArchive className="h-4 w-4" />
+            )}
+            Download All Harvested ({completedTotal.toLocaleString()}
+            {completedTotalBytes > 0 ? ` · ${formatBytes(completedTotalBytes)}` : ''})
           </button>
           <div className="hidden h-6 w-px bg-slate-200 dark:bg-slate-800 sm:block" />
           <button type="button" onClick={() => handleBulkExport('csv')} className="btn-secondary text-xs">
@@ -245,6 +252,13 @@ export const LibraryPage: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {statusBanner && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200">
+          <span>{statusBanner}</span>
+          <button type="button" onClick={() => setStatusBanner(null)}><X className="h-4 w-4" /></button>
+        </div>
+      )}
 
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300">

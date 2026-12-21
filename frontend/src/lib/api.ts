@@ -128,6 +128,63 @@ export async function apiDownloadBlob(
   URL.revokeObjectURL(url);
 }
 
+export function triggerBrowserDownload(urlPath: string, filename?: string): void {
+  const fullUrl = urlPath.startsWith('http') ? urlPath : `${API_BASE}${urlPath}`;
+  const a = document.createElement('a');
+  a.href = fullUrl;
+  if (filename) {
+    a.download = filename;
+  }
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+export interface BulkDownloadTicketResponse {
+  ticket: string;
+  download_url: string;
+  filename: string;
+  file_count: number;
+  total_bytes: number;
+  estimated_zip_bytes: number;
+}
+
+export async function downloadDocumentsStream(
+  payload: Record<string, any>
+): Promise<BulkDownloadTicketResponse> {
+  const ticketRes = await apiRequest<BulkDownloadTicketResponse>('/api/documents/download-ticket', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  triggerBrowserDownload(ticketRes.download_url, ticketRes.filename);
+  return ticketRes;
+}
+
+export async function downloadSingleDocumentStream(docId: number): Promise<{
+  download_url: string;
+  preview_url: string;
+  filename: string;
+  size_bytes: number;
+}> {
+  const tok = await apiRequest<{
+    download_url: string;
+    preview_url: string;
+    filename: string;
+    size_bytes: number;
+  }>(`/api/documents/${docId}/download-token`, { method: 'POST' });
+  triggerBrowserDownload(tok.download_url, tok.filename);
+  return tok;
+}
+
+export async function openSingleDocumentPreview(docId: number): Promise<void> {
+  const tok = await apiRequest<{ preview_url: string }>(`/api/documents/${docId}/download-token`, {
+    method: 'POST',
+  });
+  const fullUrl = tok.preview_url.startsWith('http') ? tok.preview_url : `${API_BASE}${tok.preview_url}`;
+  window.open(fullUrl, '_blank', 'noopener,noreferrer');
+}
+
 export function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

@@ -1,16 +1,19 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import get_current_user, record_audit_log, require_roles
+from backend.app.api.routes.documents import _apply_document_only_filter
 from backend.app.core.config import get_settings
 from backend.app.core.security import SecurityError, decode_access_token
 from backend.app.db.session import get_db
@@ -23,10 +26,16 @@ from backend.app.models.models import (
     Repository,
     User,
 )
+from backend.app.services.streaming_zip import (
+    StreamingZip64Builder,
+    build_streaming_zip_response,
+    store_download_ticket,
+)
 from backend.app.services.thesis_bundle_exporter import (
     THESIS_BUNDLE_ZIP_NAME,
     export_msc_thesis_bundle,
 )
+from repository_adapters.base import is_non_document_asset
 from backend.app.services.thesis_campaign_service import (
     build_default_quotas,
     check_kenyan_repository_health,
@@ -92,10 +101,127 @@ class ExportThesisBundleRequest(BaseModel):
     upload_batch_size: int = Field(default=25, ge=5, le=50)
 
 
+class CampaignDocumentsDownloadRequest(BaseModel):
+    scope: str = Field(default="included")  # "included" | "all_downloaded"
+
+
+def _slug_part(val: Optional[str], fallback: str, max_len: int = 60) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", (val or "").strip()).strip("_")
+    return (cleaned[:max_len] or fallback)
+
+
+def _collect_campaign_document_files(
+    db: Session,
+    repo_ids: List[int],
+    *,
+    scope: str = "included",
+) -> Tuple[List[Tuple[Path, str]], int]:
+    """Resolve verified downloaded academic document files for campaign repositories into
+    (real_path, clean_arcname) pairs organized by Institution/Year."""
+    settings = get_settings()
+    data_root = settings.data_dir.resolve()
+
+    q = _apply_document_only_filter(db.query(DocumentFile)).filter(
+        DocumentFile.download_status == "completed",
+        DocumentFile.local_path.isnot(None),
+    )
+    if repo_ids:
+        q = q.filter(DocumentFile.repository_id.in_(repo_ids))
+
+    norm_scope = (scope or "included").strip().lower()
+    if norm_scope == "included":
+        q = q.filter(DocumentFile.eligibility_status == "INCLUDED")
+
+    docs = q.order_by(DocumentFile.id.asc()).all()
+    if not docs and norm_scope == "included":
+        # Graceful fallback if campaign downloaded files before screening marked INCLUDED
+        q_all = _apply_document_only_filter(db.query(DocumentFile)).filter(
+            DocumentFile.download_status == "completed",
+            DocumentFile.local_path.isnot(None),
+        )
+        if repo_ids:
+            q_all = q_all.filter(DocumentFile.repository_id.in_(repo_ids))
+        docs = q_all.order_by(DocumentFile.id.asc()).all()
+
+    file_pairs: List[Tuple[Path, str]] = []
+    total_bytes = 0
+    seen_realpaths: set[str] = set()
+    seen_arcnames: set[str] = set()
+
+    for idx, doc in enumerate(docs, start=1):
+        if not doc.local_path:
+            continue
+        real_path = Path(doc.local_path).resolve()
+        try:
+            real_path.relative_to(data_root)
+        except ValueError:
+            continue
+        if not real_path.is_file():
+            continue
+        if is_non_document_asset(real_path.name, None, doc.mime_type):
+            continue
+        real_key = str(real_path)
+        if real_key in seen_realpaths:
+            continue
+        seen_realpaths.add(real_key)
+
+        sub = doc.submission
+        repo = doc.repository
+        inst_canon = (
+            (repo.institution_canonical if repo and repo.institution_canonical else None)
+            or resolve_canonical_institution(
+                base_url=repo.base_url if repo else None,
+                handle=sub.handle if sub else None,
+                fallback_name=repo.institution.name if repo and repo.institution else None,
+            )
+        )
+        inst_dir = _slug_part(inst_canon, "Unknown_Institution", 48)
+        yr_val = (sub.year_verified or sub.repo_year) if sub else None
+        yr_dir = str(yr_val) if yr_val else "Undated"
+        title_slug = _slug_part(sub.title if sub else real_path.stem, f"doc_{doc.id}", 70)
+        ext = real_path.suffix.lower() or f".{(doc.detected_format or 'pdf').lower()}"
+        prefix = (
+            ("included/" if doc.eligibility_status == "INCLUDED" else "other_downloaded/")
+            if norm_scope == "all_downloaded"
+            else ""
+        )
+        arcname = f"{prefix}{inst_dir}/{yr_dir}/DOC_{doc.id:05d}_{title_slug}{ext}"
+        if arcname in seen_arcnames:
+            arcname = f"{prefix}{inst_dir}/{yr_dir}/DOC_{doc.id:05d}_{idx}_{title_slug}{ext}"
+        seen_arcnames.add(arcname)
+
+        file_pairs.append((real_path, arcname))
+        total_bytes += int(real_path.stat().st_size)
+
+    return file_pairs, total_bytes
+
+
 def _serialize_campaign(c: HarvestCampaign, db: Session) -> Dict[str, Any]:
     quotas = db.query(HarvestQuota).filter(HarvestQuota.campaign_id == c.id).all()
     bundle_exists = bool(c.export_bundle_path and Path(c.export_bundle_path).is_file())
     bundle_size = int(Path(c.export_bundle_path).stat().st_size) if bundle_exists else 0
+
+    repo_ids = list(c.repository_ids or [])
+    base_doc_q = _apply_document_only_filter(db.query(DocumentFile)).filter(
+        DocumentFile.download_status == "completed",
+        DocumentFile.local_path.isnot(None),
+    )
+    if repo_ids:
+        base_doc_q = base_doc_q.filter(DocumentFile.repository_id.in_(repo_ids))
+
+    all_dl_count, all_dl_bytes = base_doc_q.with_entities(
+        func.count(DocumentFile.id),
+        func.coalesce(func.sum(DocumentFile.file_size_bytes), 0),
+    ).one()
+    inc_dl_count, inc_dl_bytes = (
+        base_doc_q.filter(DocumentFile.eligibility_status == "INCLUDED")
+        .with_entities(
+            func.count(DocumentFile.id),
+            func.coalesce(func.sum(DocumentFile.file_size_bytes), 0),
+        )
+        .one()
+    )
+
     return {
         "id": c.id,
         "name": c.name,
@@ -108,7 +234,7 @@ def _serialize_campaign(c: HarvestCampaign, db: Session) -> Dict[str, Any]:
         "language": c.language,
         "min_body_words": c.min_body_words,
         "min_extraction_quality": c.min_extraction_quality,
-        "repository_ids": c.repository_ids or [],
+        "repository_ids": repo_ids,
         "discipline_quotas": c.discipline_quotas or {},
         "doc_type_quotas": c.doc_type_quotas or {},
         "institution_caps": c.institution_caps or {},
@@ -125,6 +251,10 @@ def _serialize_campaign(c: HarvestCampaign, db: Session) -> Dict[str, Any]:
         ],
         "has_thesis_bundle": bundle_exists,
         "thesis_bundle_size_bytes": bundle_size,
+        "included_pdf_count": int(inc_dl_count or 0),
+        "included_pdf_bytes": int(inc_dl_bytes or 0),
+        "all_downloaded_pdf_count": int(all_dl_count or 0),
+        "all_downloaded_pdf_bytes": int(all_dl_bytes or 0),
         "started_at": c.started_at.isoformat() if c.started_at else None,
         "completed_at": c.completed_at.isoformat() if c.completed_at else None,
         "created_at": c.created_at.isoformat(),
@@ -268,6 +398,67 @@ def register_kenyan_presets(
             }
             for r in repos
         ],
+    }
+
+
+@router.post("/download-all-documents-ticket")
+def create_all_campaigns_documents_ticket(
+    payload: CampaignDocumentsDownloadRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Mint a zero-copy streaming ZIP64 ticket for ALL harvested documents across all campaigns."""
+    all_campaigns = db.query(HarvestCampaign).all()
+    repo_id_set: set[int] = set()
+    for camp in all_campaigns:
+        for rid in (camp.repository_ids or []):
+            repo_id_set.add(int(rid))
+
+    norm_scope = (payload.scope or "included").strip().lower()
+    file_pairs, total_bytes = _collect_campaign_document_files(
+        db, sorted(repo_id_set), scope=norm_scope
+    )
+    if not file_pairs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No downloaded campaign document files found on server storage.",
+        )
+
+    builder = StreamingZip64Builder.from_paths(file_pairs)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    scope_lbl = "included_pre2021" if norm_scope == "included" else "all_downloaded"
+    fname = f"All_Campaigns_{scope_lbl}_documents_{ts}.zip"
+    ticket = store_download_ticket(
+        {
+            "user_id": user.id,
+            "filename": fname,
+            "files": [[str(p), arc] for p, arc in file_pairs],
+        },
+        ttl_seconds=1800,
+    )
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="campaign.all_documents_downloaded",
+        resource_type="harvest_campaign",
+        request=request,
+        details={
+            "scope": norm_scope,
+            "file_count": len(file_pairs),
+            "total_bytes": total_bytes,
+            "estimated_zip_bytes": builder.total_size,
+        },
+    )
+    db.commit()
+    return {
+        "ticket": ticket,
+        "download_url": f"/api/documents/stream-archive/{ticket}",
+        "filename": fname,
+        "scope": norm_scope,
+        "file_count": len(file_pairs),
+        "total_bytes": total_bytes,
+        "estimated_zip_bytes": builder.total_size,
     }
 
 
@@ -502,6 +693,8 @@ def list_campaign_review_queue(
                 "extraction_quality": df.extraction_quality_score if df else None,
                 "eligibility_status": df.eligibility_status if df else None,
                 "exclusion_reason": df.exclusion_reason if df else None,
+                "has_local_file": bool(df and df.local_path and Path(df.local_path).is_file()),
+                "file_size_bytes": df.file_size_bytes if df else None,
             }
         )
     return {"campaign_id": campaign_id, "count": len(items), "items": items}
@@ -588,6 +781,124 @@ def adjudicate_submission(
     }
 
 
+@router.post("/{campaign_id}/download-documents-ticket")
+def create_campaign_documents_download_ticket(
+    campaign_id: int,
+    payload: CampaignDocumentsDownloadRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Mint an instant zero-copy Streaming ZIP64 ticket for all downloaded PDFs in this campaign."""
+    c = db.get(HarvestCampaign, campaign_id)
+    if not c:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
+
+    norm_scope = (payload.scope or "included").strip().lower()
+    file_pairs, total_bytes = _collect_campaign_document_files(
+        db, list(c.repository_ids or []), scope=norm_scope
+    )
+    if not file_pairs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No downloaded document files found on disk for this campaign.",
+        )
+
+    builder = StreamingZip64Builder.from_paths(file_pairs)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    slug = _slug_part(c.name, f"campaign_{c.id}", 48)
+    scope_lbl = "included_PDFs" if norm_scope == "included" else "all_downloaded_PDFs"
+    fname = f"{slug}_{scope_lbl}_{ts}.zip"
+    ticket = store_download_ticket(
+        {
+            "user_id": user.id,
+            "filename": fname,
+            "files": [[str(p), arc] for p, arc in file_pairs],
+        },
+        ttl_seconds=1800,
+    )
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="campaign.documents_downloaded",
+        resource_type="harvest_campaign",
+        resource_id=str(c.id),
+        request=request,
+        details={
+            "scope": norm_scope,
+            "file_count": len(file_pairs),
+            "total_bytes": total_bytes,
+            "estimated_zip_bytes": builder.total_size,
+        },
+    )
+    db.commit()
+    return {
+        "ticket": ticket,
+        "download_url": f"/api/documents/stream-archive/{ticket}",
+        "filename": fname,
+        "scope": norm_scope,
+        "file_count": len(file_pairs),
+        "total_bytes": total_bytes,
+        "estimated_zip_bytes": builder.total_size,
+    }
+
+
+@router.get("/{campaign_id}/download-documents")
+def download_campaign_documents_direct(
+    campaign_id: int,
+    request: Request,
+    scope: str = "included",
+    dl_token: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Direct zero-copy Streaming ZIP64 download of campaign original PDFs."""
+    _authorize_campaign_dl(request, campaign_id, dl_token, db)
+    c = db.get(HarvestCampaign, campaign_id)
+    if not c:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
+    norm_scope = (scope or "included").strip().lower()
+    file_pairs, _total_bytes = _collect_campaign_document_files(
+        db, list(c.repository_ids or []), scope=norm_scope
+    )
+    if not file_pairs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No downloaded document files found on disk for this campaign.",
+        )
+    slug = _slug_part(c.name, f"campaign_{c.id}", 48)
+    fname = f"{slug}_{norm_scope}_documents.zip"
+    return build_streaming_zip_response(file_pairs, filename=fname)
+
+
+@router.get("/{campaign_id}/bundle-download-link")
+def get_cached_campaign_bundle_link(
+    campaign_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Instant (<10ms) signed streaming URL when the campaign's MSc Thesis Bundle ZIP is already cached on disk."""
+    c = db.get(HarvestCampaign, campaign_id)
+    if not c:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Campaign not found.")
+    settings = get_settings()
+    zip_path = Path(c.export_bundle_path) if c.export_bundle_path else (
+        settings.data_dir / "thesis_corpus" / f"campaign_{c.id}" / "msc_thesis_bundle" / THESIS_BUNDLE_ZIP_NAME
+    )
+    if not zip_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Cached MSc Thesis Bundle not built yet.",
+        )
+    tok = _create_campaign_dl_token(user, c.id)
+    fname = f"MSc_Thesis_Bundle_{_slug_part(c.name, f'campaign_{c.id}', 60)}.zip"
+    return {
+        "cached": True,
+        "download_url": f"/api/campaigns/{c.id}/download-thesis-bundle?dl_token={tok}",
+        "filename": fname,
+        "bundle_zip_size_bytes": int(zip_path.stat().st_size),
+    }
+
+
 @router.post("/{campaign_id}/export-thesis-bundle")
 def export_campaign_thesis_bundle(
     campaign_id: int,
@@ -620,7 +931,7 @@ def export_campaign_thesis_bundle(
     db.commit()
 
     tok = _create_campaign_dl_token(user, c.id)
-    fname = f"MSc_Thesis_Bundle_{c.name.replace(' ', '_')}.zip"
+    fname = f"MSc_Thesis_Bundle_{_slug_part(c.name, f'campaign_{c.id}', 60)}.zip"
     return {
         **res,
         "download_url": f"/api/campaigns/{c.id}/download-thesis-bundle?dl_token={tok}",
@@ -660,5 +971,14 @@ def download_campaign_thesis_bundle(
         c.export_bundle_path = str(zip_path)
         db.commit()
 
-    fname = f"MSc_Thesis_Bundle_{c.name.replace(' ', '_')}.zip"
-    return FileResponse(path=str(zip_path), media_type="application/zip", filename=fname)
+    fname = f"MSc_Thesis_Bundle_{_slug_part(c.name, f'campaign_{c.id}', 60)}.zip"
+    return FileResponse(
+        path=str(zip_path),
+        media_type="application/zip",
+        filename=fname,
+        headers={
+            "X-Accel-Buffering": "no",
+            "Content-Encoding": "identity",
+            "Cache-Control": "no-store",
+        },
+    )

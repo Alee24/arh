@@ -26,7 +26,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { apiDownloadBlob, apiRequest } from '../lib/api';
+import { apiDownloadBlob, apiRequest, downloadSingleDocumentStream } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
 import {
   FeatureDimensionDef,
@@ -350,7 +350,7 @@ export const ExcerptReviewPage: React.FC = () => {
   const handleDownloadOriginalDoc = async (ex: ExtractedExcerptRow) => {
     setError(null);
     try {
-      await apiDownloadBlob(`/api/documents/${ex.document_id}/download`, `document_${ex.document_id}.pdf`);
+      await downloadSingleDocumentStream(ex.document_id);
     } catch (err: any) {
       setError(err.message || 'Original document is not retained on disk.');
     }
