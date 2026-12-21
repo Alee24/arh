@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional
 from backend.app.core.config import get_settings
 from backend.app.db.session import SessionLocal
 from backend.app.models.models import HarvestingJob, Repository
+from backend.app.services.ai_scanner_service import run_bulk_internal_ai_scan
 from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.services.dataset_service import build_research_dataset
 from backend.app.services.document_feature_service import run_bulk_document_feature_extraction
@@ -70,6 +71,29 @@ def run_document_feature_extraction(
         included_only=included_only,
         force_reextract=force_reextract,
         use_spacy=use_spacy,
+    )
+
+
+@celery_app.task(name="workers.tasks.run_internal_ai_scan_job", bind=True)
+def run_internal_ai_scan_job(
+    self,
+    job_id: str,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[list] = None,
+    included_only: bool = False,
+    force_rescan: bool = False,
+    use_neural: bool = True,
+) -> Dict[str, Any]:
+    logger.info("Celery task running Internal Neural AI Scanner (job_id=%s)", job_id)
+    return run_bulk_internal_ai_scan(
+        job_id=job_id,
+        repository_id=repository_id,
+        campaign_id=campaign_id,
+        document_ids=document_ids,
+        included_only=included_only,
+        force_rescan=force_rescan,
+        use_neural=use_neural,
     )
 
 
@@ -233,5 +257,42 @@ def dispatch_document_feature_extraction(
     except Exception as exc:
         logger.warning("Celery broker unavailable (%s); running feature extraction thread %s", exc, job_id)
         t = threading.Thread(target=run_bulk_document_feature_extraction, kwargs=kwargs, daemon=True)
+        t.start()
+        return f"local-thread-{job_id}"
+
+
+def dispatch_internal_ai_scan(
+    *,
+    job_id: str,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[list] = None,
+    included_only: bool = False,
+    force_rescan: bool = False,
+    use_neural: bool = True,
+) -> str:
+    kwargs = {
+        "job_id": job_id,
+        "repository_id": repository_id,
+        "campaign_id": campaign_id,
+        "document_ids": document_ids,
+        "included_only": included_only,
+        "force_rescan": force_rescan,
+        "use_neural": use_neural,
+    }
+    settings = get_settings()
+    if settings.celery_task_always_eager:
+        res = run_internal_ai_scan_job.apply(kwargs=kwargs)
+        return str(res.id)
+    if os.getenv("ARH_USE_LOCAL_WORKER", "").lower() in {"1", "true", "yes"}:
+        t = threading.Thread(target=run_bulk_internal_ai_scan, kwargs=kwargs, daemon=True)
+        t.start()
+        return f"local-thread-{job_id}"
+    try:
+        res = run_internal_ai_scan_job.apply_async(kwargs=kwargs, retry=False)
+        return str(res.id)
+    except Exception as exc:
+        logger.warning("Celery broker unavailable (%s); running AI scan thread %s", exc, job_id)
+        t = threading.Thread(target=run_bulk_internal_ai_scan, kwargs=kwargs, daemon=True)
         t.start()
         return f"local-thread-{job_id}"

@@ -272,6 +272,11 @@ class DocumentFile(Base):
     features_extracted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     feature_extraction_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     detector_scores_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    # Internal open-source neural ensemble AI scanner results (RoBERTa HC3 + DistilGPT2 Fast-DetectGPT/GLTR)
+    internal_ai_score_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True, index=True)
+    internal_ai_band: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    internal_ai_scan_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    internal_ai_scanned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 

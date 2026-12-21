@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -15,11 +17,25 @@ from backend.app.api.deps import get_current_user, record_audit_log, require_rol
 from backend.app.core.config import get_settings
 from backend.app.core.security import SecurityError, decode_access_token
 from backend.app.db.session import get_db
-from backend.app.models.models import DocumentFile, User
+from backend.app.models.models import (
+    AcademicSubmission,
+    DateMetadata,
+    DocumentFile,
+    Institution,
+    Repository,
+    User,
+)
+from backend.app.services.ai_scanner_service import (
+    AI_SCANNER_VERSION,
+    INTERNAL_AI_CSV_COLUMNS,
+    get_ai_scan_job_progress,
+    scan_document_internal_ai,
+)
 from backend.app.services.document_feature_service import (
     AI_DETECTOR_SPECS,
     THESIS_AI_DETECTOR_COLUMNS,
     THESIS_DOCUMENT_FEATURES_CSV_COLUMNS,
+    THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS,
     THESIS_METADATA_COLUMNS,
     _compute_detector_summary,
     _query_downloaded_documents,
@@ -32,6 +48,7 @@ from backend.app.services.document_feature_service import (
     import_detector_predictions_csv,
     iter_thesis_features_csv,
 )
+from backend.app.services.streaming_zip import StreamingZip64Builder, store_download_ticket
 from backend.app.services.stylometrics_service import (
     FEATURE_DIMENSIONS,
     FEATURE_SCHEMA_VERSION,
@@ -39,7 +56,13 @@ from backend.app.services.stylometrics_service import (
     flatten_stylometric_and_ai_columns,
     is_current_feature_schema,
 )
-from workers.tasks import dispatch_document_feature_extraction
+from backend.app.services.thesis_guardrails import (
+    classify_discipline_stratum,
+    classify_doc_type,
+    get_or_create_author_pseudonym,
+    resolve_canonical_institution,
+)
+from workers.tasks import dispatch_document_feature_extraction, dispatch_internal_ai_scan
 
 router = APIRouter(prefix="/api/features", tags=["thesis-features"])
 
@@ -51,6 +74,15 @@ class ExtractFeaturesRequest(BaseModel):
     included_only: bool = False
     force_reextract: bool = False
     use_spacy: bool = True
+
+
+class AiScanRequest(BaseModel):
+    repository_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    document_ids: Optional[List[int]] = None
+    included_only: bool = False
+    force_rescan: bool = False
+    use_neural: bool = True
 
 
 class UpdateDetectorScoresRequest(BaseModel):
@@ -72,6 +104,15 @@ class ExportCsvLinkRequest(BaseModel):
     campaign_id: Optional[int] = None
     included_only: bool = False
     extracted_only: bool = False
+    include_internal_ai: bool = True
+    min_internal_ai_pct: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+
+
+class HighAiPdfsTicketRequest(BaseModel):
+    repository_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    included_only: bool = False
+    min_internal_ai_pct: float = Field(default=50.0, ge=0.0, le=100.0)
 
 
 def _create_features_dl_token(user: User) -> str:
@@ -108,16 +149,23 @@ def _authorize_features_dl(request: Request, dl_token: Optional[str], db: Sessio
     return user
 
 
+def _slug(val: Optional[str], fallback: str, max_len: int = 50) -> str:
+    s = re.sub(r"[^A-Za-z0-9]+", "_", (val or "").strip()).strip("_")
+    return s[:max_len] or fallback
+
+
 @router.get("/schema")
 def get_feature_schema(_user: User = Depends(get_current_user)) -> Dict[str, Any]:
     return {
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "ai_scanner_version": AI_SCANNER_VERSION,
         "metadata_columns": THESIS_METADATA_COLUMNS,
         "feature_columns": STYLOMETRIC_AI_CSV_COLUMNS,
+        "internal_ai_columns": INTERNAL_AI_CSV_COLUMNS,
         "detector_columns": THESIS_AI_DETECTOR_COLUMNS,
         "detectors": AI_DETECTOR_SPECS,
         "dimensions": FEATURE_DIMENSIONS,
-        "total_csv_columns": len(THESIS_DOCUMENT_FEATURES_CSV_COLUMNS),
+        "total_csv_columns": len(THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS),
     }
 
 
@@ -127,6 +175,8 @@ def list_document_features(
     campaign_id: Optional[int] = None,
     included_only: bool = False,
     extracted_only: bool = False,
+    min_internal_ai_pct: Optional[float] = Query(default=None, ge=0.0, le=100.0),
+    sort_by: str = Query(default="recent"),  # recent | ai_score_desc | ai_score_asc
     search: Optional[str] = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
@@ -139,15 +189,21 @@ def list_document_features(
         campaign_id=campaign_id,
         included_only=included_only,
         extracted_only=extracted_only,
+        min_internal_ai_pct=min_internal_ai_pct,
         search=search,
     )
     total = q.count()
-    items_db = (
-        q.order_by(DocumentFile.features_extracted_at.desc().nullslast(), DocumentFile.id.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-        .all()
-    )
+    if sort_by == "ai_score_desc":
+        q_ord = q.order_by(DocumentFile.internal_ai_score_pct.desc().nullslast(), DocumentFile.id.desc())
+    elif sort_by == "ai_score_asc":
+        q_ord = q.order_by(DocumentFile.internal_ai_score_pct.asc().nullslast(), DocumentFile.id.desc())
+    else:
+        q_ord = q.order_by(
+            DocumentFile.internal_ai_scanned_at.desc().nullslast(),
+            DocumentFile.features_extracted_at.desc().nullslast(),
+            DocumentFile.id.desc(),
+        )
+    items_db = q_ord.offset((page - 1) * page_size).limit(page_size).all()
 
     items: List[Dict[str, Any]] = []
     for doc in items_db:
@@ -157,6 +213,7 @@ def list_document_features(
         feats = doc.stylometric_features if isinstance(doc.stylometric_features, dict) else None
         flat = flatten_stylometric_and_ai_columns(feats)
         det = _compute_detector_summary(doc.detector_scores_json)
+        scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else None
         fname = Path(doc.local_path).name if doc.local_path else (doc.original_filename or f"DOC_{doc.id:06d}.pdf")
         items.append(
             {
@@ -175,6 +232,17 @@ def list_document_features(
                 "has_current_features": is_current_feature_schema(feats),
                 "features_extracted_at": doc.features_extracted_at.isoformat() if doc.features_extracted_at else None,
                 "feature_extraction_error": doc.feature_extraction_error,
+                "internal_ai_score_pct": doc.internal_ai_score_pct,
+                "internal_ai_band": doc.internal_ai_band,
+                "internal_ai_scanned_at": doc.internal_ai_scanned_at.isoformat() if doc.internal_ai_scanned_at else None,
+                "internal_ai_summary": {
+                    "roberta_ai_pct": scan.get("roberta_ai_pct") if scan else None,
+                    "fast_detectgpt_ai_pct": scan.get("fast_detectgpt_ai_pct") if scan else None,
+                    "neural_perplexity": scan.get("neural_perplexity") if scan else None,
+                    "fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature") if scan else None,
+                    "gltr_top10_pct": scan.get("gltr_top10_pct") if scan else None,
+                    "scanner_engine": scan.get("scanner_engine") if scan else None,
+                },
                 "summary_features": {
                     "word_count": flat.get("stylo_word_count"),
                     "sentence_count": flat.get("stylo_sentence_count"),
@@ -242,10 +310,300 @@ def get_document_features_detail(
         "feature_schema_version": doc.feature_schema_version,
         "features_extracted_at": doc.features_extracted_at.isoformat() if doc.features_extracted_at else None,
         "feature_extraction_error": doc.feature_extraction_error,
+        "internal_ai_score_pct": doc.internal_ai_score_pct,
+        "internal_ai_band": doc.internal_ai_band,
+        "internal_ai_scan": doc.internal_ai_scan_json,
+        "internal_ai_scanned_at": doc.internal_ai_scanned_at.isoformat() if doc.internal_ai_scanned_at else None,
         "flat_features": flat,
         "raw_features": feats,
         "detector_scores": det,
         "dimensions": FEATURE_DIMENSIONS,
+    }
+
+
+@router.post("/documents/{doc_id}/ai-scan")
+def scan_single_document_ai_score(
+    doc_id: int,
+    force_rescan: bool = False,
+    use_neural: bool = True,
+    request: Request = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Run (or return cached) Internal Neural Ensemble AI Scanner immediately for one document,
+    returning full RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR/Perplexity scores, per-document
+    false-positive risk drivers, and top highest-AI highlighted passages."""
+    doc = db.get(DocumentFile, doc_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+
+    ok, code, res = scan_document_internal_ai(
+        db,
+        doc,
+        force_rescan=force_rescan,
+        use_neural=use_neural,
+    )
+    if not ok or not res:
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Unable to scan document ({code}): {doc.feature_extraction_error or 'no readable text layer.'}",
+        )
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.internal_ai_single_scanned",
+        resource_type="document_file",
+        resource_id=str(doc.id),
+        request=request,
+        details={"score_pct": res["internal_ai_score_pct"], "band": res["internal_ai_band"], "status": code},
+    )
+    db.commit()
+    sub = doc.submission
+    university, _repo_name = _resolve_university(doc, sub, db)
+    date_pub, _yr_pub, _src = _resolve_publication_date(sub)
+    fname = Path(doc.local_path).name if doc.local_path else (doc.original_filename or f"DOC_{doc.id:06d}.pdf")
+    return {
+        "document_file_id": doc.id,
+        "doc_id": f"DOC_{doc.id:06d}",
+        "file_name": fname,
+        "document_title": (sub.title if sub else "") or "",
+        "university": university,
+        "date_published": date_pub,
+        "status": code,
+        "internal_ai_score_pct": doc.internal_ai_score_pct,
+        "internal_ai_band": doc.internal_ai_band,
+        "internal_ai_scanned_at": doc.internal_ai_scanned_at.isoformat() if doc.internal_ai_scanned_at else None,
+        "scan": res,
+    }
+
+
+@router.post("/ai-scan")
+def trigger_bulk_internal_ai_scan(
+    payload: AiScanRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Launch background Celery Internal Neural Ensemble AI Scanner across all matching downloaded documents."""
+    q = _query_downloaded_documents(
+        db,
+        repository_id=payload.repository_id,
+        campaign_id=payload.campaign_id,
+        document_ids=payload.document_ids,
+        included_only=payload.included_only,
+    )
+    total_matching = q.count()
+    if total_matching == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No downloaded documents match the selected scope.",
+        )
+
+    job_id = f"aiscan_{uuid.uuid4().hex[:12]}"
+    task_id = dispatch_internal_ai_scan(
+        job_id=job_id,
+        repository_id=payload.repository_id,
+        campaign_id=payload.campaign_id,
+        document_ids=payload.document_ids,
+        included_only=payload.included_only,
+        force_rescan=payload.force_rescan,
+        use_neural=payload.use_neural,
+    )
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.internal_ai_bulk_started",
+        resource_type="document_file",
+        request=request,
+        details={"job_id": job_id, "task_id": task_id, "total_matching": total_matching, **payload.model_dump()},
+    )
+    db.commit()
+    return {
+        "job_id": job_id,
+        "task_id": task_id,
+        "status": "queued",
+        "total_matching": total_matching,
+    }
+
+
+@router.get("/ai-scan/status")
+def get_internal_ai_scan_status(
+    job_id: Optional[str] = None,
+    _user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    prog = get_ai_scan_job_progress(job_id)
+    return prog or {"status": "idle", "total": 0, "processed": 0}
+
+
+@router.post("/upload-document")
+async def upload_document_to_feature_extractor(
+    request: Request,
+    files: List[UploadFile] = File(...),
+    university: str = Form(default="Uploaded Thesis Corpus"),
+    date_published: Optional[str] = Form(default=None),
+    discipline: Optional[str] = Form(default=None),
+    doc_type: Optional[str] = Form(default=None),
+    run_ai_scan: bool = Form(default=True),
+    use_neural: bool = Form(default=True),
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Upload one or more PDF/DOCX/TXT documents directly on the Thesis Feature Extractor page,
+    register them into the permanent corpus, extract all 140 v4.0 features, and immediately run
+    the Internal Neural Ensemble AI Scanner."""
+    if not files:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Please select at least one PDF, DOCX, or TXT file.")
+
+    allowed_exts = {".pdf", ".docx", ".doc", ".txt"}
+    settings = get_settings()
+    upload_dir = settings.data_dir / "uploaded_thesis_documents"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+
+    univ_canon = resolve_canonical_institution(fallback_name=university.strip() or "Uploaded Thesis Corpus")
+    inst = db.query(Institution).filter(Institution.name == univ_canon).first()
+    if not inst:
+        inst = Institution(name=univ_canon, canonical_name=univ_canon, country="Kenya")
+        db.add(inst)
+        db.flush()
+
+    repo_url = f"local://uploaded-thesis-corpus/{_slug(univ_canon, 'uploaded', 40).lower()}"
+    repo = db.query(Repository).filter(Repository.base_url == repo_url).first()
+    if not repo:
+        repo = Repository(
+            institution_id=inst.id,
+            institution_canonical=univ_canon,
+            name=f"{univ_canon} (Uploaded Documents)",
+            entry_url=repo_url,
+            base_url=repo_url,
+            normalized_base_url=repo_url,
+            platform_type="local_upload",
+            discovery_strategy="manual_upload",
+            status="active",
+        )
+        db.add(repo)
+        db.flush()
+
+    parsed_yr: Optional[int] = None
+    if date_published:
+        m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", date_published)
+        if m_yr:
+            parsed_yr = int(m_yr.group(1))
+
+    uploaded_results: List[Dict[str, Any]] = []
+    for up in files:
+        orig_name = Path(up.filename or f"uploaded_{uuid.uuid4().hex[:8]}.pdf").name
+        ext = Path(orig_name).suffix.lower()
+        if ext not in allowed_exts:
+            uploaded_results.append({"file_name": orig_name, "status": "rejected", "error": f"Unsupported format {ext}. Use PDF, DOCX, or TXT."})
+            continue
+
+        raw_bytes = await up.read()
+        if not raw_bytes:
+            uploaded_results.append({"file_name": orig_name, "status": "rejected", "error": "Uploaded file is empty."})
+            continue
+
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        safe_stem = _slug(Path(orig_name).stem, "thesis_doc", 80)
+        dest_path = upload_dir / f"{safe_stem}_{sha256[:8]}{ext}"
+        dest_path.write_bytes(raw_bytes)
+
+        clean_title = Path(orig_name).stem.replace("_", " ").replace("-", " ").strip() or orig_name
+        auto_disc, auto_conf = classify_discipline_stratum(title=clean_title)
+        chosen_disc = discipline.strip() if (discipline and discipline.strip()) else auto_disc
+        chosen_type = doc_type.strip() if (doc_type and doc_type.strip()) else classify_doc_type(title=clean_title)
+
+        sub = AcademicSubmission(
+            repository_id=repo.id,
+            external_id=f"upload-{sha256[:16]}-{uuid.uuid4().hex[:6]}",
+            title=clean_title,
+            academic_discipline=chosen_disc if chosen_disc != "Unassigned" else None,
+            discipline_stratum=chosen_disc,
+            discipline_confidence=1.0 if discipline else auto_conf,
+            document_type=chosen_type,
+            doc_type_normalized=chosen_type,
+            repo_year=parsed_yr,
+            year_verified=parsed_yr,
+            provenance_status="VERIFIED_PRE_CUTOFF" if (parsed_yr and parsed_yr <= 2020) else "MANUAL_UPLOAD",
+            is_academic_scholarly=True,
+            language="en",
+            submission_url=f"local://upload/{dest_path.name}",
+            harvest_timestamp_utc=datetime.now(timezone.utc),
+        )
+        db.add(sub)
+        db.flush()
+        sub.author_pseudonym_id = get_or_create_author_pseudonym(db, None, doc_id_fallback=f"UPL{sub.id}")
+
+        if date_published and date_published.strip():
+            db.add(
+                DateMetadata(
+                    submission_id=sub.id,
+                    date_role="publication",
+                    raw_value=date_published.strip(),
+                    normalized_iso=date_published.strip(),
+                    year=parsed_yr,
+                    precision="day" if len(date_published.strip()) >= 10 else "year",
+                    source_field="manual_upload",
+                )
+            )
+
+        mime = (
+            "application/pdf" if ext == ".pdf"
+            else "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if ext == ".docx"
+            else "text/plain"
+        )
+        df = DocumentFile(
+            submission_id=sub.id,
+            repository_id=repo.id,
+            original_filename=orig_name,
+            download_url=f"local://upload/{dest_path.name}",
+            mime_type=mime,
+            detected_format=ext.lstrip("."),
+            file_size_bytes=len(raw_bytes),
+            sha256_checksum=sha256,
+            local_path=str(dest_path),
+            download_status="completed",
+            validation_status="valid",
+            downloaded_at=datetime.now(timezone.utc),
+            eligibility_status="INCLUDED",
+        )
+        db.add(df)
+        db.flush()
+
+        ok_f, feat_code = extract_features_for_document(db, df, force_reextract=True, use_spacy=True)
+        ai_res = None
+        if ok_f and run_ai_scan:
+            _ok_a, _acode, ai_res = scan_document_internal_ai(db, df, force_rescan=True, use_neural=use_neural)
+
+        uploaded_results.append(
+            {
+                "document_file_id": df.id,
+                "doc_id": f"DOC_{df.id:06d}",
+                "file_name": dest_path.name,
+                "university": univ_canon,
+                "date_published": date_published or "",
+                "status": "processed" if ok_f else "uploaded_extraction_warning",
+                "feature_status": feat_code,
+                "word_count": df.word_count,
+                "internal_ai_score_pct": df.internal_ai_score_pct,
+                "internal_ai_band": df.internal_ai_band,
+                "error": df.feature_extraction_error,
+            }
+        )
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.documents_uploaded",
+        resource_type="document_file",
+        request=request,
+        details={"count": len(uploaded_results), "university": univ_canon, "run_ai_scan": run_ai_scan},
+    )
+    db.commit()
+    return {
+        "uploaded_count": len(uploaded_results),
+        "results": uploaded_results,
     }
 
 
@@ -376,22 +734,24 @@ def create_features_csv_download_link(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Mint a short-lived signed streaming CSV download URL for all matching downloaded documents."""
+    """Mint a short-lived signed streaming CSV download URL (supports optional Internal AI
+    Scanner columns and High-AI False-Positive threshold filtering)."""
     q = _query_downloaded_documents(
         db,
         repository_id=payload.repository_id,
         campaign_id=payload.campaign_id,
         included_only=payload.included_only,
         extracted_only=payload.extracted_only,
+        min_internal_ai_pct=payload.min_internal_ai_pct,
     )
     row_count = q.count()
     if row_count == 0:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="No downloaded documents match this export filter.",
+            detail="No downloaded documents match this export filter (run the AI Scanner first if filtering by High-AI threshold).",
         )
     tok = _create_features_dl_token(user)
-    params = [f"dl_token={tok}"]
+    params = [f"dl_token={tok}", f"include_internal_ai={'true' if payload.include_internal_ai else 'false'}"]
     if payload.repository_id:
         params.append(f"repository_id={payload.repository_id}")
     if payload.campaign_id:
@@ -400,13 +760,22 @@ def create_features_csv_download_link(
         params.append("included_only=true")
     if payload.extracted_only:
         params.append("extracted_only=true")
+    if payload.min_internal_ai_pct is not None:
+        params.append(f"min_internal_ai_pct={payload.min_internal_ai_pct}")
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    fname = f"thesis_stylometric_features_and_ai_detectors_{ts}.csv"
+    prefix = f"high_ai_false_positives_ge{int(payload.min_internal_ai_pct)}pct" if payload.min_internal_ai_pct is not None else "thesis_features_and_ai_detectors"
+    fname = f"{prefix}_{ts}.csv"
+    col_cnt = len(
+        THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS
+        if payload.include_internal_ai
+        else THESIS_DOCUMENT_FEATURES_CSV_COLUMNS
+    )
     return {
         "download_url": f"/api/features/export-csv?{'&'.join(params)}",
         "filename": fname,
         "row_count": row_count,
-        "column_count": len(THESIS_DOCUMENT_FEATURES_CSV_COLUMNS),
+        "column_count": col_cnt,
     }
 
 
@@ -417,15 +786,16 @@ def download_thesis_features_csv(
     campaign_id: Optional[int] = None,
     included_only: bool = False,
     extracted_only: bool = False,
+    include_internal_ai: bool = True,
+    min_internal_ai_pct: Optional[float] = None,
     dl_token: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
-    """Stream the complete Thesis Features + 5 AI Detectors CSV directly to the user's drive.
-    Columns: file_name, university, date_published, metadata, 134 thesis stylometric/linguistic
-    features, and prediction columns for Drillbit, Turnitin, GPTZero, QuillBot, and Copyleaks."""
+    """Stream the Thesis Features + Internal AI Scanner + 5 External AI Detectors CSV directly to drive."""
     _authorize_features_dl(request, dl_token, db)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    fname = f"thesis_stylometric_features_and_ai_detectors_{ts}.csv"
+    prefix = f"high_ai_false_positives_ge{int(min_internal_ai_pct)}pct" if min_internal_ai_pct is not None else "thesis_features_and_ai_detectors"
+    fname = f"{prefix}_{ts}.csv"
     return StreamingResponse(
         iter_thesis_features_csv(
             db,
@@ -433,6 +803,8 @@ def download_thesis_features_csv(
             campaign_id=campaign_id,
             included_only=included_only,
             extracted_only=extracted_only,
+            include_internal_ai=include_internal_ai,
+            min_internal_ai_pct=min_internal_ai_pct,
         ),
         media_type="text/csv; charset=utf-8",
         headers={
@@ -441,6 +813,95 @@ def download_thesis_features_csv(
             "Cache-Control": "no-store",
         },
     )
+
+
+@router.post("/high-ai-pdfs-ticket")
+def create_high_ai_false_positives_pdfs_ticket(
+    payload: HighAiPdfsTicketRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Create a zero-copy Streaming ZIP64 download ticket containing ONLY the original PDFs
+    of pre-AI documents flagged with internal_ai_score_pct >= threshold, sorted highest-AI-first,
+    so the researcher can focus external AI detector testing directly on false-positive candidates."""
+    q = _query_downloaded_documents(
+        db,
+        repository_id=payload.repository_id,
+        campaign_id=payload.campaign_id,
+        included_only=payload.included_only,
+        min_internal_ai_pct=payload.min_internal_ai_pct,
+    ).order_by(DocumentFile.internal_ai_score_pct.desc(), DocumentFile.id.asc())
+
+    docs = q.all()
+    settings = get_settings()
+    data_root = settings.data_dir.resolve()
+    file_pairs: List[Tuple[Path, str]] = []
+    total_bytes = 0
+    seen_real: set[str] = set()
+    seen_arc: set[str] = set()
+
+    for doc in docs:
+        if not doc.local_path:
+            continue
+        p = Path(doc.local_path).resolve()
+        try:
+            p.relative_to(data_root)
+        except ValueError:
+            continue
+        if not p.is_file() or str(p) in seen_real:
+            continue
+        seen_real.add(str(p))
+
+        sub = doc.submission
+        univ, _rname = _resolve_university(doc, sub, db)
+        _dp, yr, _ds = _resolve_publication_date(sub)
+        ai_tag = f"{int(round(doc.internal_ai_score_pct or 0)):03d}pct"
+        arc = f"{_slug(univ, 'University', 40)}/{yr or 'Undated'}/{ai_tag}_DOC_{doc.id:05d}_{p.name}"
+        if arc in seen_arc:
+            arc = f"{_slug(univ, 'University', 40)}/{yr or 'Undated'}/{ai_tag}_DOC_{doc.id:05d}_{len(file_pairs)}_{p.name}"
+        seen_arc.add(arc)
+        file_pairs.append((p, arc))
+        total_bytes += int(p.stat().st_size)
+
+    if not file_pairs:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No documents found with Internal AI Score >= {payload.min_internal_ai_pct}%. Run 'Scan All Documents' first or lower the threshold.",
+        )
+
+    builder = StreamingZip64Builder.from_paths(file_pairs)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    fname = f"High_AI_False_Positives_ge{int(payload.min_internal_ai_pct)}pct_PDFs_{ts}.zip"
+    ticket = store_download_ticket(
+        {
+            "user_id": user.id,
+            "filename": fname,
+            "files": [[str(p), arc] for p, arc in file_pairs],
+        },
+        ttl_seconds=1800,
+    )
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.high_ai_pdfs_downloaded",
+        resource_type="document_file",
+        request=request,
+        details={
+            "min_internal_ai_pct": payload.min_internal_ai_pct,
+            "file_count": len(file_pairs),
+            "total_bytes": total_bytes,
+        },
+    )
+    db.commit()
+    return {
+        "ticket": ticket,
+        "download_url": f"/api/documents/stream-archive/{ticket}",
+        "filename": fname,
+        "file_count": len(file_pairs),
+        "total_bytes": total_bytes,
+        "estimated_zip_bytes": builder.total_size,
+    }
 
 
 @router.get("/codebook-csv")

@@ -42,6 +42,20 @@ from backend.app.services.view_a_processor import (
     save_immutable_view_files,
 )
 
+INTERNAL_AI_CSV_COLUMNS: List[str] = [
+    "internal_ai_score_pct",
+    "internal_ai_band",
+    "internal_ai_fp_flag",
+    "internal_roberta_ai_pct",
+    "internal_roberta_max_chunk_pct",
+    "internal_roberta_flagged_chunks_pct",
+    "internal_fast_detectgpt_ai_pct",
+    "internal_fast_detectgpt_curvature",
+    "internal_neural_perplexity",
+    "internal_gltr_top10_pct",
+    "internal_scanner_engine",
+]
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -100,6 +114,10 @@ THESIS_AI_DETECTOR_COLUMNS: List[str] = [
 
 THESIS_DOCUMENT_FEATURES_CSV_COLUMNS: List[str] = (
     THESIS_METADATA_COLUMNS + STYLOMETRIC_AI_CSV_COLUMNS + THESIS_AI_DETECTOR_COLUMNS
+)
+
+THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS: List[str] = (
+    THESIS_METADATA_COLUMNS + STYLOMETRIC_AI_CSV_COLUMNS + INTERNAL_AI_CSV_COLUMNS + THESIS_AI_DETECTOR_COLUMNS
 )
 
 # Progress tracking store (Redis-backed with process-local fallback for SQLite tests)
@@ -206,6 +224,7 @@ def _query_downloaded_documents(
     document_ids: Optional[List[int]] = None,
     included_only: bool = False,
     extracted_only: bool = False,
+    min_internal_ai_pct: Optional[float] = None,
     search: Optional[str] = None,
 ):
     q = (
@@ -228,6 +247,11 @@ def _query_downloaded_documents(
         q = q.filter(DocumentFile.eligibility_status == "INCLUDED")
     if extracted_only:
         q = q.filter(DocumentFile.stylometric_features.isnot(None))
+    if min_internal_ai_pct is not None:
+        q = q.filter(
+            DocumentFile.internal_ai_score_pct.isnot(None),
+            DocumentFile.internal_ai_score_pct >= float(min_internal_ai_pct),
+        )
     if search and search.strip():
         term = f"%{search.strip()}%"
         q = q.filter(
@@ -444,14 +468,36 @@ def _compute_detector_summary(det_scores: Optional[Dict[str, Any]], threshold_pc
     return out
 
 
-def build_document_feature_csv_row(db: Session, doc: DocumentFile) -> Dict[str, Any]:
-    """Assemble one complete flat row (Metadata + 134 Thesis Features + 5 AI Detector columns)."""
+def _flatten_doc_internal_ai(doc: DocumentFile) -> Dict[str, Any]:
+    scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else {}
+    if doc.internal_ai_score_pct is None and not scan:
+        return {col: "" for col in INTERNAL_AI_CSV_COLUMNS}
+    score = doc.internal_ai_score_pct if doc.internal_ai_score_pct is not None else scan.get("internal_ai_score_pct", "")
+    band = doc.internal_ai_band or scan.get("internal_ai_band", "")
+    return {
+        "internal_ai_score_pct": score,
+        "internal_ai_band": band,
+        "internal_ai_fp_flag": scan.get("internal_ai_fp_flag", (1 if isinstance(score, (int, float)) and score >= 50.0 else 0)),
+        "internal_roberta_ai_pct": scan.get("roberta_ai_pct", "") if scan.get("roberta_ai_pct") is not None else "",
+        "internal_roberta_max_chunk_pct": scan.get("roberta_max_chunk_pct", "") if scan.get("roberta_max_chunk_pct") is not None else "",
+        "internal_roberta_flagged_chunks_pct": scan.get("roberta_flagged_chunks_pct", "") if scan.get("roberta_flagged_chunks_pct") is not None else "",
+        "internal_fast_detectgpt_ai_pct": scan.get("fast_detectgpt_ai_pct", "") if scan.get("fast_detectgpt_ai_pct") is not None else "",
+        "internal_fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature", "") if scan.get("fast_detectgpt_curvature") is not None else "",
+        "internal_neural_perplexity": scan.get("neural_perplexity", "") if scan.get("neural_perplexity") is not None else "",
+        "internal_gltr_top10_pct": scan.get("gltr_top10_pct", "") if scan.get("gltr_top10_pct") is not None else "",
+        "internal_scanner_engine": scan.get("scanner_engine", ""),
+    }
+
+
+def build_document_feature_csv_row(db: Session, doc: DocumentFile, *, include_internal_ai: bool = True) -> Dict[str, Any]:
+    """Assemble one complete flat row (Metadata + 140 Thesis Features + optional Internal AI Scanner + 5 AI Detector columns)."""
     sub = doc.submission
     university, repo_name = _resolve_university(doc, sub, db)
     date_pub, yr_pub, date_src = _resolve_publication_date(sub)
     feats = doc.stylometric_features if isinstance(doc.stylometric_features, dict) else None
     flat_feats = flatten_stylometric_and_ai_columns(feats)
     det_cols = _compute_detector_summary(doc.detector_scores_json)
+    int_ai_cols = _flatten_doc_internal_ai(doc) if include_internal_ai else {}
 
     wc = int((feats or {}).get("word_count") or doc.view_a_word_count or doc.word_count or 0)
     file_name = Path(doc.local_path).name if doc.local_path else (doc.original_filename or f"DOC_{doc.id:06d}.pdf")
@@ -479,7 +525,7 @@ def build_document_feature_csv_row(db: Session, doc: DocumentFile) -> Dict[str, 
         "source_url": (sub.submission_url if sub else "") or doc.download_url or "",
         "sha256_checksum": doc.sha256_checksum or "",
     }
-    return {**meta, **flat_feats, **det_cols}
+    return {**meta, **flat_feats, **int_ai_cols, **det_cols}
 
 
 def iter_thesis_features_csv(
@@ -490,10 +536,12 @@ def iter_thesis_features_csv(
     document_ids: Optional[List[int]] = None,
     included_only: bool = False,
     extracted_only: bool = False,
+    include_internal_ai: bool = True,
+    min_internal_ai_pct: Optional[float] = None,
 ) -> Iterable[bytes]:
     """Stream UTF-8-BOM CSV (Excel, Pandas, R, SPSS compatible) of all matching downloaded
-    documents with file_name, university, date_published, 134 thesis features, and the
-    5 AI detector columns (Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks)."""
+    documents with file_name, university, date_published, 140 thesis features, optional
+    Internal Neural AI Scanner columns, and the 5 external AI detector columns."""
     q = _query_downloaded_documents(
         db,
         repository_id=repository_id,
@@ -501,13 +549,23 @@ def iter_thesis_features_csv(
         document_ids=document_ids,
         included_only=included_only,
         extracted_only=extracted_only,
-    ).order_by(DocumentFile.id.asc())
+        min_internal_ai_pct=min_internal_ai_pct,
+    )
+    if min_internal_ai_pct is not None:
+        q = q.order_by(DocumentFile.internal_ai_score_pct.desc().nullslast(), DocumentFile.id.asc())
+    else:
+        q = q.order_by(DocumentFile.id.asc())
 
-    # UTF-8 BOM ensures Excel opens Unicode characters & clean columns automatically
+    fieldnames = (
+        THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS
+        if include_internal_ai
+        else THESIS_DOCUMENT_FEATURES_CSV_COLUMNS
+    )
+
     buf = io.StringIO()
     writer = csv.DictWriter(
         buf,
-        fieldnames=THESIS_DOCUMENT_FEATURES_CSV_COLUMNS,
+        fieldnames=fieldnames,
         extrasaction="ignore",
         quoting=csv.QUOTE_MINIMAL,
     )
@@ -518,11 +576,11 @@ def iter_thesis_features_csv(
         buf = io.StringIO()
         writer = csv.DictWriter(
             buf,
-            fieldnames=THESIS_DOCUMENT_FEATURES_CSV_COLUMNS,
+            fieldnames=fieldnames,
             extrasaction="ignore",
             quoting=csv.QUOTE_MINIMAL,
         )
-        writer.writerow(build_document_feature_csv_row(db, doc))
+        writer.writerow(build_document_feature_csv_row(db, doc, include_internal_ai=include_internal_ai))
         yield buf.getvalue().encode("utf-8")
 
 
@@ -673,12 +731,26 @@ def build_thesis_feature_report(
     failed_docs = [d for d in docs if d.feature_extraction_error and not d.stylometric_features]
 
     flat_rows: List[Dict[str, Any]] = []
+    internal_ai_scores: List[float] = []
+    internal_high_cnt = 0
+    internal_mod_cnt = 0
+    internal_low_cnt = 0
     for d in extracted_docs:
         flat = flatten_stylometric_and_ai_columns(d.stylometric_features)
         det = _compute_detector_summary(d.detector_scores_json, threshold_pct=fp_threshold_pct)
         row = {**flat, **det}
         if det["any_detector_false_positive"] in (0, 1):
             row["is_false_positive"] = bool(det["any_detector_false_positive"])
+        if d.internal_ai_score_pct is not None:
+            sc = float(d.internal_ai_score_pct)
+            internal_ai_scores.append(sc)
+            row["internal_is_false_positive"] = sc >= 50.0
+            if sc >= 50.0:
+                internal_high_cnt += 1
+            elif sc >= 20.0:
+                internal_mod_cnt += 1
+            else:
+                internal_low_cnt += 1
         flat_rows.append(row)
 
     # Dimension-level descriptive statistics (N, mean, sd, median, min, max)
@@ -741,23 +813,36 @@ def build_thesis_feature_report(
             }
         )
 
-    # Ranked Cohen's d feature comparison (False Positives vs True Negatives)
+    # Ranked Cohen's d feature comparison (External Detectors & Internal AI Scanner False Positives vs Human-OK)
     fp_drivers = compute_false_positive_feature_comparison(flat_rows, group_key="is_false_positive")
+    internal_fp_drivers = compute_false_positive_feature_comparison(flat_rows, group_key="internal_is_false_positive")
 
     return {
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "total_feature_columns": len(STYLOMETRIC_AI_CSV_COLUMNS),
-        "total_csv_columns": len(THESIS_DOCUMENT_FEATURES_CSV_COLUMNS),
+        "total_csv_columns": len(THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS),
         "total_downloaded_documents": total_downloaded,
         "extracted_documents": len(extracted_docs),
         "current_v4_documents": len(v4_docs),
         "pending_extraction": max(0, total_downloaded - len(v4_docs)),
         "failed_extraction": len(failed_docs),
         "documents_with_detector_scores": docs_with_any_detector,
+        "internal_ai_summary": {
+            "scanned_count": len(internal_ai_scores),
+            "pending_scan_count": max(0, total_downloaded - len(internal_ai_scores)),
+            "high_fp_count_50": internal_high_cnt,
+            "moderate_fp_count_20_49": internal_mod_cnt,
+            "low_human_count": internal_low_cnt,
+            "flagged_20_plus_count": internal_high_cnt + internal_mod_cnt,
+            "high_fp_rate_pct": round((internal_high_cnt / len(internal_ai_scores)) * 100.0, 2) if internal_ai_scores else None,
+            "mean_ai_pct": round(statistics.fmean(internal_ai_scores), 2) if internal_ai_scores else None,
+            "median_ai_pct": round(statistics.median(internal_ai_scores), 2) if internal_ai_scores else None,
+        },
         "fp_threshold_pct": fp_threshold_pct,
         "dimensions": dim_summaries,
         "detectors": detector_summary,
         "top_false_positive_drivers": fp_drivers[:30],
+        "internal_ai_false_positive_drivers": internal_fp_drivers[:30],
     }
 
 

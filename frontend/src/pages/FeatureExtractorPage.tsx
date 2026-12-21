@@ -3,19 +3,23 @@ import {
   BarChart3,
   BookOpen,
   CheckCircle2,
+  Cpu,
   Download,
   FileSpreadsheet,
+  FileUp,
   FlaskConical,
+  FolderArchive,
   Loader2,
   Play,
   RefreshCw,
   Save,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   Upload,
   X,
 } from 'lucide-react';
-import { apiRequest, getToken, triggerBrowserDownload } from '../lib/api';
+import { apiRequest, formatBytes, getToken, triggerBrowserDownload } from '../lib/api';
 import type { Repository } from '../types';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
@@ -28,6 +32,34 @@ const DETECTOR_FIELDS = [
   { key: 'copyleaks_ai_pct', label: 'Copyleaks (%)' },
 ] as const;
 
+const DISCIPLINE_OPTIONS = [
+  '',
+  'Computing & Engineering',
+  'Natural & Health Sciences',
+  'Business & Economics',
+  'Humanities, Education & Social Sciences',
+];
+
+const DOC_TYPE_OPTIONS = [
+  '',
+  'Undergraduate Project',
+  "Master's Thesis",
+  'Doctoral Dissertation',
+];
+
+function aiScoreBadgeClasses(score?: number | null): string {
+  if (score === null || score === undefined) {
+    return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+  }
+  if (score >= 50) {
+    return 'bg-red-100 text-red-800 border border-red-200 dark:bg-red-950/70 dark:text-red-300 dark:border-red-900';
+  }
+  if (score >= 20) {
+    return 'bg-amber-100 text-amber-800 border border-amber-200 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-900';
+  }
+  return 'bg-emerald-100 text-emerald-800 border border-emerald-200 dark:bg-emerald-950/70 dark:text-emerald-300 dark:border-emerald-900';
+}
+
 export const FeatureExtractorPage: React.FC = () => {
   const [repos, setRepos] = useState<Repository[]>([]);
   const [campaigns, setCampaigns] = useState<any[]>([]);
@@ -38,32 +70,54 @@ export const FeatureExtractorPage: React.FC = () => {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
 
-  // Scope filters
+  // Scope filters & options
   const [search, setSearch] = useState('');
   const [repoFilter, setRepoFilter] = useState('');
   const [campaignFilter, setCampaignFilter] = useState('');
   const [includedOnly, setIncludedOnly] = useState(false);
   const [forceReextract, setForceReextract] = useState(false);
+  const [includeInternalAiCsv, setIncludeInternalAiCsv] = useState(true);
+  const [sortBy, setSortBy] = useState<'recent' | 'ai_score_desc' | 'ai_score_asc'>('ai_score_desc');
+  const [highAiThreshold, setHighAiThreshold] = useState<number>(50);
+  const [filterHighAiOnly, setFilterHighAiOnly] = useState(false);
 
   // Active tab
   const [activeTab, setActiveTab] = useState<'documents' | 'report' | 'detectors'>('documents');
 
-  // Extraction job polling
+  // Background job polling (Feature Extraction & Internal AI Scanner)
   const [jobProgress, setJobProgress] = useState<any | null>(null);
+  const [aiScanProgress, setAiScanProgress] = useState<any | null>(null);
   const [startingExtract, setStartingExtract] = useState(false);
+  const [startingAiScan, setStartingAiScan] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
+  const [exportingHighAi, setExportingHighAi] = useState<'csv' | 'pdfs' | null>(null);
   const [importingCsv, setImportingCsv] = useState(false);
   const [loading, setLoading] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Inspector & inline detector editor modal
+  // Feature Inspector & Detector Entry Modal
   const [inspectDetail, setInspectDetail] = useState<any | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detForm, setDetForm] = useState<Record<string, string>>({});
   const [savingDet, setSavingDet] = useState(false);
 
+  // Single-Document Internal AI Scanner Inspector Modal
+  const [aiModalData, setAiModalData] = useState<any | null>(null);
+  const [scanningDocId, setScanningDocId] = useState<number | null>(null);
+
+  // Upload Document Modal
+  const [showUploadModal, setShowUploadModal] = useState(false);
+  const [uploadFiles, setUploadFiles] = useState<File[]>([]);
+  const [uploadUniversity, setUploadUniversity] = useState('University of Nairobi');
+  const [uploadDatePub, setUploadDatePub] = useState('2018');
+  const [uploadDiscipline, setUploadDiscipline] = useState('');
+  const [uploadDocType, setUploadDocType] = useState("Master's Thesis");
+  const [uploadRunAi, setUploadRunAi] = useState(true);
+  const [uploadingDocs, setUploadingDocs] = useState(false);
+
   const pollTimerRef = useRef<number | null>(null);
+  const aiPollTimerRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const buildFilterQs = (includePaging = false) => {
@@ -75,6 +129,8 @@ export const FeatureExtractorPage: React.FC = () => {
     if (includePaging) {
       qs.set('page', String(page));
       qs.set('page_size', String(pageSize));
+      qs.set('sort_by', sortBy);
+      if (filterHighAiOnly) qs.set('min_internal_ai_pct', String(highAiThreshold));
     }
     return qs.toString();
   };
@@ -118,30 +174,53 @@ export const FeatureExtractorPage: React.FC = () => {
         setJobProgress(st);
         if (st.status === 'running') {
           if (pollTimerRef.current) window.clearTimeout(pollTimerRef.current);
-          pollTimerRef.current = window.setTimeout(() => pollJobStatus(st.job_id), 2000);
+          pollTimerRef.current = window.setTimeout(() => pollJobStatus(st.job_id), 2500);
         } else if (st.status === 'completed') {
           setStatusBanner(
-            `Feature extraction completed in ${st.elapsed_seconds}s: ${st.extracted} newly extracted, ${st.skipped_cached} cached, ${st.failed} failed out of ${st.total} downloaded documents.`
+            `Feature extraction completed in ${st.elapsed_seconds}s: ${st.extracted} extracted, ${st.skipped_cached} cached, ${st.failed} failed out of ${st.total} documents.`
           );
           await loadData();
         }
       }
     } catch {
-      // Ignore transient poll errors
+      // Ignore transient poll error
+    }
+  };
+
+  const pollAiScanStatus = async (jid?: string) => {
+    try {
+      const qs = jid ? `?job_id=${encodeURIComponent(jid)}` : '';
+      const st = await apiRequest<any>(`/api/features/ai-scan/status${qs}`);
+      if (st && st.status && st.status !== 'idle') {
+        setAiScanProgress(st);
+        if (st.status === 'running') {
+          if (aiPollTimerRef.current) window.clearTimeout(aiPollTimerRef.current);
+          aiPollTimerRef.current = window.setTimeout(() => pollAiScanStatus(st.job_id), 2500);
+        } else if (st.status === 'completed') {
+          setStatusBanner(
+            `Internal AI Scanner completed in ${st.elapsed_seconds}s: ${st.scanned} scanned, ${st.skipped_cached} cached (${st.high_fp_count} High FP Risk >=50%, ${st.moderate_fp_count} Moderate 20-49%, ${st.low_count} Human-Like <20%).`
+          );
+          await loadData();
+        }
+      }
+    } catch {
+      // Ignore transient poll error
     }
   };
 
   useEffect(() => {
     loadMetadataSources();
     pollJobStatus();
+    pollAiScanStatus();
     return () => {
       if (pollTimerRef.current) window.clearTimeout(pollTimerRef.current);
+      if (aiPollTimerRef.current) window.clearTimeout(aiPollTimerRef.current);
     };
   }, []);
 
   useEffect(() => {
     loadData();
-  }, [page, pageSize, repoFilter, campaignFilter, includedOnly]);
+  }, [page, pageSize, repoFilter, campaignFilter, includedOnly, sortBy, filterHighAiOnly, highAiThreshold]);
 
   const handleStartExtraction = async () => {
     setError(null);
@@ -157,9 +236,7 @@ export const FeatureExtractorPage: React.FC = () => {
           use_spacy: true,
         }),
       });
-      setStatusBanner(
-        `Started v4.0 thesis feature extraction across ${res.total_matching.toLocaleString()} downloaded document(s) in the background.`
-      );
+      setStatusBanner(`Started v4.0 feature extraction across ${res.total_matching.toLocaleString()} document(s).`);
       setJobProgress({
         job_id: res.job_id,
         status: 'running',
@@ -178,9 +255,112 @@ export const FeatureExtractorPage: React.FC = () => {
     }
   };
 
-  const handleDownloadCsv = async () => {
+  const handleStartBulkAiScan = async () => {
     setError(null);
-    setExportingCsv(true);
+    setStartingAiScan(true);
+    try {
+      const res = await apiRequest<any>('/api/features/ai-scan', {
+        method: 'POST',
+        body: JSON.stringify({
+          repository_id: repoFilter ? Number(repoFilter) : null,
+          campaign_id: campaignFilter ? Number(campaignFilter) : null,
+          included_only: includedOnly,
+          force_rescan: forceReextract,
+          use_neural: true,
+        }),
+      });
+      setStatusBanner(
+        `Started Internal Neural AI Scanner (RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR) across ${res.total_matching.toLocaleString()} document(s).`
+      );
+      setAiScanProgress({
+        job_id: res.job_id,
+        status: 'running',
+        total: res.total_matching,
+        processed: 0,
+        scanned: 0,
+        skipped_cached: 0,
+        failed: 0,
+        high_fp_count: 0,
+        moderate_fp_count: 0,
+        low_count: 0,
+        current_file: 'Loading RoBERTa-HC3 + DistilGPT2 models...',
+      });
+      pollAiScanStatus(res.job_id);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setStartingAiScan(false);
+    }
+  };
+
+  const handleScanSingleDocAi = async (docFileId: number, forceRescan = false) => {
+    setError(null);
+    setScanningDocId(docFileId);
+    try {
+      const res = await apiRequest<any>(
+        `/api/features/documents/${docFileId}/ai-scan?force_rescan=${forceRescan ? 'true' : 'false'}&use_neural=true`,
+        { method: 'POST' }
+      );
+      setAiModalData(res);
+      setStatusBanner(
+        `Internal AI Scan for "${res.file_name}": ${res.internal_ai_score_pct}% (${res.internal_ai_band}).`
+      );
+      await loadData();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setScanningDocId(null);
+    }
+  };
+
+  const handleUploadDocuments = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (uploadFiles.length === 0) {
+      setError('Select at least one PDF, DOCX, or TXT file to upload.');
+      return;
+    }
+    setError(null);
+    setUploadingDocs(true);
+    try {
+      const form = new FormData();
+      uploadFiles.forEach((f) => form.append('files', f));
+      form.append('university', uploadUniversity.trim() || 'Uploaded Thesis Corpus');
+      if (uploadDatePub.trim()) form.append('date_published', uploadDatePub.trim());
+      if (uploadDiscipline) form.append('discipline', uploadDiscipline);
+      if (uploadDocType) form.append('doc_type', uploadDocType);
+      form.append('run_ai_scan', String(uploadRunAi));
+      form.append('use_neural', 'true');
+
+      const token = getToken();
+      const resp = await fetch(`${API_BASE}/api/features/upload-document`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || `Upload failed (${resp.status})`);
+      const okDocs = (data.results || []).filter((r: any) => r.status === 'processed');
+      const firstAi = okDocs[0]?.internal_ai_score_pct;
+      setStatusBanner(
+        `Uploaded & processed ${okDocs.length}/${data.uploaded_count} document(s) into the Thesis Feature Extractor${
+          firstAi !== null && firstAi !== undefined ? ` (first doc AI score: ${firstAi}%)` : ''
+        }.`
+      );
+      setShowUploadModal(false);
+      setUploadFiles([]);
+      await loadMetadataSources();
+      await loadData();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setUploadingDocs(false);
+    }
+  };
+
+  const handleDownloadCsv = async (minAi?: number) => {
+    setError(null);
+    if (minAi !== undefined) setExportingHighAi('csv');
+    else setExportingCsv(true);
     try {
       const link = await apiRequest<any>('/api/features/export-csv-link', {
         method: 'POST',
@@ -189,16 +369,45 @@ export const FeatureExtractorPage: React.FC = () => {
           campaign_id: campaignFilter ? Number(campaignFilter) : null,
           included_only: includedOnly,
           extracted_only: false,
+          include_internal_ai: minAi !== undefined ? true : includeInternalAiCsv,
+          min_internal_ai_pct: minAi ?? null,
         }),
       });
       triggerBrowserDownload(link.download_url, link.filename);
       setStatusBanner(
-        `Streaming Thesis Features + 5 AI Detectors CSV (${link.row_count.toLocaleString()} documents x ${link.column_count} columns: file_name, university, date_published, 134 thesis features + Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks).`
+        `Streaming ${
+          minAi !== undefined ? `High-AI False Positives (>=${minAi}%)` : 'Master Thesis Features + AI Detectors'
+        } CSV (${link.row_count.toLocaleString()} documents x ${link.column_count} columns).`
       );
     } catch (err: any) {
       setError(err.message);
     } finally {
       setExportingCsv(false);
+      setExportingHighAi(null);
+    }
+  };
+
+  const handleDownloadHighAiPdfs = async () => {
+    setError(null);
+    setExportingHighAi('pdfs');
+    try {
+      const tkt = await apiRequest<any>('/api/features/high-ai-pdfs-ticket', {
+        method: 'POST',
+        body: JSON.stringify({
+          repository_id: repoFilter ? Number(repoFilter) : null,
+          campaign_id: campaignFilter ? Number(campaignFilter) : null,
+          included_only: includedOnly,
+          min_internal_ai_pct: highAiThreshold,
+        }),
+      });
+      triggerBrowserDownload(tkt.download_url, tkt.filename);
+      setStatusBanner(
+        `Streaming ${tkt.file_count.toLocaleString()} High-AI False-Positive PDF(s) (>=${highAiThreshold}%, ${formatBytes(tkt.estimated_zip_bytes)}) directly to your drive.`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setExportingHighAi(null);
     }
   };
 
@@ -239,7 +448,7 @@ export const FeatureExtractorPage: React.FC = () => {
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.detail || `Import failed (${resp.status})`);
       setStatusBanner(
-        `Imported AI detector predictions from "${file.name}": ${data.matched_updated} document(s) updated (${data.rows_read} rows read, ${data.unmatched_rows} unmatched). False-Positive Rates & Cohen's d drivers updated.`
+        `Imported AI detector predictions from "${file.name}": ${data.matched_updated} document(s) updated (${data.rows_read} rows read).`
       );
       setActiveTab('detectors');
       await loadData();
@@ -291,7 +500,7 @@ export const FeatureExtractorPage: React.FC = () => {
         body: JSON.stringify(body),
       });
       setInspectDetail({ ...inspectDetail, detector_scores: res.detector_scores });
-      setStatusBanner(`Saved AI detector scores for ${inspectDetail.file_name}.`);
+      setStatusBanner(`Saved external AI detector scores for ${inspectDetail.file_name}.`);
       await loadData();
     } catch (err: any) {
       setError(err.message);
@@ -304,6 +513,11 @@ export const FeatureExtractorPage: React.FC = () => {
     jobProgress && jobProgress.total > 0
       ? Math.min(100, Math.round((jobProgress.processed / jobProgress.total) * 100))
       : 0;
+  const aiPctProgress =
+    aiScanProgress && aiScanProgress.total > 0
+      ? Math.min(100, Math.round((aiScanProgress.processed / aiScanProgress.total) * 100))
+      : 0;
+  const aiSummary = report?.internal_ai_summary || {};
 
   return (
     <div className="space-y-6">
@@ -311,13 +525,29 @@ export const FeatureExtractorPage: React.FC = () => {
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Thesis Feature Extractor &amp; AI Detector Dataset
+            Thesis Feature Extractor &amp; Internal AI Scanner
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Extract all 134 Chapter 1–3 stylometric, linguistic, burstiness, syntactic, readability, entropy/perplexity, and Kenyan/L2 academic writing features for every downloaded document — and export the master CSV with columns for Drillbit, Turnitin, GPTZero (ChatGPT Zero), QuillBot, and Copyleaks.
+            Extract all 140 Chapter 1–3 stylometric, burstiness &amp; Kenyan/L2 features, scan every pre-AI document with the built-in open-source neural ensemble (RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR), isolate High-AI false positives for focused study, and export the master CSV with Drillbit, Turnitin, GPTZero, QuillBot &amp; Copyleaks columns.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={startingAiScan || aiScanProgress?.status === 'running'}
+            onClick={handleStartBulkAiScan}
+            className="btn-primary bg-rose-600 hover:bg-rose-700 text-xs"
+            title="Run the built-in open-source Neural Ensemble AI Detector (RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR) across all matching downloaded documents"
+          >
+            {startingAiScan || aiScanProgress?.status === 'running' ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Cpu className="h-4 w-4" />
+            )}
+            {aiScanProgress?.status === 'running'
+              ? `Scanning AI (${aiScanProgress.processed}/${aiScanProgress.total})...`
+              : 'Scan All Documents (AI Score)'}
+          </button>
           <button
             type="button"
             disabled={startingExtract || jobProgress?.status === 'running'}
@@ -331,26 +561,26 @@ export const FeatureExtractorPage: React.FC = () => {
             )}
             {jobProgress?.status === 'running'
               ? `Extracting (${jobProgress.processed}/${jobProgress.total})...`
-              : 'Extract Features for All Downloaded Docs'}
+              : 'Extract 140 Features'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowUploadModal(true)}
+            className="btn-secondary text-xs"
+            title="Upload PDF, DOCX, or TXT documents directly into the Thesis Feature Extractor & AI Scanner"
+          >
+            <FileUp className="h-4 w-4" />
+            Upload Document
           </button>
           <button
             type="button"
             disabled={exportingCsv}
-            onClick={handleDownloadCsv}
+            onClick={() => handleDownloadCsv()}
             className="btn-primary bg-emerald-600 hover:bg-emerald-700 text-xs"
-            title="Download CSV with file_name, university, date_published, 134 thesis features + Drillbit, Turnitin, GPTZero, QuillBot & Copyleaks columns"
+            title="Download CSV with file_name, university, date_published, 140 features, Internal AI Score + Drillbit, Turnitin, GPTZero, QuillBot & Copyleaks columns"
           >
             {exportingCsv ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}
-            Download Features + AI Detectors CSV
-          </button>
-          <button
-            type="button"
-            onClick={handleDownloadCodebook}
-            className="btn-secondary text-xs"
-            title="Download Chapter 3 Operationalization Codebook CSV mapping every feature to its dimension and hypothesis"
-          >
-            <BookOpen className="h-4 w-4" />
-            Codebook CSV
+            Download CSV
           </button>
           <input
             ref={fileInputRef}
@@ -364,10 +594,14 @@ export const FeatureExtractorPage: React.FC = () => {
             disabled={importingCsv}
             onClick={() => fileInputRef.current?.click()}
             className="btn-secondary text-xs"
-            title="Upload your completed CSV after running Drillbit, Turnitin, GPTZero, QuillBot & Copyleaks to compute False-Positive Rates and Cohen's d drivers"
+            title="Upload your completed CSV after running external detectors"
           >
             {importingCsv ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-            Import Filled Detector CSV
+            Import Detector CSV
+          </button>
+          <button type="button" onClick={handleDownloadCodebook} className="btn-secondary text-xs">
+            <BookOpen className="h-4 w-4" />
+            Codebook
           </button>
         </div>
       </div>
@@ -386,7 +620,30 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
-      {/* Live Extraction Progress Banner */}
+      {/* Live Internal AI Scanner Progress */}
+      {aiScanProgress && aiScanProgress.status === 'running' && (
+        <div className="card border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-semibold text-rose-900 dark:text-rose-200">
+              <Loader2 className="h-4 w-4 animate-spin text-rose-600" />
+              Internal Neural AI Scanner Running: {aiScanProgress.processed} / {aiScanProgress.total} ({aiPctProgress}%)
+            </div>
+            <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+              High FP (&ge;50%): <b className="text-red-600">{aiScanProgress.high_fp_count}</b> · Mod: {aiScanProgress.moderate_fp_count} · Low: {aiScanProgress.low_count} · {aiScanProgress.elapsed_seconds}s
+            </div>
+          </div>
+          <div className="h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+            <div className="h-full bg-rose-600 transition-all duration-300" style={{ width: `${aiPctProgress}%` }} />
+          </div>
+          {aiScanProgress.current_file && (
+            <div className="truncate font-mono text-[11px] text-slate-500">
+              Scanning: {aiScanProgress.current_file}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Live Feature Extraction Progress */}
       {jobProgress && jobProgress.status === 'running' && (
         <div className="card border-brand-200 bg-brand-50/50 p-4 dark:border-brand-900 dark:bg-brand-950/30 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -416,41 +673,105 @@ export const FeatureExtractorPage: React.FC = () => {
           <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
             {(report?.total_downloaded_documents ?? 0).toLocaleString()}
           </div>
-          <div className="text-[11px] text-slate-500">Matching current scope</div>
+          <div className="text-[11px] text-slate-500">
+            {(report?.current_v4_documents ?? 0).toLocaleString()} extracted (v4.0)
+          </div>
         </div>
         <div className="card p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Features Extracted (v4.0)</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-            {(report?.current_v4_documents ?? 0).toLocaleString()}
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Internal AI Scanned</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-brand-600 dark:text-brand-400">
+            {(aiSummary.scanned_count ?? 0).toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-500">
-            {(report?.pending_extraction ?? 0).toLocaleString()} pending · {(report?.failed_extraction ?? 0)} failed
+            {aiSummary.mean_ai_pct !== null && aiSummary.mean_ai_pct !== undefined
+              ? `Mean AI Score: ${aiSummary.mean_ai_pct}%`
+              : `${(aiSummary.pending_scan_count ?? 0).toLocaleString()} pending scan`}
+          </div>
+        </div>
+        <div className="card p-4 border-red-200/70 dark:border-red-900/50">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-red-600 dark:text-red-400">
+            High FP Risk (&ge;50% AI)
+          </div>
+          <div className="mt-1 font-mono text-2xl font-bold text-red-600 dark:text-red-400">
+            {(aiSummary.high_fp_count_50 ?? 0).toLocaleString()}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {aiSummary.high_fp_rate_pct !== null && aiSummary.high_fp_rate_pct !== undefined
+              ? `${aiSummary.high_fp_rate_pct}% False-Positive Rate`
+              : 'Pre-AI docs flagged high'}
           </div>
         </div>
         <div className="card p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Thesis Feature Schema</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-brand-600 dark:text-brand-400">
-            {report?.total_feature_columns ?? 134}
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-600 dark:text-amber-400">
+            Moderate / Borderline (20–49%)
           </div>
-          <div className="text-[11px] text-slate-500">Across 10 analytical dimensions</div>
-        </div>
-        <div className="card p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Master CSV Columns</div>
-          <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
-            {report?.total_csv_columns ?? 168}
-          </div>
-          <div className="text-[11px] text-slate-500">Metadata + Features + 5 Detectors</div>
-        </div>
-        <div className="card p-4">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Detector Scores Loaded</div>
           <div className="mt-1 font-mono text-2xl font-bold text-amber-600 dark:text-amber-400">
+            {(aiSummary.moderate_fp_count_20_49 ?? 0).toLocaleString()}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            {(aiSummary.low_human_count ?? 0).toLocaleString()} Low / Human-Like (&lt;20%)
+          </div>
+        </div>
+        <div className="card p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">External Detectors</div>
+          <div className="mt-1 font-mono text-2xl font-bold text-emerald-600 dark:text-emerald-400">
             {(report?.documents_with_detector_scores ?? 0).toLocaleString()}
           </div>
           <div className="text-[11px] text-slate-500">Drillbit · Turnitin · GPTZero · QuillBot · Copyleaks</div>
         </div>
       </div>
 
-      {/* Scope Filters */}
+      {/* High-AI False-Positive Focus Download Bar */}
+      <div className="card border-rose-200/80 bg-gradient-to-r from-rose-50/70 to-amber-50/40 p-4 dark:border-rose-900/60 dark:from-rose-950/30 dark:to-amber-950/20">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
+            <div>
+              <h2 className="text-xs font-bold uppercase tracking-wider text-rose-900 dark:text-rose-200">
+                False-Positive Thesis Focus Cohort (Pre-AI Documents Ranked High in AI Score)
+              </h2>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                Isolate and download ONLY the pre-AI documents flagged &ge;{highAiThreshold}% by the Internal Neural AI Scanner — export their full 140-feature CSV or stream their original PDFs as a ZIP for targeted Turnitin / Drillbit / GPTZero / QuillBot / Copyleaks verification.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
+              <span>Threshold:</span>
+              <select
+                value={highAiThreshold}
+                onChange={(e) => setHighAiThreshold(Number(e.target.value))}
+                className="input-field py-1 font-mono text-xs"
+              >
+                <option value={20}>&ge; 20% AI</option>
+                <option value={35}>&ge; 35% AI</option>
+                <option value={50}>&ge; 50% AI (High FP)</option>
+                <option value={70}>&ge; 70% AI (Extreme FP)</option>
+              </select>
+            </label>
+            <button
+              type="button"
+              disabled={exportingHighAi !== null}
+              onClick={() => handleDownloadCsv(highAiThreshold)}
+              className="btn-primary bg-rose-600 hover:bg-rose-700 px-3 py-1.5 text-xs"
+            >
+              {exportingHighAi === 'csv' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+              Download High-AI CSV (&ge;{highAiThreshold}%)
+            </button>
+            <button
+              type="button"
+              disabled={exportingHighAi !== null}
+              onClick={handleDownloadHighAiPdfs}
+              className="btn-secondary border-rose-300 text-rose-800 hover:bg-rose-100 dark:border-rose-800 dark:text-rose-200 px-3 py-1.5 text-xs"
+            >
+              {exportingHighAi === 'pdfs' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderArchive className="h-3.5 w-3.5" />}
+              Download High-AI PDFs (ZIP)
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Scope Filters & CSV Options */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -459,7 +780,7 @@ export const FeatureExtractorPage: React.FC = () => {
         }}
         className="card p-4 space-y-3"
       >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
           <div className="relative lg:col-span-2">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
@@ -496,6 +817,18 @@ export const FeatureExtractorPage: React.FC = () => {
               <option key={c.id} value={c.id}>#{c.id}: {c.name}</option>
             ))}
           </select>
+          <select
+            value={sortBy}
+            onChange={(e) => {
+              setSortBy(e.target.value as any);
+              setPage(1);
+            }}
+            className="input-field text-xs"
+          >
+            <option value="ai_score_desc">Sort: Highest AI Score First</option>
+            <option value="recent">Sort: Most Recently Processed</option>
+            <option value="ai_score_asc">Sort: Lowest AI Score First</option>
+          </select>
           <div className="flex gap-2">
             <button type="submit" className="btn-primary flex-1 text-xs">Filter</button>
             <button type="button" onClick={loadData} className="btn-secondary px-2.5 text-xs" title="Refresh">
@@ -505,6 +838,27 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
           <div className="flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 font-medium text-brand-700 dark:text-brand-300">
+              <input
+                type="checkbox"
+                checked={includeInternalAiCsv}
+                onChange={(e) => setIncludeInternalAiCsv(e.target.checked)}
+                className="rounded border-slate-300 text-brand-600"
+              />
+              Include Internal AI Score Columns in CSV Download
+            </label>
+            <label className="inline-flex items-center gap-2 text-rose-700 dark:text-rose-300">
+              <input
+                type="checkbox"
+                checked={filterHighAiOnly}
+                onChange={(e) => {
+                  setFilterHighAiOnly(e.target.checked);
+                  setPage(1);
+                }}
+                className="rounded border-slate-300 text-rose-600"
+              />
+              Show High-AI Only (&ge;{highAiThreshold}%)
+            </label>
             <label className="inline-flex items-center gap-2">
               <input
                 type="checkbox"
@@ -515,7 +869,7 @@ export const FeatureExtractorPage: React.FC = () => {
                 }}
                 className="rounded border-slate-300 text-brand-600"
               />
-              Verified Pre-2021 INCLUDED Corpus Only
+              Verified Pre-2021 Only
             </label>
             <label className="inline-flex items-center gap-2">
               <input
@@ -524,7 +878,7 @@ export const FeatureExtractorPage: React.FC = () => {
                 onChange={(e) => setForceReextract(e.target.checked)}
                 className="rounded border-slate-300 text-brand-600"
               />
-              Force re-extract already-extracted docs
+              Force Re-scan/Re-extract
             </label>
           </div>
           <div className="flex items-center gap-2">
@@ -548,9 +902,9 @@ export const FeatureExtractorPage: React.FC = () => {
       {/* Tabs */}
       <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-2 dark:border-slate-800">
         {[
-          ['documents', 'Downloaded Documents & Extracted Features', FlaskConical],
+          ['documents', 'Documents, Internal AI Scores & Features', FlaskConical],
           ['report', 'Chapter 4 Corpus Feature Report (10 Dimensions)', BarChart3],
-          ['detectors', 'AI Detector False-Positive Analysis (5 Detectors)', SlidersHorizontal],
+          ['detectors', 'False-Positive Drivers (Internal AI + 5 External Detectors)', SlidersHorizontal],
         ].map(([key, label, IconComp]: any) => (
           <button
             key={key}
@@ -568,7 +922,7 @@ export const FeatureExtractorPage: React.FC = () => {
         ))}
       </div>
 
-      {/* TAB 1: Downloaded Documents Table */}
+      {/* TAB 1: Documents Table */}
       {activeTab === 'documents' && (
         <div className="card overflow-hidden">
           <div className="overflow-x-auto">
@@ -577,26 +931,27 @@ export const FeatureExtractorPage: React.FC = () => {
                 <tr>
                   <th className="px-4 py-3">File Name &amp; Title</th>
                   <th className="px-3 py-3">University &amp; Date</th>
-                  <th className="px-3 py-3">Text Length</th>
-                  <th className="px-3 py-3">Burstiness (CV / Fano)</th>
-                  <th className="px-3 py-3">Lexical &amp; Formality</th>
-                  <th className="px-3 py-3">Perplexity &amp; KE/L2</th>
-                  <th className="px-3 py-3">5 AI Detectors (%)</th>
-                  <th className="px-3 py-3 text-right">Inspect</th>
+                  <th className="px-3 py-3">Internal AI Score</th>
+                  <th className="px-3 py-3">Length &amp; Burstiness</th>
+                  <th className="px-3 py-3">Lexical &amp; KE/L2</th>
+                  <th className="px-3 py-3">5 External Detectors</th>
+                  <th className="px-3 py-3 text-right">Inspect &amp; AI Scan</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {docs.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="px-6 py-10 text-center text-slate-400">
-                      No downloaded documents match the current filters.
+                    <td colSpan={7} className="px-6 py-10 text-center text-slate-400">
+                      No documents match the current filters.
                     </td>
                   </tr>
                 ) : (
                   docs.map((d) => {
                     const sf = d.summary_features || {};
                     const ds = d.detector_scores || {};
+                    const aiSum = d.internal_ai_summary || {};
                     const hasFeats = Boolean(d.has_current_features);
+                    const hasAi = d.internal_ai_score_pct !== null && d.internal_ai_score_pct !== undefined;
                     return (
                       <tr key={d.document_file_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                         <td className="max-w-xs px-4 py-3">
@@ -614,12 +969,28 @@ export const FeatureExtractorPage: React.FC = () => {
                           <div className="font-medium text-slate-900 dark:text-white">{d.university}</div>
                           <div className="font-mono text-[11px] text-slate-500">Pub: {d.date_published || 'Unknown'}</div>
                         </td>
+                        <td className="whitespace-nowrap px-3 py-3">
+                          {hasAi ? (
+                            <div className="space-y-1">
+                              <span className={`inline-flex items-center rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(d.internal_ai_score_pct)}`}>
+                                {Number(d.internal_ai_score_pct).toFixed(1)}% AI
+                              </span>
+                              <div className="font-mono text-[10px] text-slate-400">
+                                {aiSum.roberta_ai_pct !== null && aiSum.roberta_ai_pct !== undefined
+                                  ? `RoB:${aiSum.roberta_ai_pct}% · FD:${aiSum.fast_detectgpt_ai_pct ?? '—'}%`
+                                  : 'Statistical'}
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">Not scanned</span>
+                          )}
+                        </td>
                         <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px]">
                           {hasFeats ? (
                             <>
-                              <div>{Number(sf.word_count || 0).toLocaleString()} words</div>
+                              <div>{Number(sf.word_count || 0).toLocaleString()}w · {sf.sentence_count}s</div>
                               <div className="text-slate-400">
-                                {sf.sentence_count} sents · avg {Number(sf.avg_sentence_length || 0).toFixed(1)}w
+                                CV:{Number(sf.burstiness_cv || 0).toFixed(2)} · Fano:{Number(sf.burstiness_fano || 0).toFixed(1)}
                               </div>
                             </>
                           ) : (
@@ -629,33 +1000,9 @@ export const FeatureExtractorPage: React.FC = () => {
                         <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px]">
                           {hasFeats ? (
                             <>
-                              <div>CV: {Number(sf.burstiness_cv || 0).toFixed(3)}</div>
+                              <div>MTLD:{Number(sf.mtld || 0).toFixed(1)} · F:{Number(sf.heylighen_formality_f || 0).toFixed(1)}</div>
                               <div className="text-slate-400">
-                                Fano: {Number(sf.burstiness_fano || 0).toFixed(2)} · B: {Number(sf.burstiness_index || 0).toFixed(2)}
-                              </div>
-                            </>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px]">
-                          {hasFeats ? (
-                            <>
-                              <div>MTLD: {Number(sf.mtld || 0).toFixed(1)} · F: {Number(sf.heylighen_formality_f || 0).toFixed(1)}</div>
-                              <div className="text-slate-400">
-                                FKGL: {Number(sf.flesch_kincaid_grade || 0).toFixed(1)} · Pass: {(Number(sf.passive_voice_ratio || 0) * 100).toFixed(0)}%
-                              </div>
-                            </>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px]">
-                          {hasFeats ? (
-                            <>
-                              <div>PPL: {Number(sf.local_perplexity_proxy || 0).toFixed(1)}</div>
-                              <div className="text-slate-400">
-                                KE Form: {Number(sf.ke_formulaic_thesis_phrases_per_1k || 0).toFixed(1)}/1k · UK: {Number(sf.ke_british_spelling_per_1k || 0).toFixed(1)}/1k
+                                KE:{Number(sf.ke_formulaic_thesis_phrases_per_1k || 0).toFixed(1)}/1k · UK:{Number(sf.ke_british_spelling_per_1k || 0).toFixed(1)}/1k
                               </div>
                             </>
                           ) : (
@@ -664,21 +1011,41 @@ export const FeatureExtractorPage: React.FC = () => {
                         </td>
                         <td className="whitespace-nowrap px-3 py-3 font-mono text-[10px]">
                           <div className="grid grid-cols-2 gap-x-2 text-slate-600 dark:text-slate-300">
-                            <span>DB: {ds.drillbit_ai_pct !== '' ? `${ds.drillbit_ai_pct}%` : '—'}</span>
-                            <span>TI: {ds.turnitin_ai_pct !== '' ? `${ds.turnitin_ai_pct}%` : '—'}</span>
-                            <span>GZ: {ds.gptzero_ai_pct !== '' ? `${ds.gptzero_ai_pct}%` : '—'}</span>
-                            <span>QB: {ds.quillbot_ai_pct !== '' ? `${ds.quillbot_ai_pct}%` : '—'}</span>
-                            <span>CL: {ds.copyleaks_ai_pct !== '' ? `${ds.copyleaks_ai_pct}%` : '—'}</span>
+                            <span>DB:{ds.drillbit_ai_pct !== '' ? `${ds.drillbit_ai_pct}%` : '—'}</span>
+                            <span>TI:{ds.turnitin_ai_pct !== '' ? `${ds.turnitin_ai_pct}%` : '—'}</span>
+                            <span>GZ:{ds.gptzero_ai_pct !== '' ? `${ds.gptzero_ai_pct}%` : '—'}</span>
+                            <span>QB:{ds.quillbot_ai_pct !== '' ? `${ds.quillbot_ai_pct}%` : '—'}</span>
+                            <span>CL:{ds.copyleaks_ai_pct !== '' ? `${ds.copyleaks_ai_pct}%` : '—'}</span>
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-3 py-3 text-right">
-                          <button
-                            type="button"
-                            onClick={() => openDocumentInspector(d.document_file_id)}
-                            className="btn-secondary px-2.5 py-1 text-[11px]"
-                          >
-                            {hasFeats ? '134 Features / Scores' : 'Extract & Inspect'}
-                          </button>
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={scanningDocId === d.document_file_id}
+                              onClick={() => handleScanSingleDocAi(d.document_file_id, false)}
+                              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold inline-flex items-center gap-1 transition ${
+                                hasAi
+                                  ? 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800'
+                                  : 'bg-rose-600 text-white hover:bg-rose-700'
+                              }`}
+                              title="View or immediately run the Internal Neural AI Scanner for this document"
+                            >
+                              {scanningDocId === d.document_file_id ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Cpu className="h-3 w-3" />
+                              )}
+                              AI Score
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openDocumentInspector(d.document_file_id)}
+                              className="btn-secondary px-2.5 py-1 text-[11px]"
+                            >
+                              Features
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -701,7 +1068,7 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 2: Corpus Descriptive Feature Report across all 10 Thesis Dimensions */}
+      {/* TAB 2: Corpus Descriptive Feature Report */}
       {activeTab === 'report' && (
         <div className="space-y-4">
           {(report?.dimensions || []).map((dim: any) => (
@@ -730,7 +1097,7 @@ export const FeatureExtractorPage: React.FC = () => {
                     {(dim.features || []).length === 0 ? (
                       <tr>
                         <td colSpan={7} className="px-5 py-4 text-center font-sans text-slate-400">
-                          Click &quot;Extract Features for All Downloaded Docs&quot; to populate corpus statistics.
+                          Click &quot;Extract 140 Features&quot; to populate corpus statistics.
                         </td>
                       </tr>
                     ) : (
@@ -754,9 +1121,61 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 3: 5 AI Detectors False-Positive Rate & Cohen's d Drivers */}
+      {/* TAB 3: Internal AI + 5 External Detectors False-Positive Drivers */}
       {activeTab === 'detectors' && (
         <div className="space-y-6">
+          {/* Internal Neural AI Scanner Drivers */}
+          <div className="card overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  Internal Neural AI Scanner: Top Stylometric False-Positive Drivers (&ge;50% Flagged Pre-AI vs &lt;50% Human-Like)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Ranked by |Cohen&apos;s d| across all 140 features — reveals immediately which linguistic, burstiness, and Kenyan/L2 traits trigger false positives on your pre-2021 corpus.
+                </p>
+              </div>
+              <button type="button" onClick={() => handleDownloadCsv(highAiThreshold)} className="btn-secondary text-xs">
+                <Download className="h-3.5 w-3.5" /> Export High-AI CSV
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+                <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500 dark:bg-slate-950">
+                  <tr>
+                    <th className="px-4 py-2.5">Feature</th>
+                    <th className="px-3 py-2.5">Dimension</th>
+                    <th className="px-3 py-2.5 text-right">High-AI FP Mean ± SD</th>
+                    <th className="px-3 py-2.5 text-right">Human-Like Mean ± SD</th>
+                    <th className="px-3 py-2.5 text-right">Cohen&apos;s d</th>
+                    <th className="px-3 py-2.5">Effect</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 font-mono dark:divide-slate-800">
+                  {(report?.internal_ai_false_positive_drivers || []).length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-5 py-6 text-center font-sans text-slate-400">
+                        Run &quot;Scan All Documents (AI Score)&quot; to populate Cohen&apos;s d false-positive drivers across your pre-2021 theses.
+                      </td>
+                    </tr>
+                  ) : (
+                    report.internal_ai_false_positive_drivers.map((drv: any) => (
+                      <tr key={drv.feature}>
+                        <td className="px-4 py-2 font-semibold">{drv.feature}</td>
+                        <td className="px-3 py-2 font-sans text-slate-500">{drv.dimension_label}</td>
+                        <td className="px-3 py-2 text-right">{drv.fp_mean} ± {drv.fp_sd}</td>
+                        <td className="px-3 py-2 text-right">{drv.tn_mean} ± {drv.tn_sd}</td>
+                        <td className="px-3 py-2 text-right font-bold text-rose-700 dark:text-rose-300">{drv.cohens_d}</td>
+                        <td className="px-3 py-2 font-sans capitalize">{drv.effect_magnitude}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 5 External Commercial Detectors */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
             {(report?.detectors || []).map((det: any) => (
               <div key={det.key} className="card p-4 space-y-1">
@@ -768,25 +1187,17 @@ export const FeatureExtractorPage: React.FC = () => {
                 <div className="text-[11px] text-slate-500">
                   {det.scored_count > 0
                     ? `${det.false_positive_count}/${det.scored_count} flagged · mean ${det.mean_ai_pct}%`
-                    : 'Download CSV, enter % predictions & re-import'}
+                    : 'Download CSV, enter % & re-import'}
                 </div>
               </div>
             ))}
           </div>
 
           <div className="card overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                  Top Stylometric False-Positive Drivers (Cohen&apos;s d: Flagged Pre-AI Human vs Unflagged Human)
-                </h3>
-                <p className="text-xs text-slate-500">
-                  Automatically ranks which linguistic, burstiness, readability, and Kenyan/L2 features separate falsely flagged pre-2021 human theses from correctly classified human theses.
-                </p>
-              </div>
-              <button type="button" onClick={handleDownloadCsv} className="btn-secondary text-xs">
-                <Download className="h-3.5 w-3.5" /> Export Master CSV
-              </button>
+            <div className="border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                External Commercial Detectors (Drillbit / Turnitin / GPTZero / QuillBot / Copyleaks): Cohen&apos;s d Drivers
+              </h3>
             </div>
             <div className="overflow-x-auto">
               <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
@@ -803,8 +1214,8 @@ export const FeatureExtractorPage: React.FC = () => {
                 <tbody className="divide-y divide-slate-200 font-mono dark:divide-slate-800">
                   {(report?.top_false_positive_drivers || []).length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-5 py-8 text-center font-sans text-slate-400">
-                        Enter or import AI detector percentages (Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks) for both flagged (&ge;20%) and unflagged (&lt;20%) documents to compute Cohen&apos;s d drivers.
+                      <td colSpan={6} className="px-5 py-6 text-center font-sans text-slate-400">
+                        Import filled predictions from Drillbit, Turnitin, GPTZero, QuillBot, or Copyleaks to compute commercial-detector Cohen&apos;s d drivers.
                       </td>
                     </tr>
                   ) : (
@@ -826,7 +1237,238 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
-      {/* Document 134-Feature Inspector & AI Detector Score Editor Modal */}
+      {/* MODAL 1: Internal Neural AI Scanner Inspector Modal */}
+      {aiModalData && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
+          <div className="card flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+              <div className="min-w-0 pr-4">
+                <div className="flex items-center gap-2">
+                  <h3 className="truncate text-base font-semibold text-slate-900 dark:text-white">
+                    Internal AI Scanner Report: {aiModalData.file_name}
+                  </h3>
+                  <span className={`rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(aiModalData.internal_ai_score_pct)}`}>
+                    {Number(aiModalData.internal_ai_score_pct || 0).toFixed(1)}% AI
+                  </span>
+                </div>
+                <p className="truncate text-xs text-slate-500">
+                  {aiModalData.university} · Published: {aiModalData.date_published || 'Unknown'} · Engine: {aiModalData.scan?.scanner_engine}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={scanningDocId === aiModalData.document_file_id}
+                  onClick={() => handleScanSingleDocAi(aiModalData.document_file_id, true)}
+                  className="btn-secondary px-2.5 py-1 text-xs"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${scanningDocId === aiModalData.document_file_id ? 'animate-spin' : ''}`} />
+                  Re-Scan
+                </button>
+                <button type="button" onClick={() => setAiModalData(null)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-5 overflow-y-auto p-6 text-xs">
+              {/* Ensemble Score Breakdown Cards */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500">Combined Ensemble AI Score</div>
+                  <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
+                    {Number(aiModalData.scan?.internal_ai_score_pct ?? 0).toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-slate-500">{aiModalData.scan?.chunks_analyzed} stratified passages</div>
+                </div>
+                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500">RoBERTa-HC3 Classifier</div>
+                  <div className="mt-1 font-mono text-2xl font-bold text-brand-700 dark:text-brand-300">
+                    {aiModalData.scan?.roberta_ai_pct !== null && aiModalData.scan?.roberta_ai_pct !== undefined
+                      ? `${aiModalData.scan.roberta_ai_pct}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Max chunk: {aiModalData.scan?.roberta_max_chunk_pct ?? '—'}% · Flagged: {aiModalData.scan?.roberta_flagged_chunks_pct ?? '—'}%
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500">Fast-DetectGPT (DistilGPT2)</div>
+                  <div className="mt-1 font-mono text-2xl font-bold text-rose-700 dark:text-rose-300">
+                    {aiModalData.scan?.fast_detectgpt_ai_pct !== null && aiModalData.scan?.fast_detectgpt_ai_pct !== undefined
+                      ? `${aiModalData.scan.fast_detectgpt_ai_pct}%`
+                      : 'N/A'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Curvature z: {aiModalData.scan?.fast_detectgpt_curvature ?? '—'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                  <div className="text-[10px] font-semibold uppercase text-slate-500">Neural Perplexity &amp; GLTR</div>
+                  <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
+                    {aiModalData.scan?.neural_perplexity ?? '—'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    GLTR Top-10: {aiModalData.scan?.gltr_top10_pct ?? '—'}% · Top-100: {aiModalData.scan?.gltr_top100_pct ?? '—'}%
+                  </div>
+                </div>
+              </div>
+
+              {/* Per-Document False-Positive Risk Drivers */}
+              <div className="space-y-2">
+                <h4 className="font-semibold uppercase tracking-wider text-slate-500">
+                  Why This Pre-AI Document Triggered AI Signals (Document-Level Stylometric &amp; Neural Drivers)
+                </h4>
+                {(aiModalData.scan?.false_positive_drivers || []).length === 0 ? (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
+                    No elevated false-positive risk drivers detected — this thesis exhibits strong human-like burstiness, perplexity, and lexical variety.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {aiModalData.scan.false_positive_drivers.map((drv: any) => (
+                      <div key={drv.feature} className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900 dark:text-white">{drv.label}</span>
+                          <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                            drv.severity === 'high' ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                          }`}>
+                            {drv.value}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-500">{drv.explanation}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Highest-Scoring Passages */}
+              {(aiModalData.scan?.top_flagged_passages || []).length > 0 && (
+                <div className="space-y-2">
+                  <h4 className="font-semibold uppercase tracking-wider text-slate-500">
+                    Highest-AI-Scoring Passages Inside This Document
+                  </h4>
+                  <div className="space-y-2">
+                    {aiModalData.scan.top_flagged_passages.map((ch: any) => (
+                      <div key={ch.chunk_index} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">
+                            Passage #{ch.chunk_index} (word offset {ch.word_offset})
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <span className={`rounded px-2 py-0.5 font-bold ${aiScoreBadgeClasses(ch.chunk_ai_pct)}`}>
+                              {ch.chunk_ai_pct}% AI
+                            </span>
+                            {ch.roberta_pct !== null && <span className="text-slate-500">RoB:{ch.roberta_pct}%</span>}
+                            {ch.fast_detectgpt_pct !== null && <span className="text-slate-500">FD:{ch.fast_detectgpt_pct}%</span>}
+                            {ch.neural_perplexity !== null && <span className="text-slate-500">PPL:{ch.neural_perplexity}</span>}
+                          </div>
+                        </div>
+                        <p className="leading-relaxed text-slate-700 dark:text-slate-300">{ch.excerpt_preview}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 2: Upload Document(s) Directly into Thesis Feature Extractor */}
+      {showUploadModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
+          <form onSubmit={handleUploadDocuments} className="card w-full max-w-lg overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <FileUp className="h-4 w-4 text-brand-600" />
+                <h3 className="text-base font-semibold text-slate-900 dark:text-white">
+                  Upload Thesis Document(s) to Extractor &amp; AI Scanner
+                </h3>
+              </div>
+              <button type="button" onClick={() => setShowUploadModal(false)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="space-y-4 p-6 text-xs">
+              <div>
+                <label className="mb-1 block font-semibold">Select PDF, DOCX, or TXT File(s)</label>
+                <input
+                  type="file"
+                  multiple
+                  required
+                  accept=".pdf,.docx,.doc,.txt"
+                  onChange={(e) => setUploadFiles(Array.from(e.target.files || []))}
+                  className="input-field py-2 text-xs"
+                />
+                {uploadFiles.length > 0 && (
+                  <div className="mt-1 font-mono text-[11px] text-brand-700 dark:text-brand-300">
+                    {uploadFiles.length} file(s) selected ({uploadFiles.map((f) => f.name).join(', ').slice(0, 120)})
+                  </div>
+                )}
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block font-medium">University / Institution</label>
+                  <input
+                    type="text"
+                    value={uploadUniversity}
+                    onChange={(e) => setUploadUniversity(e.target.value)}
+                    placeholder="e.g. University of Nairobi"
+                    className="input-field text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium">Date Published (YYYY or YYYY-MM-DD)</label>
+                  <input
+                    type="text"
+                    value={uploadDatePub}
+                    onChange={(e) => setUploadDatePub(e.target.value)}
+                    placeholder="e.g. 2018-06-15"
+                    className="input-field font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium">Academic Discipline (optional)</label>
+                  <select value={uploadDiscipline} onChange={(e) => setUploadDiscipline(e.target.value)} className="input-field text-xs">
+                    {DISCIPLINE_OPTIONS.map((d) => (
+                      <option key={d || 'auto'} value={d}>{d || 'Auto-detect from thesis'}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium">Document Level</label>
+                  <select value={uploadDocType} onChange={(e) => setUploadDocType(e.target.value)} className="input-field text-xs">
+                    {DOC_TYPE_OPTIONS.map((dt) => (
+                      <option key={dt || 'auto'} value={dt}>{dt || 'Auto-detect'}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={uploadRunAi}
+                  onChange={(e) => setUploadRunAi(e.target.checked)}
+                  className="rounded border-slate-300 text-rose-600"
+                />
+                Immediately extract all 140 features &amp; run Internal Neural AI Scanner on upload
+              </label>
+              <div className="flex justify-end gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
+                <button type="button" onClick={() => setShowUploadModal(false)} className="btn-secondary text-xs">
+                  Cancel
+                </button>
+                <button type="submit" disabled={uploadingDocs || uploadFiles.length === 0} className="btn-primary text-xs">
+                  {uploadingDocs ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
+                  {uploadingDocs ? 'Uploading & Scanning...' : 'Upload, Extract & Scan'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL 3: 140-Feature Inspector & 5 External AI Detectors Editor */}
       {(inspectDetail || loadingDetail) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
           <div className="card flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden">
@@ -849,11 +1491,10 @@ export const FeatureExtractorPage: React.FC = () => {
             {loadingDetail ? (
               <div className="flex items-center justify-center gap-3 py-16 text-sm text-slate-500">
                 <Loader2 className="h-5 w-5 animate-spin text-brand-600" />
-                Running spaCy &amp; v4.0 stylometric analysis on document prose...
+                Running spaCy &amp; v4.0 stylometric analysis...
               </div>
             ) : (
               <div className="flex-1 space-y-6 overflow-y-auto p-6 text-xs">
-                {/* Inline 5 AI Detectors Entry Form */}
                 <form onSubmit={handleSaveDetectorScores} className="rounded-lg border border-brand-200 bg-brand-50/40 p-4 dark:border-brand-900 dark:bg-brand-950/20 space-y-3">
                   <div className="flex items-center justify-between">
                     <h4 className="font-semibold text-slate-900 dark:text-white">
@@ -883,14 +1524,13 @@ export const FeatureExtractorPage: React.FC = () => {
                   </div>
                   <input
                     type="text"
-                    placeholder="Optional detector notes (date tested, version, anomalies)..."
+                    placeholder="Optional detector notes..."
                     value={detForm.detector_notes ?? ''}
                     onChange={(e) => setDetForm({ ...detForm, detector_notes: e.target.value })}
                     className="input-field text-xs"
                   />
                 </form>
 
-                {/* All 10 Dimensions */}
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   {(inspectDetail.dimensions || []).map((dim: any) => (
                     <div key={dim.id} className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800 space-y-2">
