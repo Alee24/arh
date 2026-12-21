@@ -166,7 +166,9 @@ def _collect_campaign_document_files(
         seen_realpaths.add(real_key)
 
         sub = doc.submission
-        repo = doc.repository
+        repo = (sub.repository if sub else None) or (
+            db.get(Repository, doc.repository_id) if doc.repository_id else None
+        )
         inst_canon = (
             (repo.institution_canonical if repo and repo.institution_canonical else None)
             or resolve_canonical_institution(
