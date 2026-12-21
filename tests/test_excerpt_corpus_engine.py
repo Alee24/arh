@@ -593,11 +593,12 @@ def test_mode_a_temp_cleanup_46_col_csv_parquet_and_leak_free_university_holdout
         assert (exp_dir / "reports" / "quality_report.csv").is_file()
         assert not (exp_dir / "original_documents").exists()
 
-        # Verify exact 170-column master CSV header (46 core + 124 stylometric/linguistic/AI) & anonymization
+        # Verify exact 186-column master CSV header (46 core + 140 v4.0 stylometric/linguistic/AI/Kenyan-L2) & anonymization
         with (exp_dir / "human_candidates" / "combined_dataset.csv").open("r", encoding="utf-8") as fh:
             reader = csv.DictReader(fh)
             assert reader.fieldnames == FULL_DATASET_CSV_COLUMNS
-            assert len(reader.fieldnames) == 170
+            assert len(reader.fieldnames) == len(FULL_DATASET_CSV_COLUMNS)
+            assert len(reader.fieldnames) == 186
             rows = list(reader)
             assert len(rows) == len(created_excerpts)
             assert all(r["author"] == "[ANONYMIZED]" for r in rows)
@@ -861,9 +862,9 @@ def test_v3_124_stylometric_features_false_positive_cohens_d_and_cached_dataset_
         flatten_stylometric_and_ai_columns,
     )
 
-    assert FEATURE_SCHEMA_VERSION == "3.0"
-    assert len(STYLOMETRIC_AI_CSV_COLUMNS) >= 120
-    assert len(FEATURE_DIMENSIONS) == 9
+    assert FEATURE_SCHEMA_VERSION == "4.0"
+    assert len(STYLOMETRIC_AI_CSV_COLUMNS) == 140
+    assert len(FEATURE_DIMENSIONS) == 10
 
     formal_text = (
         "Furthermore, the implementation of institutional governance frameworks was examined across provincial universities. "
