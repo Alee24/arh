@@ -251,9 +251,9 @@ BLOCKED_ADMIN_URL_PATTERNS: Tuple[re.Pattern[str], ...] = (
     re.compile(r"/(?:kuccps-downloads?|student-downloads?|staff-downloads?|general-downloads?|downloads?)(?:/|$)", re.I),
     re.compile(r"/(?:fee|fees|fee-structure|tuition|finance-forms?)(?:/|$|[._-])", re.I),
     re.compile(r"/(?:vacanc(?:y|ies)|careers?|jobs?|recruitment|advert)(?:/|$|[._-])", re.I),
-    re.compile(r"/(?:brochures?|flyers?|posters?|banners?|newsletter|bulletins?)(?:/|$|[._-])", re.I),
-    re.compile(r"/(?:memos?|notices?|circulars?|announcements?|minutes|press-releases?)(?:/|$|[._-])", re.I),
-    re.compile(r"/(?:academic-programmes?|programmes?|courses?|prospectus|admission|intake)(?:/|$)", re.I),
+    re.compile(r"(?:/|-)(?:brochures?|flyers?|posters?|banners?|newsletter|bulletins?)(?:/|$|[._-])", re.I),
+    re.compile(r"(?:/|-)(?:memos?|notices?|circulars?|announcements?|minutes|press-releases?)(?:/|$|[._-])", re.I),
+    re.compile(r"(?:/|-)(?:academic-programmes?|programmes?|courses?|prospectus|admission|intake)(?:/|$|[._-])", re.I),
     re.compile(r"/(?:timetables?|exam-?timetables?|graduation-?list|almanac|calendar|charter|strategic-plan)(?:/|$|[._-])", re.I),
     re.compile(r"/(?:wp-content/uploads)/(?!.*(?:thesis|dissertation|journal|paper))", re.I),
 )
