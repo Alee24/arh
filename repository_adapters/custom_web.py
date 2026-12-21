@@ -318,12 +318,7 @@ class CustomWebAdapter(BaseRepositoryAdapter):
             return HierarchyDiscoveryResult(communities, collections, direct_submissions)
 
         # Look for collection/category links on entry page
-        # Block administrative corporate URLs (tenders, service forms, KUCCPS downloads, fee structures, vacancies, brochures, etc.)
-    blocked_page, _reason = is_blocked_non_academic_url(url)
-    if blocked_page:
-        return None
-
-    soup = BeautifulSoup(html, "lxml")
+        soup = BeautifulSoup(html, "lxml")
         entry_origin = f"{urlparse(entry).scheme}://{urlparse(entry).netloc}"
         seen: Set[str] = set()
         for a in soup.select("nav a[href], .collections a[href], .communities a[href], section a[href], ul a[href]"):
@@ -432,19 +427,14 @@ class CustomWebAdapter(BaseRepositoryAdapter):
             if depth >= 4:
                 continue
 
-            # Block administrative corporate URLs (tenders, service forms, KUCCPS downloads, fee structures, vacancies, brochures, etc.)
-    blocked_page, _reason = is_blocked_non_academic_url(url)
-    if blocked_page:
-        return None
-
-    soup = BeautifulSoup(html, "lxml")
+            soup = BeautifulSoup(html, "lxml")
             # Follow pagination links and submission links
             for a in soup.find_all("a", href=True):
                 href = a["href"].strip()
                 if not href or href.startswith("#") or href.startswith("mailto:") or DOCUMENT_EXT_RE.search(href):
                     continue
                 abs_u = urljoin(norm_url, href).split("#")[0]
-                if not abs_u.startswith(origin) or abs_u in visited:
+                if not abs_u.startswith(origin) or abs_u in visited or is_blocked_non_academic_url(abs_u)[0]:
                     continue
                 rel = a.get("rel") or []
                 text_l = a.get_text(" ", strip=True).lower()
