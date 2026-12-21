@@ -10,6 +10,7 @@ from backend.app.db.session import SessionLocal
 from backend.app.models.models import HarvestingJob, Repository
 from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.services.dataset_service import build_research_dataset
+from backend.app.services.document_feature_service import run_bulk_document_feature_extraction
 from backend.app.services.download_engine import execute_harvesting_job
 from backend.app.services.thesis_campaign_service import execute_thesis_campaign
 from workers.celery_app import celery_app
@@ -46,6 +47,29 @@ def run_thesis_campaign(
         campaign_id,
         max_scan_per_repo=max_scan_per_repo,
         polite_delay_seconds=polite_delay_seconds,
+    )
+
+
+@celery_app.task(name="workers.tasks.run_document_feature_extraction", bind=True)
+def run_document_feature_extraction(
+    self,
+    job_id: str,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[list] = None,
+    included_only: bool = False,
+    force_reextract: bool = False,
+    use_spacy: bool = True,
+) -> Dict[str, Any]:
+    logger.info("Celery task extracting v4.0 thesis features (job_id=%s)", job_id)
+    return run_bulk_document_feature_extraction(
+        job_id=job_id,
+        repository_id=repository_id,
+        campaign_id=campaign_id,
+        document_ids=document_ids,
+        included_only=included_only,
+        force_reextract=force_reextract,
+        use_spacy=use_spacy,
     )
 
 
@@ -174,3 +198,40 @@ def dispatch_thesis_campaign(
         )
         t.start()
         return f"local-thread-campaign-{campaign_id}"
+
+
+def dispatch_document_feature_extraction(
+    *,
+    job_id: str,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[list] = None,
+    included_only: bool = False,
+    force_reextract: bool = False,
+    use_spacy: bool = True,
+) -> str:
+    kwargs = {
+        "job_id": job_id,
+        "repository_id": repository_id,
+        "campaign_id": campaign_id,
+        "document_ids": document_ids,
+        "included_only": included_only,
+        "force_reextract": force_reextract,
+        "use_spacy": use_spacy,
+    }
+    settings = get_settings()
+    if settings.celery_task_always_eager:
+        res = run_document_feature_extraction.apply(kwargs=kwargs)
+        return str(res.id)
+    if os.getenv("ARH_USE_LOCAL_WORKER", "").lower() in {"1", "true", "yes"}:
+        t = threading.Thread(target=run_bulk_document_feature_extraction, kwargs=kwargs, daemon=True)
+        t.start()
+        return f"local-thread-{job_id}"
+    try:
+        res = run_document_feature_extraction.apply_async(kwargs=kwargs, retry=False)
+        return str(res.id)
+    except Exception as exc:
+        logger.warning("Celery broker unavailable (%s); running feature extraction thread %s", exc, job_id)
+        t = threading.Thread(target=run_bulk_document_feature_extraction, kwargs=kwargs, daemon=True)
+        t.start()
+        return f"local-thread-{job_id}"

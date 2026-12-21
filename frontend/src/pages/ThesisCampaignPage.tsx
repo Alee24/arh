@@ -299,6 +299,26 @@ export const ThesisCampaignPage: React.FC = () => {
     }
   };
 
+  const handleDownloadCampaignFeaturesCsv = async (camp: any) => {
+    setError(null);
+    try {
+      const link = await apiRequest<any>('/api/features/export-csv-link', {
+        method: 'POST',
+        body: JSON.stringify({
+          campaign_id: camp.id,
+          included_only: pdfScope === 'included',
+          extracted_only: false,
+        }),
+      });
+      triggerBrowserDownload(link.download_url, link.filename);
+      setStatusBanner(
+        `Streaming Thesis Features + 5 AI Detectors CSV for "${camp.name}" (${link.row_count} docs x ${link.column_count} cols).`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
   const handleDownloadReviewPdf = async (docFileId: number) => {
     setError(null);
     setDownloadingSingleDocId(docFileId);
@@ -722,6 +742,15 @@ export const ThesisCampaignPage: React.FC = () => {
                               <RefreshCw className={`h-3.5 w-3.5 ${exportingBundleId === c.id ? 'animate-spin' : ''}`} />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            disabled={(c.all_downloaded_pdf_count ?? 0) === 0}
+                            onClick={() => handleDownloadCampaignFeaturesCsv(c)}
+                            className="btn-secondary px-2 py-1 text-[11px]"
+                            title="Download Thesis Features + 5 AI Detectors CSV (Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks) for this campaign"
+                          >
+                            Features CSV
+                          </button>
                           <button
                             type="button"
                             disabled={retryingId === c.id}

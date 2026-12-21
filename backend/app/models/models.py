@@ -266,6 +266,12 @@ class DocumentFile(Base):
     extraction_quality_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     used_ocr: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     near_dup_signature: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    # Document-level thesis stylometric/linguistic features (v4.0) & imported AI detector scores
+    stylometric_features: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    feature_schema_version: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
+    features_extracted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    feature_extraction_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    detector_scores_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 

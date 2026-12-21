@@ -18,6 +18,7 @@ import {
   downloadSingleDocumentStream,
   formatBytes,
   openSingleDocumentPreview,
+  triggerBrowserDownload,
 } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
 import type { DocumentRow, Repository } from '../types';
@@ -96,6 +97,26 @@ export const LibraryPage: React.FC = () => {
     try {
       const detail = await apiRequest<DocumentRow>(`/api/documents/${docId}`);
       setInspectDoc(detail);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const handleDownloadThesisFeaturesCsv = async () => {
+    setError(null);
+    try {
+      const link = await apiRequest<any>('/api/features/export-csv-link', {
+        method: 'POST',
+        body: JSON.stringify({
+          repository_id: repoFilter ? Number(repoFilter) : null,
+          included_only: false,
+          extracted_only: false,
+        }),
+      });
+      triggerBrowserDownload(link.download_url, link.filename);
+      setStatusBanner(
+        `Streaming Thesis Features + 5 AI Detectors CSV (${link.row_count.toLocaleString()} documents x ${link.column_count} columns: Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks).`
+      );
     } catch (err: any) {
       setError(err.message);
     }
@@ -241,6 +262,15 @@ export const LibraryPage: React.FC = () => {
             {completedTotalBytes > 0 ? ` · ${formatBytes(completedTotalBytes)}` : ''})
           </button>
           <div className="hidden h-6 w-px bg-slate-200 dark:bg-slate-800 sm:block" />
+          <button
+            type="button"
+            disabled={completedTotal === 0}
+            onClick={handleDownloadThesisFeaturesCsv}
+            className="btn-secondary text-xs text-brand-700 dark:text-brand-300"
+            title="Download master thesis CSV with file_name, university, date_published, 134 extracted features, and Drillbit/Turnitin/GPTZero/QuillBot/Copyleaks columns"
+          >
+            Features + AI Detectors CSV
+          </button>
           <button type="button" onClick={() => handleBulkExport('csv')} className="btn-secondary text-xs">
             Metadata CSV
           </button>

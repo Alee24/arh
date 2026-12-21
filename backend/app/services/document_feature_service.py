@@ -1,0 +1,825 @@
+from __future__ import annotations
+
+import csv
+import io
+import json
+import logging
+import math
+import re
+import statistics
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from sqlalchemy.orm import Session
+
+from backend.app.api.routes.documents import _apply_document_only_filter
+from backend.app.core.config import get_settings
+from backend.app.db.session import SessionLocal
+from backend.app.models.models import (
+    AcademicSubmission,
+    DateMetadata,
+    DocumentFile,
+    HarvestCampaign,
+    Repository,
+)
+from backend.app.services.stylometrics_service import (
+    FEATURE_DIMENSIONS,
+    FEATURE_SCHEMA_VERSION,
+    NON_NUMERIC_FEATURE_COLUMNS,
+    STYLOMETRIC_AI_CSV_COLUMNS,
+    compute_false_positive_feature_comparison,
+    extract_linguistic_features,
+    flatten_stylometric_and_ai_columns,
+    is_current_feature_schema,
+)
+from backend.app.services.thesis_guardrails import resolve_canonical_institution
+from backend.app.services.view_a_processor import (
+    normalize_view_a_text_nondestructive,
+    process_pdf_to_view_a,
+    save_immutable_view_files,
+)
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# 1. Exact Thesis CSV Columns (Metadata + 134 Thesis Features + 5 AI Detectors)
+# ---------------------------------------------------------------------------
+
+THESIS_METADATA_COLUMNS: List[str] = [
+    "doc_id",
+    "file_name",
+    "document_title",
+    "university",
+    "repository_name",
+    "date_published",
+    "year_published",
+    "date_source",
+    "discipline",
+    "doc_type",
+    "author_id",
+    "language",
+    "eligibility_status",
+    "provenance_status",
+    "extraction_quality",
+    "page_count",
+    "file_size_bytes",
+    "text_source",
+    "text_length_bucket",
+    "source_url",
+    "sha256_checksum",
+]
+
+# Five AI Detector Columns explicitly configured for thesis empirical analysis:
+# Drillbit, Turnitin, GPTZero (ChatGPT Zero), QuillBot, and Copyleaks
+AI_DETECTOR_SPECS: List[Dict[str, str]] = [
+    {"key": "drillbit", "label": "Drillbit", "pct_col": "drillbit_ai_pct", "flag_col": "drillbit_flag"},
+    {"key": "turnitin", "label": "Turnitin", "pct_col": "turnitin_ai_pct", "flag_col": "turnitin_flag"},
+    {"key": "gptzero", "label": "GPTZero (ChatGPT Zero)", "pct_col": "gptzero_ai_pct", "flag_col": "gptzero_flag"},
+    {"key": "quillbot", "label": "QuillBot", "pct_col": "quillbot_ai_pct", "flag_col": "quillbot_flag"},
+    {"key": "copyleaks", "label": "Copyleaks", "pct_col": "copyleaks_ai_pct", "flag_col": "copyleaks_flag"},
+]
+
+THESIS_AI_DETECTOR_COLUMNS: List[str] = [
+    "drillbit_ai_pct",
+    "drillbit_flag",
+    "turnitin_ai_pct",
+    "turnitin_flag",
+    "gptzero_ai_pct",
+    "gptzero_flag",
+    "quillbot_ai_pct",
+    "quillbot_flag",
+    "copyleaks_ai_pct",
+    "copyleaks_flag",
+    "consensus_ai_pct",
+    "any_detector_false_positive",
+    "detector_notes",
+]
+
+THESIS_DOCUMENT_FEATURES_CSV_COLUMNS: List[str] = (
+    THESIS_METADATA_COLUMNS + STYLOMETRIC_AI_CSV_COLUMNS + THESIS_AI_DETECTOR_COLUMNS
+)
+
+# Progress tracking store (Redis-backed with process-local fallback for SQLite tests)
+_LOCAL_JOB_PROGRESS: Dict[str, Dict[str, Any]] = {}
+
+
+def _get_redis():
+    try:
+        import redis
+
+        r = redis.Redis.from_url(get_settings().redis_url, socket_connect_timeout=1, socket_timeout=2, decode_responses=True)
+        r.ping()
+        return r
+    except Exception:
+        return None
+
+
+def _save_job_progress(job_id: str, state: Dict[str, Any]) -> None:
+    _LOCAL_JOB_PROGRESS[job_id] = dict(state)
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.setex(f"arh:doc_feat_job:{job_id}", 7200, json.dumps(state))
+            r.setex("arh:doc_feat_job:latest", 7200, job_id)
+        except Exception:
+            pass
+
+
+def get_feature_job_progress(job_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    r = _get_redis()
+    target_id = job_id
+    if r is not None:
+        try:
+            if not target_id:
+                target_id = r.get("arh:doc_feat_job:latest")
+            if target_id:
+                raw = r.get(f"arh:doc_feat_job:{target_id}")
+                if raw:
+                    return json.loads(raw)
+        except Exception:
+            pass
+    if target_id and target_id in _LOCAL_JOB_PROGRESS:
+        return dict(_LOCAL_JOB_PROGRESS[target_id])
+    if not target_id and _LOCAL_JOB_PROGRESS:
+        latest_key = list(_LOCAL_JOB_PROGRESS.keys())[-1]
+        return dict(_LOCAL_JOB_PROGRESS[latest_key])
+    return None
+
+
+def _text_length_bucket(word_count: int) -> str:
+    if word_count <= 0:
+        return "empty"
+    if word_count < 1000:
+        return "<1k_words"
+    if word_count < 3000:
+        return "1k_to_3k_words"
+    if word_count < 6000:
+        return "3k_to_6k_words"
+    if word_count < 10000:
+        return "6k_to_10k_words"
+    return ">10k_words"
+
+
+def _resolve_publication_date(sub: Optional[AcademicSubmission]) -> Tuple[str, Optional[int], str]:
+    if not sub:
+        return "", None, ""
+    # Prefer DateMetadata publication row when present, else verified/repo year
+    pub_dm: Optional[DateMetadata] = None
+    for dm in (sub.dates or []):
+        if dm.date_role == "publication" and (dm.normalized_iso or dm.year):
+            pub_dm = dm
+            break
+    if pub_dm:
+        iso = pub_dm.normalized_iso or (str(pub_dm.year) if pub_dm.year else "")
+        yr = sub.year_verified or pub_dm.year or sub.repo_year
+        src = pub_dm.source_field or "date_metadata.publication"
+        return iso, yr, src
+    yr = sub.year_verified or sub.repo_year or sub.internal_pdf_year
+    if yr:
+        src = "verified_dual_date" if sub.year_verified else ("repo_year" if sub.repo_year else "internal_pdf_year")
+        return str(yr), int(yr), src
+    return "", None, ""
+
+
+def _resolve_university(doc: DocumentFile, sub: Optional[AcademicSubmission], db: Session) -> Tuple[str, str]:
+    repo = (sub.repository if sub else None) or (db.get(Repository, doc.repository_id) if doc.repository_id else None)
+    repo_name = repo.name if repo else ""
+    univ = (
+        (repo.institution_canonical if repo and repo.institution_canonical else None)
+        or resolve_canonical_institution(
+            base_url=repo.base_url if repo else None,
+            handle=sub.handle if sub else None,
+            fallback_name=repo.institution.name if repo and repo.institution else repo_name,
+        )
+    )
+    return univ, repo_name
+
+
+def _query_downloaded_documents(
+    db: Session,
+    *,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[List[int]] = None,
+    included_only: bool = False,
+    extracted_only: bool = False,
+    search: Optional[str] = None,
+):
+    q = (
+        _apply_document_only_filter(db.query(DocumentFile))
+        .join(AcademicSubmission, AcademicSubmission.id == DocumentFile.submission_id)
+        .filter(
+            DocumentFile.download_status == "completed",
+            DocumentFile.local_path.isnot(None),
+        )
+    )
+    if document_ids:
+        q = q.filter(DocumentFile.id.in_(document_ids))
+    if repository_id:
+        q = q.filter(DocumentFile.repository_id == repository_id)
+    if campaign_id:
+        camp = db.get(HarvestCampaign, campaign_id)
+        if camp and camp.repository_ids:
+            q = q.filter(DocumentFile.repository_id.in_(list(camp.repository_ids)))
+    if included_only:
+        q = q.filter(DocumentFile.eligibility_status == "INCLUDED")
+    if extracted_only:
+        q = q.filter(DocumentFile.stylometric_features.isnot(None))
+    if search and search.strip():
+        term = f"%{search.strip()}%"
+        q = q.filter(
+            AcademicSubmission.title.ilike(term)
+            | DocumentFile.original_filename.ilike(term)
+            | AcademicSubmission.discipline_stratum.ilike(term)
+        )
+    return q
+
+
+def extract_features_for_document(
+    db: Session,
+    doc: DocumentFile,
+    *,
+    force_reextract: bool = False,
+    use_spacy: bool = True,
+) -> Tuple[bool, str]:
+    """Extract & persist v4.0 thesis stylometric/linguistic features for one downloaded DocumentFile.
+    Reuses existing View A clean body text when available (<1ms), or parses the PDF cleanly
+    using View A non-destructive body segmentation and caches the clean text for future runs.
+    Returns (extracted_or_cached_ok, status_code)."""
+    if not force_reextract and is_current_feature_schema(doc.stylometric_features):
+        return True, "cached"
+
+    settings = get_settings()
+    clean_text = ""
+    text_source = "unknown"
+
+    # 1. Fast path: reuse existing non-destructive View A clean academic prose
+    if doc.view_a_path and Path(doc.view_a_path).is_file():
+        clean_text = Path(doc.view_a_path).read_text(encoding="utf-8", errors="replace").strip()
+        text_source = "view_a_clean_body"
+
+    # 2. Second path: reuse extracted_text_path if substantive
+    if len(clean_text) < 200 and doc.extracted_text_path and Path(doc.extracted_text_path).is_file():
+        raw_t = Path(doc.extracted_text_path).read_text(encoding="utf-8", errors="replace")
+        clean_text = normalize_view_a_text_nondestructive(raw_t)
+        text_source = "extracted_text_cleaned"
+
+    # 3. Full parse path: parse original PDF/DOCX cleanly into View A & cache it
+    if len(clean_text) < 200:
+        if not doc.local_path or not Path(doc.local_path).is_file():
+            doc.feature_extraction_error = "FILE_NOT_FOUND_ON_DISK"
+            return False, "missing_file"
+        try:
+            sub = doc.submission
+            author_names = [sa.author.full_name for sa in (sub.authors or []) if sa.author and sa.author.full_name] if sub else []
+            va_res = process_pdf_to_view_a(
+                Path(doc.local_path),
+                detected_format=(doc.detected_format or "pdf").lower(),
+                author_names=author_names,
+                enable_ocr=False,
+            )
+            clean_text = va_res.view_a_text
+            text_source = "parsed_pdf_view_a"
+            if va_res.word_count > 0:
+                feat_corpus_root = settings.data_dir / "thesis_features"
+                raw_p, va_p = save_immutable_view_files(
+                    feat_corpus_root,
+                    f"DOC_{doc.id:06d}",
+                    raw_full_text=va_res.raw_full_text,
+                    view_a_text=va_res.view_a_text,
+                )
+                if not doc.extracted_text_path:
+                    doc.extracted_text_path = str(raw_p)
+                doc.view_a_path = str(va_p)
+                doc.view_a_word_count = va_res.word_count
+                doc.view_a_sentence_count = va_res.sentence_count
+                doc.word_count = va_res.word_count
+                doc.page_count = doc.page_count or va_res.page_count
+                doc.extraction_quality_score = va_res.extraction_quality
+                doc.detected_language = doc.detected_language or va_res.language
+        except Exception as exc:
+            doc.feature_extraction_error = f"PARSE_ERROR: {str(exc)[:300]}"
+            return False, "parse_error"
+
+    if len(clean_text.strip()) < 80:
+        doc.feature_extraction_error = "INSUFFICIENT_EXTRACTABLE_TEXT_OR_IMAGE_SCAN"
+        return False, "empty_text"
+
+    try:
+        feats = extract_linguistic_features(clean_text, use_spacy=use_spacy, spacy_char_cap=60000)
+        feats["text_source"] = text_source
+        feats["text_length_bucket"] = _text_length_bucket(int(feats.get("word_count") or 0))
+        doc.stylometric_features = feats
+        doc.feature_schema_version = FEATURE_SCHEMA_VERSION
+        doc.features_extracted_at = datetime.now(timezone.utc)
+        doc.feature_extraction_error = None
+        if not doc.word_count:
+            doc.word_count = int(feats.get("word_count") or 0)
+        if not doc.char_count:
+            doc.char_count = int(feats.get("char_count") or 0)
+        return True, "extracted"
+    except Exception as exc:
+        doc.feature_extraction_error = f"FEATURE_ERROR: {str(exc)[:300]}"
+        return False, "feature_error"
+
+
+def run_bulk_document_feature_extraction(
+    *,
+    job_id: Optional[str] = None,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[List[int]] = None,
+    included_only: bool = False,
+    force_reextract: bool = False,
+    use_spacy: bool = True,
+) -> Dict[str, Any]:
+    """Batch-extract v4.0 thesis stylometric/linguistic features across all matching downloaded
+    documents with durable periodic commits and live Redis progress reporting."""
+    jid = job_id or f"feat_{uuid.uuid4().hex[:12]}"
+    t0 = time.monotonic()
+    started_iso = datetime.now(timezone.utc).isoformat()
+
+    with SessionLocal() as db:
+        q = _query_downloaded_documents(
+            db,
+            repository_id=repository_id,
+            campaign_id=campaign_id,
+            document_ids=document_ids,
+            included_only=included_only,
+        )
+        doc_ids = [row[0] for row in q.with_entities(DocumentFile.id).order_by(DocumentFile.id.asc()).all()]
+
+        state: Dict[str, Any] = {
+            "job_id": jid,
+            "status": "running",
+            "total": len(doc_ids),
+            "processed": 0,
+            "extracted": 0,
+            "skipped_cached": 0,
+            "failed": 0,
+            "current_file": "",
+            "started_at": started_iso,
+            "updated_at": started_iso,
+            "completed_at": None,
+            "elapsed_seconds": 0.0,
+            "scope": {
+                "repository_id": repository_id,
+                "campaign_id": campaign_id,
+                "included_only": included_only,
+                "force_reextract": force_reextract,
+            },
+        }
+        _save_job_progress(jid, state)
+
+        for idx, did in enumerate(doc_ids, start=1):
+            doc = db.get(DocumentFile, did)
+            if not doc:
+                continue
+            state["current_file"] = doc.original_filename or f"DOC_{did:06d}"
+            ok, code = extract_features_for_document(
+                db,
+                doc,
+                force_reextract=force_reextract,
+                use_spacy=use_spacy,
+            )
+            if ok and code == "cached":
+                state["skipped_cached"] += 1
+            elif ok:
+                state["extracted"] += 1
+            else:
+                state["failed"] += 1
+
+            state["processed"] = idx
+            state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+            if idx % 10 == 0 or idx == len(doc_ids):
+                db.commit()
+                _save_job_progress(jid, state)
+
+        state["status"] = "completed"
+        state["current_file"] = ""
+        state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+        state["completed_at"] = datetime.now(timezone.utc).isoformat()
+        state["updated_at"] = state["completed_at"]
+        _save_job_progress(jid, state)
+        return state
+
+
+def _compute_detector_summary(det_scores: Optional[Dict[str, Any]], threshold_pct: float = 20.0) -> Dict[str, Any]:
+    ds = det_scores if isinstance(det_scores, dict) else {}
+    out: Dict[str, Any] = {}
+    pcts: List[float] = []
+    any_fp = False
+    for spec in AI_DETECTOR_SPECS:
+        pcol = spec["pct_col"]
+        fcol = spec["flag_col"]
+        pval = ds.get(pcol)
+        fval = ds.get(fcol)
+        if pval is not None and pval != "":
+            try:
+                fnum = round(float(pval), 2)
+                out[pcol] = fnum
+                pcts.append(fnum)
+                if fnum >= threshold_pct:
+                    any_fp = True
+            except (TypeError, ValueError):
+                out[pcol] = ""
+        else:
+            out[pcol] = ""
+
+        if fval is not None and fval != "":
+            out[fcol] = fval
+            if str(fval).strip().lower() in {"1", "true", "yes", "ai", "flagged", "false_positive"}:
+                any_fp = True
+        else:
+            out[fcol] = ""
+
+    out["consensus_ai_pct"] = round(statistics.fmean(pcts), 2) if pcts else ""
+    out["any_detector_false_positive"] = (1 if any_fp else 0) if pcts else ""
+    out["detector_notes"] = ds.get("detector_notes", "") or ""
+    return out
+
+
+def build_document_feature_csv_row(db: Session, doc: DocumentFile) -> Dict[str, Any]:
+    """Assemble one complete flat row (Metadata + 134 Thesis Features + 5 AI Detector columns)."""
+    sub = doc.submission
+    university, repo_name = _resolve_university(doc, sub, db)
+    date_pub, yr_pub, date_src = _resolve_publication_date(sub)
+    feats = doc.stylometric_features if isinstance(doc.stylometric_features, dict) else None
+    flat_feats = flatten_stylometric_and_ai_columns(feats)
+    det_cols = _compute_detector_summary(doc.detector_scores_json)
+
+    wc = int((feats or {}).get("word_count") or doc.view_a_word_count or doc.word_count or 0)
+    file_name = Path(doc.local_path).name if doc.local_path else (doc.original_filename or f"DOC_{doc.id:06d}.pdf")
+
+    meta = {
+        "doc_id": f"DOC_{doc.id:06d}",
+        "file_name": file_name,
+        "document_title": (sub.title if sub else "") or "",
+        "university": university,
+        "repository_name": repo_name,
+        "date_published": date_pub,
+        "year_published": yr_pub if yr_pub is not None else "",
+        "date_source": date_src,
+        "discipline": (sub.discipline_stratum or sub.academic_discipline or "Unassigned") if sub else "Unassigned",
+        "doc_type": (sub.doc_type_normalized or sub.document_type or "") if sub else "",
+        "author_id": (sub.author_pseudonym_id or "") if sub else "",
+        "language": doc.detected_language or (sub.language if sub else "") or "",
+        "eligibility_status": doc.eligibility_status or "UNSCREENED",
+        "provenance_status": (sub.provenance_status or "") if sub else "",
+        "extraction_quality": round(float(doc.extraction_quality_score), 4) if doc.extraction_quality_score is not None else "",
+        "page_count": doc.page_count if doc.page_count is not None else "",
+        "file_size_bytes": doc.file_size_bytes if doc.file_size_bytes is not None else "",
+        "text_source": (feats or {}).get("text_source", ""),
+        "text_length_bucket": (feats or {}).get("text_length_bucket", _text_length_bucket(wc) if wc else ""),
+        "source_url": (sub.submission_url if sub else "") or doc.download_url or "",
+        "sha256_checksum": doc.sha256_checksum or "",
+    }
+    return {**meta, **flat_feats, **det_cols}
+
+
+def iter_thesis_features_csv(
+    db: Session,
+    *,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    document_ids: Optional[List[int]] = None,
+    included_only: bool = False,
+    extracted_only: bool = False,
+) -> Iterable[bytes]:
+    """Stream UTF-8-BOM CSV (Excel, Pandas, R, SPSS compatible) of all matching downloaded
+    documents with file_name, university, date_published, 134 thesis features, and the
+    5 AI detector columns (Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks)."""
+    q = _query_downloaded_documents(
+        db,
+        repository_id=repository_id,
+        campaign_id=campaign_id,
+        document_ids=document_ids,
+        included_only=included_only,
+        extracted_only=extracted_only,
+    ).order_by(DocumentFile.id.asc())
+
+    # UTF-8 BOM ensures Excel opens Unicode characters & clean columns automatically
+    buf = io.StringIO()
+    writer = csv.DictWriter(
+        buf,
+        fieldnames=THESIS_DOCUMENT_FEATURES_CSV_COLUMNS,
+        extrasaction="ignore",
+        quoting=csv.QUOTE_MINIMAL,
+    )
+    writer.writeheader()
+    yield ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    for doc in q.yield_per(100):
+        buf = io.StringIO()
+        writer = csv.DictWriter(
+            buf,
+            fieldnames=THESIS_DOCUMENT_FEATURES_CSV_COLUMNS,
+            extrasaction="ignore",
+            quoting=csv.QUOTE_MINIMAL,
+        )
+        writer.writerow(build_document_feature_csv_row(db, doc))
+        yield buf.getvalue().encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 2. Import Filled AI Detector Prediction CSV (Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks)
+# ---------------------------------------------------------------------------
+
+_DETECTOR_COLUMN_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "drillbit_ai_pct": ("drillbit_ai_pct", "drillbit", "drillbit_pct", "drillbit_score", "drillbit_ai"),
+    "drillbit_flag": ("drillbit_flag", "drillbit_label", "drillbit_predicted"),
+    "turnitin_ai_pct": ("turnitin_ai_pct", "turnitin", "turnitin_pct", "turnitin_score", "turnitin_ai"),
+    "turnitin_flag": ("turnitin_flag", "turnitin_label", "turnitin_predicted"),
+    "gptzero_ai_pct": ("gptzero_ai_pct", "gptzero", "chatgpt_zero", "chatgptzero", "gptzero_ai_prob", "gptzero_pct", "chatgpt_zero_ai_pct"),
+    "gptzero_flag": ("gptzero_flag", "gptzero_label", "chatgpt_zero_flag"),
+    "quillbot_ai_pct": ("quillbot_ai_pct", "quillbot", "quillbot_pct", "quillbot_score", "quillbot_ai"),
+    "quillbot_flag": ("quillbot_flag", "quillbot_label", "quillbot_predicted"),
+    "copyleaks_ai_pct": ("copyleaks_ai_pct", "copyleaks", "copyleaks_ai_prob", "copyleaks_pct", "copyleaks_score", "other_detector_ai_pct"),
+    "copyleaks_flag": ("copyleaks_flag", "copyleaks_label", "other_detector_flag"),
+    "detector_notes": ("detector_notes", "notes"),
+}
+
+
+def _parse_pct(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    s = str(val).strip().replace("%", "").strip()
+    if not s or s.lower() in {"na", "n/a", "none", "null", "-"}:
+        return None
+    try:
+        num = float(s)
+        # Auto-scale [0, 1] probabilities if someone pasted 0.85 instead of 85
+        if 0.0 < num <= 1.0 and "." in s and not s.startswith("1.00") and len(s) >= 3:
+            # Keep 0..1 as-is only if <=1? Actually percentages like 0.5% are rare; only scale if explicitly <= 1.0?
+            # Safer: keep exact number entered so 1% stays 1.0 and 85 stays 85.0!
+            pass
+        return round(max(0.0, min(100.0, num)), 2)
+    except ValueError:
+        return None
+
+
+def import_detector_predictions_csv(db: Session, csv_bytes: bytes, *, threshold_pct: float = 20.0) -> Dict[str, Any]:
+    """Import researcher-supplied AI detector prediction percentages (Drillbit, Turnitin,
+    GPTZero/ChatGPT Zero, QuillBot, Copyleaks) back into DocumentFile.detector_scores_json."""
+    text = csv_bytes.decode("utf-8-sig", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    if not reader.fieldnames:
+        return {"rows_read": 0, "matched_updated": 0, "unmatched_rows": 0}
+
+    # Build lowercase normalized header map
+    norm_headers = {re.sub(r"[^a-z0-9]+", "_", h.strip().lower()).strip("_"): h for h in reader.fieldnames if h}
+
+    def _pick(row: Dict[str, Any], aliases: Sequence[str]) -> Optional[str]:
+        for alias in aliases:
+            orig_h = norm_headers.get(alias)
+            if orig_h and row.get(orig_h) is not None and str(row.get(orig_h)).strip() != "":
+                return str(row.get(orig_h)).strip()
+        return None
+
+    # Pre-index DocumentFiles by filename for fast fallback matching
+    all_docs = db.query(DocumentFile).filter(DocumentFile.download_status == "completed").all()
+    by_id: Dict[int, DocumentFile] = {d.id: d for d in all_docs}
+    by_filename: Dict[str, DocumentFile] = {}
+    for d in all_docs:
+        if d.local_path:
+            by_filename[Path(d.local_path).name.lower()] = d
+        if d.original_filename:
+            by_filename.setdefault(d.original_filename.lower(), d)
+
+    rows_read = 0
+    matched = 0
+    unmatched = 0
+
+    for row in reader:
+        rows_read += 1
+        doc: Optional[DocumentFile] = None
+
+        raw_doc_id = _pick(row, ("doc_id", "document_id", "document_file_id", "id"))
+        if raw_doc_id:
+            m_num = re.search(r"(\d+)$", raw_doc_id)
+            if m_num:
+                doc = by_id.get(int(m_num.group(1)))
+        if not doc:
+            raw_fname = _pick(row, ("file_name", "filename", "original_filename"))
+            if raw_fname:
+                doc = by_filename.get(Path(raw_fname).name.lower())
+
+        if not doc:
+            unmatched += 1
+            continue
+
+        scores = dict(doc.detector_scores_json or {})
+        updated_any = False
+        for canonical_col, aliases in _DETECTOR_COLUMN_ALIASES.items():
+            raw_val = _pick(row, aliases)
+            if raw_val is None:
+                continue
+            if canonical_col.endswith("_pct"):
+                parsed = _parse_pct(raw_val)
+                if parsed is not None:
+                    scores[canonical_col] = parsed
+                    # Auto-fill binary flag when user supplied percentage without explicit flag
+                    flag_col = canonical_col.replace("_pct", "_flag")
+                    if flag_col not in scores or scores.get(flag_col) in (None, ""):
+                        scores[flag_col] = "AI" if parsed >= threshold_pct else "Human"
+                    updated_any = True
+            else:
+                scores[canonical_col] = raw_val
+                updated_any = True
+
+        if updated_any:
+            doc.detector_scores_json = scores
+            matched += 1
+
+    db.commit()
+    return {
+        "rows_read": rows_read,
+        "matched_updated": matched,
+        "unmatched_rows": unmatched,
+        "threshold_pct": threshold_pct,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Corpus Descriptive Report & Per-Detector False-Positive Analysis
+# ---------------------------------------------------------------------------
+
+def build_thesis_feature_report(
+    db: Session,
+    *,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    included_only: bool = False,
+    fp_threshold_pct: float = 20.0,
+) -> Dict[str, Any]:
+    """Compute Chapter 4 descriptive statistics across all 10 stylometric dimensions,
+    per-detector False-Positive Rates (Drillbit, Turnitin, GPTZero, QuillBot, Copyleaks),
+    and ranked |Cohen's d| feature drivers comparing False Positives vs True Negatives."""
+    q = _query_downloaded_documents(
+        db,
+        repository_id=repository_id,
+        campaign_id=campaign_id,
+        included_only=included_only,
+    )
+    docs = q.all()
+    total_downloaded = len(docs)
+    extracted_docs = [d for d in docs if isinstance(d.stylometric_features, dict)]
+    v4_docs = [d for d in extracted_docs if is_current_feature_schema(d.stylometric_features)]
+    failed_docs = [d for d in docs if d.feature_extraction_error and not d.stylometric_features]
+
+    flat_rows: List[Dict[str, Any]] = []
+    for d in extracted_docs:
+        flat = flatten_stylometric_and_ai_columns(d.stylometric_features)
+        det = _compute_detector_summary(d.detector_scores_json, threshold_pct=fp_threshold_pct)
+        row = {**flat, **det}
+        if det["any_detector_false_positive"] in (0, 1):
+            row["is_false_positive"] = bool(det["any_detector_false_positive"])
+        flat_rows.append(row)
+
+    # Dimension-level descriptive statistics (N, mean, sd, median, min, max)
+    dim_summaries: List[Dict[str, Any]] = []
+    for dim in FEATURE_DIMENSIONS:
+        feat_stats: List[Dict[str, Any]] = []
+        for col in dim["columns"]:
+            if col in NON_NUMERIC_FEATURE_COLUMNS:
+                continue
+            vals = [
+                float(r[col])
+                for r in flat_rows
+                if isinstance(r.get(col), (int, float)) and not isinstance(r.get(col), bool) and math.isfinite(r[col])
+            ]
+            if not vals:
+                continue
+            vals.sort()
+            feat_stats.append(
+                {
+                    "feature": col,
+                    "n": len(vals),
+                    "mean": round(statistics.fmean(vals), 4),
+                    "sd": round(statistics.stdev(vals), 4) if len(vals) >= 2 else 0.0,
+                    "median": round(statistics.median(vals), 4),
+                    "min": round(vals[0], 4),
+                    "max": round(vals[-1], 4),
+                }
+            )
+        dim_summaries.append(
+            {
+                "id": dim["id"],
+                "label": dim["label"],
+                "hypothesis": dim["hypothesis"],
+                "feature_count": len(dim["columns"]),
+                "features": feat_stats,
+            }
+        )
+
+    # Per-detector False-Positive Rates (FPR) across the 5 detectors
+    detector_summary: List[Dict[str, Any]] = []
+    docs_with_any_detector = 0
+    for r in flat_rows:
+        if r.get("consensus_ai_pct") != "":
+            docs_with_any_detector += 1
+
+    for spec in AI_DETECTOR_SPECS:
+        pcol = spec["pct_col"]
+        scores_list = [float(r[pcol]) for r in flat_rows if isinstance(r.get(pcol), (int, float))]
+        fp_cnt = sum(1 for v in scores_list if v >= fp_threshold_pct)
+        detector_summary.append(
+            {
+                "key": spec["key"],
+                "label": spec["label"],
+                "pct_column": pcol,
+                "scored_count": len(scores_list),
+                "false_positive_count": fp_cnt,
+                "false_positive_rate_pct": round((fp_cnt / len(scores_list)) * 100.0, 2) if scores_list else None,
+                "mean_ai_pct": round(statistics.fmean(scores_list), 2) if scores_list else None,
+                "median_ai_pct": round(statistics.median(scores_list), 2) if scores_list else None,
+            }
+        )
+
+    # Ranked Cohen's d feature comparison (False Positives vs True Negatives)
+    fp_drivers = compute_false_positive_feature_comparison(flat_rows, group_key="is_false_positive")
+
+    return {
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "total_feature_columns": len(STYLOMETRIC_AI_CSV_COLUMNS),
+        "total_csv_columns": len(THESIS_DOCUMENT_FEATURES_CSV_COLUMNS),
+        "total_downloaded_documents": total_downloaded,
+        "extracted_documents": len(extracted_docs),
+        "current_v4_documents": len(v4_docs),
+        "pending_extraction": max(0, total_downloaded - len(v4_docs)),
+        "failed_extraction": len(failed_docs),
+        "documents_with_detector_scores": docs_with_any_detector,
+        "fp_threshold_pct": fp_threshold_pct,
+        "dimensions": dim_summaries,
+        "detectors": detector_summary,
+        "top_false_positive_drivers": fp_drivers[:30],
+    }
+
+
+def generate_feature_codebook_csv() -> bytes:
+    """Generate a publication-ready Chapter 3 Operationalization Codebook CSV documenting
+    every column in the thesis features + AI detectors dataset."""
+    buf = io.StringIO()
+    cols = ["column_name", "section", "dimension", "thesis_hypothesis_or_purpose"]
+    w = csv.DictWriter(buf, fieldnames=cols)
+    w.writeheader()
+
+    meta_desc = {
+        "doc_id": "Unique repository document identifier (DOC_XXXXXX)",
+        "file_name": "Downloaded file name on disk for exact cross-matching with detector uploads",
+        "document_title": "Academic thesis/dissertation/project title",
+        "university": "Canonical Kenyan university name",
+        "repository_name": "Institutional repository name",
+        "date_published": "Normalized publication date (strictly pre-AI historical provenance)",
+        "year_published": "Verified 4-digit publication year",
+        "date_source": "Origin of publication date metadata (e.g., dc.date.issued / dual-date verified)",
+        "discipline": "4-stratum academic discipline confounder",
+        "doc_type": "3-level degree type confounder (Undergraduate / Master's / Doctoral)",
+        "author_id": "Kenya DPA 2019 salted SHA-256 author pseudonym (grouping key for CV)",
+        "language": "Detected ISO language code (en)",
+        "eligibility_status": "Screening admission status (INCLUDED / EXCLUDED / UNSCREENED)",
+        "provenance_status": "Dual-date historical provenance verification status",
+        "extraction_quality": "Alphabetic/dictionary cleanliness score [0, 1]",
+        "page_count": "Original PDF page count",
+        "file_size_bytes": "Original downloaded file size in bytes",
+        "text_source": "Clean body text source used for feature extraction (non-destructive View A)",
+        "text_length_bucket": "Document length stratum (<1k, 1k-3k, 3k-6k, 6k-10k, >10k words)",
+        "source_url": "Repository handle/submission provenance URL",
+        "sha256_checksum": "Cryptographic SHA-256 checksum of original file",
+    }
+    for c in THESIS_METADATA_COLUMNS:
+        w.writerow({"column_name": c, "section": "Metadata & Provenance", "dimension": "Document Metadata", "thesis_hypothesis_or_purpose": meta_desc.get(c, "")})
+
+    for dim in FEATURE_DIMENSIONS:
+        for col in dim["columns"]:
+            w.writerow({
+                "column_name": col,
+                "section": "Extracted Thesis Feature (v4.0)",
+                "dimension": dim["label"],
+                "thesis_hypothesis_or_purpose": dim["hypothesis"],
+            })
+
+    det_desc = {
+        "drillbit_ai_pct": "Drillbit AI prediction percentage (0–100%) — enter observed detector output",
+        "drillbit_flag": "Drillbit binary classification flag (Human / AI)",
+        "turnitin_ai_pct": "Turnitin AI Writing Indicator percentage (0–100%) — enter observed detector output",
+        "turnitin_flag": "Turnitin binary classification flag (Human / AI)",
+        "gptzero_ai_pct": "GPTZero (ChatGPT Zero) AI probability percentage (0–100%) — enter observed detector output",
+        "gptzero_flag": "GPTZero binary classification flag (Human / AI)",
+        "quillbot_ai_pct": "QuillBot AI Detector prediction percentage (0–100%) — enter observed detector output",
+        "quillbot_flag": "QuillBot binary classification flag (Human / AI)",
+        "copyleaks_ai_pct": "Copyleaks AI Detector prediction percentage (0–100%) — 5th commercial detector",
+        "copyleaks_flag": "Copyleaks binary classification flag (Human / AI)",
+        "consensus_ai_pct": "Mean AI prediction percentage across all scored detectors",
+        "any_detector_false_positive": "1 if any detector falsely flagged this pre-AI human thesis above threshold, else 0",
+        "detector_notes": "Optional researcher notes (detector version, date tested, edge cases)",
+    }
+    for c in THESIS_AI_DETECTOR_COLUMNS:
+        w.writerow({"column_name": c, "section": "AI Detector Outcome", "dimension": "External AI Detectors", "thesis_hypothesis_or_purpose": det_desc.get(c, "")})
+
+    return ("\ufeff" + buf.getvalue()).encode("utf-8")

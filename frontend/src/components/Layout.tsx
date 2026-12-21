@@ -5,6 +5,7 @@ import {
   BookOpen,
   Database,
   FileCheck2,
+  FlaskConical,
   FolderTree,
   FolderUp,
   LayoutDashboard,
@@ -30,6 +31,7 @@ interface LayoutProps {
 const NAV_ITEMS = [
   { to: '/', label: 'Research Dashboard', icon: LayoutDashboard, end: true },
   { to: '/campaigns', label: 'Thesis Campaigns', icon: Target },
+  { to: '/features', label: 'Thesis Feature Extractor', icon: FlaskConical },
   { to: '/repositories/add', label: 'Add & Configure', icon: PlusCircle },
   { to: '/local', label: 'Local Processing', icon: FolderUp },
   { to: '/explorer', label: 'Repository Explorer', icon: FolderTree },

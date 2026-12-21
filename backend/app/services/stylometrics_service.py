@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from backend.app.services.excerpt_engine import WORD_TOKEN_RE
 
-FEATURE_SCHEMA_VERSION = "3.0"
+FEATURE_SCHEMA_VERSION = "4.0"
 AI_SCORING_METHOD = "arh_local_statistical_v2"
 
 # ---------------------------------------------------------------------------
@@ -154,6 +154,91 @@ TRANSITION_STARTERS = {
     "notably", "importantly", "finally", "secondly", "thirdly", "firstly",
 }
 
+# Commonwealth / Kenyan British English lexical & orthographic markers
+BRITISH_SPELLING_WORDS = {
+    "organisation", "organisations", "organisational", "organize", "analyse", "analysed", "analysing",
+    "behaviour", "behaviours", "behavioural", "labour", "favour", "favourable", "colour", "colours",
+    "programme", "programmes", "centre", "centres", "centred", "modelling", "modelled", "fulfilment",
+    "fulfil", "fulfilled", "utilised", "utilising", "utilisation", "recognised", "recognising",
+    "prioritise", "prioritised", "minimise", "minimised", "maximise", "maximised", "emphasise",
+    "emphasised", "standardised", "standardisation", "characterised", "categorised", "specialised",
+    "realised", "mobilised", "harmonised", "decentralised", "privatised", "urbanisation",
+    "globalisation", "modernisation", "industrialisation", "optimisation", "counselling", "travelling",
+    "labelled", "labelling", "enrolment", "defence", "licence", "practise", "catalogue", "dialogue",
+    "paediatric", "anaemia", "haemorrhage", "diarrhoea", "oedema", "foetus", "judgement", "acknowledgement",
+}
+BRITISH_SUFFIX_RE = re.compile(r"\b[a-z]{5,}(?:isation|isations|ised|ising|our|ours)\b")
+
+# Canonical Kenyan university thesis & research report formulaic framing phrases (Chapters 1–5)
+KENYAN_FORMULAIC_THESIS_PHRASES = (
+    "the study sought to",
+    "the study established that",
+    "the study revealed that",
+    "the study found that",
+    "the study recommends that",
+    "the study concluded that",
+    "the study adopted",
+    "the findings revealed that",
+    "the findings indicated that",
+    "the findings show that",
+    "according to the findings",
+    "based on the findings",
+    "the results indicate that",
+    "the results showed that",
+    "it can be concluded that",
+    "it was observed that",
+    "it was noted that",
+    "this implies that",
+    "in line with",
+    "in agreement with",
+    "concurred with",
+    "descriptive research design",
+    "descriptive survey design",
+    "target population",
+    "sample size",
+    "stratified random sampling",
+    "purposive sampling",
+    "data was collected",
+    "data were collected",
+    "questionnaires were administered",
+    "statistical package for social sciences",
+    "in partial fulfilment",
+    "in partial fulfillment",
+    "background of the study",
+    "statement of the problem",
+    "significance of the study",
+    "scope of the study",
+    "conceptual framework",
+    "theoretical framework",
+)
+
+# High-frequency general English core words (for Liang et al. 2023 common-word coverage / L2 perplexity proxy)
+COMMON_CORE_ENGLISH_WORDS = FUNCTION_WORDS | {
+    "time", "year", "years", "people", "way", "day", "man", "thing", "woman", "life", "child", "world",
+    "school", "state", "family", "student", "students", "group", "country", "problem", "hand", "part",
+    "place", "case", "week", "company", "system", "program", "question", "work", "government", "number",
+    "night", "point", "home", "water", "room", "mother", "area", "money", "story", "fact", "month",
+    "lot", "right", "study", "book", "eye", "job", "word", "business", "issue", "side", "kind", "head",
+    "house", "service", "friend", "father", "power", "hour", "game", "line", "end", "member", "law",
+    "car", "city", "community", "name", "president", "team", "minute", "idea", "kid", "body",
+    "information", "back", "parent", "face", "others", "level", "office", "door", "health", "person",
+    "art", "war", "history", "party", "result", "results", "change", "morning", "reason", "research",
+    "girl", "guy", "moment", "air", "teacher", "force", "education", "make", "know", "take", "see",
+    "come", "think", "look", "want", "give", "use", "used", "find", "found", "tell", "ask", "seem",
+    "feel", "try", "leave", "call", "good", "new", "first", "last", "long", "great", "little", "own",
+    "other", "old", "big", "high", "different", "small", "large", "next", "early", "young", "important",
+    "few", "public", "bad", "same", "able", "show", "shown", "shows", "need", "needs", "help", "data",
+    "management", "performance", "development", "financial", "economic", "social", "market", "growth",
+    "policy", "model", "table", "figure", "effect", "impact", "factors", "analysis", "report", "kenya",
+    "kenyan", "county", "national", "local", "sector", "process", "quality", "access", "support",
+    "training", "skills", "staff", "employees", "customers", "firm", "firms", "organization", "bank",
+    "banks", "credit", "risk", "cost", "costs", "price", "income", "value", "rate", "rates", "total",
+    "average", "mean", "percent", "percentage", "significant", "positive", "negative", "relationship",
+    "influence", "role", "level", "levels", "based", "using", "found", "made", "well", "many", "much",
+    "most", "very", "even", "only", "still", "just", "now", "then", "here", "where", "both", "each",
+    "every", "some", "any", "few", "several", "various", "following", "given", "present", "current",
+}
+
 PUNCT_MARKS = (",", ".", ";", ":", "?", "!", "-", "(", ")", '"', "'")
 CONTRACTION_RE = re.compile(r"\b[A-Za-z]+(?:'|’)(?:t|re|ve|ll|d|m|s)\b")
 IN_TEXT_CITATION_RE = re.compile(
@@ -240,6 +325,10 @@ LINGUISTIC_CSV_COLUMNS: List[str] = [
     "ling_quote_per_100_words",
     "ling_burstiness_index",
     "ling_burstiness_cv",
+    "ling_burstiness_fano_factor",
+    "ling_burstiness_rolling_std_cv",
+    "ling_paragraph_length_cv",
+    "ling_sentence_length_gini",
     "ling_adjacent_sent_len_diff_mean",
     # Dimension 6: Syntactic Complexity, Voice & Parse Tree Depth (13)
     "ling_subordinators_per_sentence",
@@ -297,7 +386,11 @@ AI_PREDICTABILITY_CSV_COLUMNS: List[str] = [
     "ai_normalized_token_entropy",
     "ai_char_entropy",
     "ai_bigram_conditional_entropy",
+    "ai_trigram_conditional_entropy",
+    "ai_sentence_entropy_std",
     "ai_local_perplexity_proxy",
+    "ai_common_word_coverage_ratio",
+    "ai_word_rarity_ratio",
     "ai_compression_ratio",
     "ai_lz_predictability_index",
     "ai_sentence_uniformity_score",
@@ -308,8 +401,23 @@ AI_PREDICTABILITY_CSV_COLUMNS: List[str] = [
     "ai_scoring_method",
 ]
 
+KENYAN_L2_ACADEMIC_CSV_COLUMNS: List[str] = [
+    # Dimension 10: Kenyan / Commonwealth Academic Writing & L2-ESL Stylometric Markers (8)
+    "ke_british_spelling_per_1k",
+    "ke_formulaic_thesis_phrases_per_1k",
+    "ke_discourse_connective_total_per_1k",
+    "ke_discourse_starter_ratio",
+    "ke_lexical_repetition_window_ratio",
+    "ke_article_to_noun_ratio",
+    "ke_preposition_density",
+    "ke_mean_clause_length_words",
+]
+
 STYLOMETRIC_AI_CSV_COLUMNS: List[str] = (
-    STYLOMETRIC_CSV_COLUMNS + LINGUISTIC_CSV_COLUMNS + AI_PREDICTABILITY_CSV_COLUMNS
+    STYLOMETRIC_CSV_COLUMNS
+    + LINGUISTIC_CSV_COLUMNS
+    + AI_PREDICTABILITY_CSV_COLUMNS
+    + KENYAN_L2_ACADEMIC_CSV_COLUMNS
 )
 
 # Non-numeric metadata columns excluded from statistical mean/SD/Cohen's-d comparison
@@ -375,7 +483,10 @@ FEATURE_DIMENSIONS: List[Dict[str, Any]] = [
             "ling_colon_per_100_words", "ling_dash_per_100_words",
             "ling_parenthesis_per_100_words", "ling_question_per_100_words",
             "ling_exclamation_per_100_words", "ling_quote_per_100_words",
-            "ling_burstiness_index", "ling_burstiness_cv", "ling_adjacent_sent_len_diff_mean",
+            "ling_burstiness_index", "ling_burstiness_cv",
+            "ling_burstiness_fano_factor", "ling_burstiness_rolling_std_cv",
+            "ling_paragraph_length_cv", "ling_sentence_length_gini",
+            "ling_adjacent_sent_len_diff_mean",
         ],
     },
     {
@@ -423,10 +534,27 @@ FEATURE_DIMENSIONS: List[Dict[str, Any]] = [
         "columns": [
             "ai_predictability_score", "ai_predictability_pct", "ai_predictability_band",
             "ai_shannon_token_entropy", "ai_normalized_token_entropy", "ai_char_entropy",
-            "ai_bigram_conditional_entropy", "ai_local_perplexity_proxy",
+            "ai_bigram_conditional_entropy", "ai_trigram_conditional_entropy",
+            "ai_sentence_entropy_std", "ai_local_perplexity_proxy",
+            "ai_common_word_coverage_ratio", "ai_word_rarity_ratio",
             "ai_compression_ratio", "ai_lz_predictability_index", "ai_sentence_uniformity_score",
             "ai_ngram_repetition_rate", "ai_trigram_repetition_rate",
             "ai_sentence_starter_uniformity", "ai_discourse_marker_per_1k",
+        ],
+    },
+    {
+        "id": "kenyan_academic_l2",
+        "label": "Kenyan Academic & L2-ESL Stylometric Markers",
+        "hypothesis": "British/Kenyan orthography, institutional thesis boilerplate ('the study sought to', 'the findings revealed that'), local lexical recycling, and L2 article/clause patterns systematically elevate AI detector false positives on genuine Kenyan theses.",
+        "columns": [
+            "ke_british_spelling_per_1k",
+            "ke_formulaic_thesis_phrases_per_1k",
+            "ke_discourse_connective_total_per_1k",
+            "ke_discourse_starter_ratio",
+            "ke_lexical_repetition_window_ratio",
+            "ke_article_to_noun_ratio",
+            "ke_preposition_density",
+            "ke_mean_clause_length_words",
         ],
     },
 ]
@@ -642,7 +770,11 @@ def compute_ai_predictability(
             "normalized_token_entropy": 0.0,
             "char_entropy": 0.0,
             "bigram_conditional_entropy": 0.0,
+            "trigram_conditional_entropy": 0.0,
+            "sentence_entropy_std": 0.0,
             "local_perplexity_proxy": 0.0,
+            "common_word_coverage_ratio": 0.0,
+            "word_rarity_ratio": 0.0,
             "compression_ratio": 1.0,
             "lz_predictability_index": 0.0,
             "sentence_uniformity_score": 0.0,
@@ -689,6 +821,30 @@ def compute_ai_predictability(
         cond_h = 0.0
         smoothed_cond_h = 0.0
         local_ppl = 1.0
+
+    # Empirical trigram conditional entropy H(w_t | w_{t-2}, w_{t-1})
+    if len(trigrams) > 0 and len(bigrams) > 0:
+        total_tri = len(trigrams)
+        joint_tri_h = -sum((c / total_tri) * math.log2(c / total_tri) for c in tri_counts.values())
+        trigram_cond_h = round(max(0.0, joint_tri_h - joint_h), 4)
+    else:
+        trigram_cond_h = 0.0
+
+    # Per-sentence token Shannon entropy dispersion ("perplexity burstiness")
+    sent_entropies: List[float] = []
+    for s in sentences:
+        stoks = [t.lower() for t in WORD_TOKEN_RE.findall(s)]
+        if len(stoks) >= 4:
+            sent_entropies.append(_shannon_entropy_from_counts(Counter(stoks)))
+    sentence_entropy_std = round(math.sqrt(statistics.pvariance(sent_entropies)), 4) if len(sent_entropies) >= 2 else 0.0
+
+    # Common-core English vocabulary coverage & rare/specialized word ratio (Liang et al. 2023)
+    common_hits = sum(1 for t in lower_tokens if t in COMMON_CORE_ENGLISH_WORDS)
+    common_word_coverage = round(common_hits / max(n, 1), 4)
+    word_rarity_ratio = round(
+        sum(1 for t in lower_tokens if t not in COMMON_CORE_ENGLISH_WORDS and len(t) >= 5 and t.isalpha()) / max(n, 1),
+        4,
+    )
 
     entropy_predictability = _clamp01((9.2 - smoothed_cond_h) / 4.2)
 
@@ -762,7 +918,11 @@ def compute_ai_predictability(
         "normalized_token_entropy": round(norm_h, 4),
         "char_entropy": char_entropy,
         "bigram_conditional_entropy": round(cond_h, 4),
+        "trigram_conditional_entropy": trigram_cond_h,
+        "sentence_entropy_std": sentence_entropy_std,
         "local_perplexity_proxy": local_ppl,
+        "common_word_coverage_ratio": common_word_coverage,
+        "word_rarity_ratio": word_rarity_ratio,
         "compression_ratio": round(comp_ratio, 4),
         "lz_predictability_index": round(lz_predictability, 4),
         "sentence_uniformity_score": round(sentence_uniformity, 4),
@@ -899,6 +1059,41 @@ def _extract_from_text_and_doc(raw: str, spacy_doc: Any = None) -> Dict[str, Any
         else 0.0
     )
     burstiness_cv = round(sent_std / avg_sentence_length, 4) if avg_sentence_length > 0 else 0.0
+    burstiness_fano = round(sentence_length_variance / avg_sentence_length, 4) if avg_sentence_length > 0 else 0.0
+
+    # Rolling 10-sentence window burstiness volatility CV
+    if len(sent_lengths) >= 12:
+        win_stds: List[float] = []
+        win_sz = 10
+        for i in range(0, len(sent_lengths) - win_sz + 1, 5):
+            seg = sent_lengths[i : i + win_sz]
+            win_stds.append(math.sqrt(statistics.pvariance(seg)))
+        if len(win_stds) >= 2 and statistics.fmean(win_stds) > 1e-6:
+            burstiness_rolling_std_cv = round(math.sqrt(statistics.pvariance(win_stds)) / statistics.fmean(win_stds), 4)
+        else:
+            burstiness_rolling_std_cv = 0.0
+    else:
+        burstiness_rolling_std_cv = 0.0
+
+    # Paragraph-length burstiness CV
+    para_word_lens = [len(WORD_TOKEN_RE.findall(p)) for p in paragraphs]
+    para_word_lens = [pw for pw in para_word_lens if pw > 0]
+    if len(para_word_lens) >= 2 and statistics.fmean(para_word_lens) > 1e-6:
+        paragraph_length_cv = round(math.sqrt(statistics.pvariance(para_word_lens)) / statistics.fmean(para_word_lens), 4)
+    else:
+        paragraph_length_cv = 0.0
+
+    # Gini inequality of sentence lengths in [0, 1]
+    if len(sorted_sl) >= 2 and sum(sorted_sl) > 0:
+        n_sl = len(sorted_sl)
+        weighted_sum = sum((idx + 1) * val for idx, val in enumerate(sorted_sl))
+        sentence_length_gini = round(
+            max(0.0, min(1.0, (2.0 * weighted_sum) / (n_sl * sum(sorted_sl)) - (n_sl + 1.0) / n_sl)),
+            4,
+        )
+    else:
+        sentence_length_gini = 0.0
+
     if len(sent_lengths) >= 2:
         adj_diffs = [abs(sent_lengths[i + 1] - sent_lengths[i]) for i in range(len(sent_lengths) - 1)]
         adj_sent_diff_mean = round(sum(adj_diffs) / len(adj_diffs), 4)
@@ -1102,6 +1297,41 @@ def _extract_from_text_and_doc(raw: str, spacy_doc: Any = None) -> Dict[str, Any
     citation_hits = len(IN_TEXT_CITATION_RE.findall(raw))
     citation_per_1k = round((citation_hits / max(word_count, 1)) * 1000.0, 2)
 
+    # Dimension 10: Kenyan / Commonwealth Academic Writing & L2-ESL Stylometric Markers
+    brit_hits = sum(
+        1 for t in lower_tokens
+        if t in BRITISH_SPELLING_WORDS or (len(t) >= 6 and bool(BRITISH_SUFFIX_RE.match(t)))
+    )
+    ke_british_per_1k = round((brit_hits / max(word_count, 1)) * 1000.0, 2)
+    ke_formulaic_hits = sum(raw_low.count(ph) for ph in KENYAN_FORMULAIC_THESIS_PHRASES)
+    ke_formulaic_per_1k = round((ke_formulaic_hits / max(word_count, 1)) * 1000.0, 2)
+    ke_disc_conn_total_per_1k = round(additive_per_1k + adversative_per_1k + causal_per_1k + temporal_per_1k, 2)
+    disc_starter_hits = sum(1 for tl in sent_token_lists if tl and tl[0] in TRANSITION_STARTERS)
+    ke_discourse_starter_ratio = round(disc_starter_hits / max(sentence_count, 1), 4)
+
+    # Local lexical recycling across adjacent 50-word windows (L2 synonym-avoidance / repetition index)
+    if word_count >= 100:
+        block_sz = 50
+        blocks = [
+            {t for t in lower_tokens[i : i + block_sz] if t not in FUNCTION_WORDS and len(t) > 2}
+            for i in range(0, word_count - block_sz + 1, block_sz)
+        ]
+        blk_overlaps: List[float] = []
+        for i in range(len(blocks) - 1):
+            a, b = blocks[i], blocks[i + 1]
+            u = a | b
+            blk_overlaps.append(len(a & b) / len(u) if u else 0.0)
+        ke_lexical_rep_window = round(sum(blk_overlaps) / len(blk_overlaps), 4) if blk_overlaps else 0.0
+    else:
+        ke_lexical_rep_window = adj_sent_overlap
+
+    noun_total_cnt = max(pos_counts.get("NOUN", 0) + pos_counts.get("PROPN", 0), 1)
+    article_total_cnt = sum(1 for t in lower_tokens if t in ARTICLES)
+    ke_article_to_noun_ratio = round(article_total_cnt / noun_total_cnt, 4) if word_count > 0 else 0.0
+    ke_preposition_density = pos_adp_ratio
+    est_clauses_total = max(sentence_count * (1.0 + subord_per_sent), 1.0)
+    ke_mean_clause_len = round(word_count / est_clauses_total, 4) if word_count > 0 else 0.0
+
     # N-gram distributions (top bigrams & trigrams)
     bigrams = Counter(" ".join(lower_tokens[i : i + 2]) for i in range(max(0, word_count - 1)))
     trigrams = Counter(" ".join(lower_tokens[i : i + 3]) for i in range(max(0, word_count - 2)))
@@ -1236,6 +1466,10 @@ def _extract_from_text_and_doc(raw: str, spacy_doc: Any = None) -> Dict[str, Any
         "sentence_length_burstiness": {
             "burstiness_index": burstiness_index,
             "coefficient_of_variation": burstiness_cv,
+            "fano_factor": burstiness_fano,
+            "rolling_std_cv": burstiness_rolling_std_cv,
+            "paragraph_length_cv": paragraph_length_cv,
+            "sentence_length_gini": sentence_length_gini,
             "adjacent_sent_len_diff_mean": adj_sent_diff_mean,
         },
         "readability_scores": {
@@ -1265,6 +1499,16 @@ def _extract_from_text_and_doc(raw: str, spacy_doc: Any = None) -> Dict[str, Any
             "top_trigrams": dict(trigrams.most_common(10)),
         },
         "ai_predictability": ai_profile,
+        "kenyan_academic_l2": {
+            "british_spelling_per_1k": ke_british_per_1k,
+            "formulaic_thesis_phrases_per_1k": ke_formulaic_per_1k,
+            "discourse_connective_total_per_1k": ke_disc_conn_total_per_1k,
+            "discourse_starter_ratio": ke_discourse_starter_ratio,
+            "lexical_repetition_window_ratio": ke_lexical_rep_window,
+            "article_to_noun_ratio": ke_article_to_noun_ratio,
+            "preposition_density": ke_preposition_density,
+            "mean_clause_length_words": ke_mean_clause_len,
+        },
         "extractor_metadata": {
             **_SPACY_INFO,
             "python_version": platform.python_version(),
@@ -1274,15 +1518,22 @@ def _extract_from_text_and_doc(raw: str, spacy_doc: Any = None) -> Dict[str, Any
     }
 
 
-def extract_linguistic_features(text: str, *, use_spacy: bool = True) -> Dict[str, Any]:
-    """Compute all 114+ stylometric, linguistic & information-theoretic features
-    without modifying the original text. Records library and model versions."""
+def extract_linguistic_features(
+    text: str,
+    *,
+    use_spacy: bool = True,
+    spacy_char_cap: int = 60000,
+) -> Dict[str, Any]:
+    """Compute all 130+ stylometric, linguistic, Kenyan/L2 academic & information-theoretic features
+    without modifying the original text. Records library and model versions.
+    Full-text lexical, length, burstiness, entropy & Kenyan/L2 features always run on the ENTIRE text;
+    spaCy dependency parsing uses a representative body window (`spacy_char_cap`) for fast throughput."""
     raw = text or ""
     spacy_doc = None
     if use_spacy:
         nlp = _load_spacy()
         if nlp is not None and "parser" in nlp.pipe_names and "tagger" in nlp.pipe_names:
-            spacy_doc = nlp(raw[:150000])
+            spacy_doc = nlp(raw[:spacy_char_cap])
     return _extract_from_text_and_doc(raw, spacy_doc)
 
 
@@ -1291,6 +1542,7 @@ def extract_linguistic_features_batch(
     batch_size: int = 64,
     *,
     use_spacy: bool = True,
+    spacy_char_cap: int = 60000,
 ) -> List[Dict[str, Any]]:
     """Fast batched stylometric & linguistic extraction via spaCy nlp.pipe()."""
     if not texts:
@@ -1299,7 +1551,7 @@ def extract_linguistic_features_batch(
     if use_spacy:
         nlp = _load_spacy()
         if nlp is not None and "parser" in nlp.pipe_names and "tagger" in nlp.pipe_names:
-            capped = [t[:150000] for t in raw_list]
+            capped = [t[:spacy_char_cap] for t in raw_list]
             results: List[Dict[str, Any]] = []
             for raw, doc in zip(raw_list, nlp.pipe(capped, batch_size=batch_size)):
                 results.append(_extract_from_text_and_doc(raw, doc))
@@ -1314,6 +1566,7 @@ def is_current_feature_schema(feats: Optional[Dict[str, Any]]) -> bool:
         and isinstance(feats.get("register_formality"), dict)
         and isinstance(feats.get("discourse_profile"), dict)
         and isinstance(feats.get("ai_predictability"), dict)
+        and isinstance(feats.get("kenyan_academic_l2"), dict)
         and "ai_predictability_score" in feats["ai_predictability"]
     )
 
@@ -1338,6 +1591,7 @@ def flatten_stylometric_and_ai_columns(feats: Optional[Dict[str, Any]]) -> Dict[
     pos_r = feats.get("pos_ratios") or {}
     disc = feats.get("discourse_profile") or {}
     ai = feats.get("ai_predictability") or {}
+    ke = feats.get("kenyan_academic_l2") or {}
 
     return {
         # Dimension 1: Length, Character & Sentence Distribution
@@ -1411,6 +1665,10 @@ def flatten_stylometric_and_ai_columns(feats: Optional[Dict[str, Any]]) -> Dict[
         "ling_quote_per_100_words": punct.get("quote_per_100_words", ""),
         "ling_burstiness_index": burst.get("burstiness_index", ""),
         "ling_burstiness_cv": burst.get("coefficient_of_variation", ""),
+        "ling_burstiness_fano_factor": burst.get("fano_factor", ""),
+        "ling_burstiness_rolling_std_cv": burst.get("rolling_std_cv", ""),
+        "ling_paragraph_length_cv": burst.get("paragraph_length_cv", ""),
+        "ling_sentence_length_gini": burst.get("sentence_length_gini", ""),
         "ling_adjacent_sent_len_diff_mean": burst.get("adjacent_sent_len_diff_mean", sdist.get("adjacent_diff_mean", "")),
         # Dimension 6: Syntactic Complexity, Voice & Parse Trees
         "ling_subordinators_per_sentence": syn.get("subordinators_per_sentence", ""),
@@ -1465,7 +1723,11 @@ def flatten_stylometric_and_ai_columns(feats: Optional[Dict[str, Any]]) -> Dict[
         "ai_normalized_token_entropy": ai.get("normalized_token_entropy", ""),
         "ai_char_entropy": ai.get("char_entropy", ""),
         "ai_bigram_conditional_entropy": ai.get("bigram_conditional_entropy", ""),
+        "ai_trigram_conditional_entropy": ai.get("trigram_conditional_entropy", ""),
+        "ai_sentence_entropy_std": ai.get("sentence_entropy_std", ""),
         "ai_local_perplexity_proxy": ai.get("local_perplexity_proxy", ""),
+        "ai_common_word_coverage_ratio": ai.get("common_word_coverage_ratio", ""),
+        "ai_word_rarity_ratio": ai.get("word_rarity_ratio", ""),
         "ai_compression_ratio": ai.get("compression_ratio", ""),
         "ai_lz_predictability_index": ai.get("lz_predictability_index", ""),
         "ai_sentence_uniformity_score": ai.get("sentence_uniformity_score", ""),
@@ -1474,6 +1736,15 @@ def flatten_stylometric_and_ai_columns(feats: Optional[Dict[str, Any]]) -> Dict[
         "ai_sentence_starter_uniformity": ai.get("sentence_starter_uniformity", ""),
         "ai_discourse_marker_per_1k": ai.get("discourse_marker_per_1k", ""),
         "ai_scoring_method": ai.get("scoring_method", ""),
+        # Dimension 10: Kenyan / Commonwealth Academic Writing & L2-ESL Stylometric Markers
+        "ke_british_spelling_per_1k": ke.get("british_spelling_per_1k", ""),
+        "ke_formulaic_thesis_phrases_per_1k": ke.get("formulaic_thesis_phrases_per_1k", ""),
+        "ke_discourse_connective_total_per_1k": ke.get("discourse_connective_total_per_1k", ""),
+        "ke_discourse_starter_ratio": ke.get("discourse_starter_ratio", ""),
+        "ke_lexical_repetition_window_ratio": ke.get("lexical_repetition_window_ratio", ""),
+        "ke_article_to_noun_ratio": ke.get("article_to_noun_ratio", ""),
+        "ke_preposition_density": ke.get("preposition_density", ""),
+        "ke_mean_clause_length_words": ke.get("mean_clause_length_words", ""),
     }
 
 
