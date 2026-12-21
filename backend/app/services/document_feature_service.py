@@ -298,7 +298,11 @@ def extract_features_for_document(
             return False, "missing_file"
         try:
             sub = doc.submission
-            author_names = [sa.author.full_name for sa in (sub.authors or []) if sa.author and sa.author.full_name] if sub else []
+            author_names = [
+                sa.author.full_name
+                for sa in (getattr(sub, "submission_authors", None) or [])
+                if sa.author and sa.author.full_name
+            ] if sub else []
             va_res = process_pdf_to_view_a(
                 Path(doc.local_path),
                 detected_format=(doc.detected_format or "pdf").lower(),
