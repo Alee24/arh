@@ -214,7 +214,11 @@ def test_document_feature_extractor_csv_export_and_5_detector_import_roundtrip(t
     headers = {"Authorization": f"Bearer {token}"}
     with TestClient(app) as client:
         # 2. Export Master CSV via signed link & verify exact columns + blank 5 AI detector slots
-        r_link = client.post("/api/features/export-csv-link", headers=headers, json={"repository_id": repo_id})
+        r_link = client.post(
+            "/api/features/export-csv-link",
+            headers=headers,
+            json={"repository_id": repo_id, "include_internal_ai": False},
+        )
         assert r_link.status_code == 200
         link_data = r_link.json()
         assert link_data["row_count"] == 2

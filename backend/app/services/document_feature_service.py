@@ -307,20 +307,30 @@ def extract_features_for_document(
             )
             clean_text = va_res.view_a_text
             text_source = "parsed_pdf_view_a"
-            if va_res.word_count > 0:
+            effective_wc = va_res.word_count
+            # Fallback for single-chapter uploads, articles, or plain .txt files without cover/Chapter-1 headers
+            if len((clean_text or "").strip()) < 80 and len((va_res.raw_full_text or "").strip()) >= 80:
+                from backend.app.services.view_a_processor import scrub_pii_dpa2019
+
+                norm_raw = normalize_view_a_text_nondestructive(va_res.raw_full_text)
+                clean_text, _pii_log = scrub_pii_dpa2019(norm_raw, author_names=author_names)
+                text_source = "parsed_raw_fallback_nondestructive"
+                effective_wc = len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", clean_text))
+
+            if effective_wc > 0:
                 feat_corpus_root = settings.data_dir / "thesis_features"
                 raw_p, va_p = save_immutable_view_files(
                     feat_corpus_root,
                     f"DOC_{doc.id:06d}",
                     raw_full_text=va_res.raw_full_text,
-                    view_a_text=va_res.view_a_text,
+                    view_a_text=clean_text,
                 )
                 if not doc.extracted_text_path:
                     doc.extracted_text_path = str(raw_p)
                 doc.view_a_path = str(va_p)
-                doc.view_a_word_count = va_res.word_count
-                doc.view_a_sentence_count = va_res.sentence_count
-                doc.word_count = va_res.word_count
+                doc.view_a_word_count = effective_wc
+                doc.view_a_sentence_count = va_res.sentence_count or max(1, len(re.findall(r"[.!?]+", clean_text)))
+                doc.word_count = effective_wc
                 doc.page_count = doc.page_count or va_res.page_count
                 doc.extraction_quality_score = va_res.extraction_quality
                 doc.detected_language = doc.detected_language or va_res.language
