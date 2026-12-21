@@ -270,7 +270,7 @@ export const FeatureExtractorPage: React.FC = () => {
         }),
       });
       setStatusBanner(
-        `Started Internal Neural AI Scanner (RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR) across ${res.total_matching.toLocaleString()} document(s).`
+        `Started Internal Neural AI Scanner (RoBERTa-AI-v1 + DistilGPT2 Fast-DetectGPT/GLTR) across ${res.total_matching.toLocaleString()} document(s).`
       );
       setAiScanProgress({
         job_id: res.job_id,
@@ -283,7 +283,7 @@ export const FeatureExtractorPage: React.FC = () => {
         high_fp_count: 0,
         moderate_fp_count: 0,
         low_count: 0,
-        current_file: 'Loading RoBERTa-HC3 + DistilGPT2 models...',
+        current_file: 'Loading RoBERTa-AI-v1 + DistilGPT2 models...',
       });
       pollAiScanStatus(res.job_id);
     } catch (err: any) {
@@ -528,7 +528,7 @@ export const FeatureExtractorPage: React.FC = () => {
             Thesis Feature Extractor &amp; Internal AI Scanner
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Extract all 140 Chapter 1–3 stylometric, burstiness &amp; Kenyan/L2 features, scan every pre-AI document with the built-in open-source neural ensemble (RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR), isolate High-AI false positives for focused study, and export the master CSV with Drillbit, Turnitin, GPTZero, QuillBot &amp; Copyleaks columns.
+            Extract all 140 Chapter 1–3 stylometric, burstiness &amp; Kenyan/L2 features, scan every pre-AI document with the built-in open-source neural ensemble (RoBERTa-AI-v1 + DistilGPT2 Fast-DetectGPT/GLTR), isolate High-AI false positives for focused study, and export the master CSV with Drillbit, Turnitin, GPTZero, QuillBot &amp; Copyleaks columns.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -537,7 +537,7 @@ export const FeatureExtractorPage: React.FC = () => {
             disabled={startingAiScan || aiScanProgress?.status === 'running'}
             onClick={handleStartBulkAiScan}
             className="btn-primary bg-rose-600 hover:bg-rose-700 text-xs"
-            title="Run the built-in open-source Neural Ensemble AI Detector (RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR) across all matching downloaded documents"
+            title="Run the built-in open-source Neural Ensemble AI Detector (RoBERTa-AI-v1 + DistilGPT2 Fast-DetectGPT/GLTR) across all matching downloaded documents"
           >
             {startingAiScan || aiScanProgress?.status === 'running' ? (
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -1282,7 +1282,7 @@ export const FeatureExtractorPage: React.FC = () => {
                   <div className="text-[11px] text-slate-500">{aiModalData.scan?.chunks_analyzed} stratified passages</div>
                 </div>
                 <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                  <div className="text-[10px] font-semibold uppercase text-slate-500">RoBERTa-HC3 Classifier</div>
+                  <div className="text-[10px] font-semibold uppercase text-slate-500">RoBERTa-AI-v1 Classifier</div>
                   <div className="mt-1 font-mono text-2xl font-bold text-brand-700 dark:text-brand-300">
                     {aiModalData.scan?.roberta_ai_pct !== null && aiModalData.scan?.roberta_ai_pct !== undefined
                       ? `${aiModalData.scan.roberta_ai_pct}%`

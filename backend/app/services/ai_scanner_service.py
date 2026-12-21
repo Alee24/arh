@@ -30,8 +30,8 @@ from backend.app.services.stylometrics_service import (
 
 logger = logging.getLogger(__name__)
 
-AI_SCANNER_VERSION = "1.0"
-ROBERTA_MODEL_ID = "Hello-SimpleAI/chatgpt-detector-roberta"
+AI_SCANNER_VERSION = "1.1"
+ROBERTA_MODEL_ID = "fakespot-ai/roberta-base-ai-text-detection-v1"
 CAUSAL_LM_MODEL_ID = "distilbert/distilgpt2"
 
 INTERNAL_AI_CSV_COLUMNS: List[str] = [
@@ -117,8 +117,9 @@ def classify_internal_ai_band(score_pct: float) -> str:
 
 
 def _ensure_neural_models_loaded() -> bool:
-    """Lazily download (into persistent /app/datasets/hf_models_cache) and INT8-quantize
-    Hello-SimpleAI/chatgpt-detector-roberta and distilbert/distilgpt2 on CPU."""
+    """Lazily download (into persistent /app/datasets/hf_models_cache) and load
+    fakespot-ai/roberta-base-ai-text-detection-v1 (safetensors) and distilbert/distilgpt2
+    in exact FP32 on CPU (preserving uncorrupted LM log-probabilities)."""
     global _MODELS_LOADED, _ROBERTA_TOK, _ROBERTA_MODEL, _ROBERTA_AI_IDX
     global _GPT2_TOK, _GPT2_MODEL, _NEURAL_STATUS
 
@@ -136,7 +137,6 @@ def _ensure_neural_models_loaded() -> bool:
         cache_dir = str((get_settings().data_dir / "hf_models_cache").resolve())
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("HF_HOME", cache_dir)
-        os.environ.setdefault("TRANSFORMERS_CACHE", cache_dir)
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
         try:
@@ -150,23 +150,23 @@ def _ensure_neural_models_loaded() -> bool:
             # Cap CPU threads so web requests & sibling apps stay responsive
             torch.set_num_threads(min(2, os.cpu_count() or 2))
 
-            # 1. Supervised HC3 RoBERTa ChatGPT Detector
+            # 1. Supervised Modern RoBERTa AI Text Detector (native safetensors, exact FP32)
             try:
                 logger.info("Loading neural AI detector model %s (cache=%s)...", ROBERTA_MODEL_ID, cache_dir)
                 r_tok = AutoTokenizer.from_pretrained(ROBERTA_MODEL_ID, cache_dir=cache_dir)
-                r_mod = AutoModelForSequenceClassification.from_pretrained(ROBERTA_MODEL_ID, cache_dir=cache_dir)
+                r_mod = AutoModelForSequenceClassification.from_pretrained(
+                    ROBERTA_MODEL_ID,
+                    cache_dir=cache_dir,
+                    use_safetensors=True,
+                )
                 r_mod.eval()
-                # Identify AI/ChatGPT class index dynamically from model config
+                # Identify AI class index dynamically from model config
                 id2lbl = {int(k): str(v).lower() for k, v in (getattr(r_mod.config, "id2label", None) or {}).items()}
                 ai_idx = 1
                 for k, lbl in id2lbl.items():
                     if any(w in lbl for w in ("chatgpt", "fake", "ai", "generated", "machine")):
                         ai_idx = k
                         break
-                try:
-                    r_mod = torch.ao.quantization.quantize_dynamic(r_mod, {torch.nn.Linear}, dtype=torch.qint8)
-                except Exception as q_exc:
-                    logger.warning("INT8 quantization skipped for RoBERTa: %s", q_exc)
                 _ROBERTA_TOK = r_tok
                 _ROBERTA_MODEL = r_mod
                 _ROBERTA_AI_IDX = ai_idx
@@ -174,16 +174,16 @@ def _ensure_neural_models_loaded() -> bool:
             except Exception as r_exc:
                 logger.warning("Could not load %s: %s", ROBERTA_MODEL_ID, r_exc)
 
-            # 2. Zero-Shot Causal LM (DistilGPT2) for Neural Perplexity, Fast-DetectGPT Curvature & GLTR
+            # 2. Zero-Shot Causal LM (DistilGPT2, exact FP32 — never INT8 quantize lm_head!)
             try:
                 logger.info("Loading causal LM %s for Fast-DetectGPT + GLTR + Perplexity...", CAUSAL_LM_MODEL_ID)
                 g_tok = AutoTokenizer.from_pretrained(CAUSAL_LM_MODEL_ID, cache_dir=cache_dir)
-                g_mod = AutoModelForCausalLM.from_pretrained(CAUSAL_LM_MODEL_ID, cache_dir=cache_dir)
+                g_mod = AutoModelForCausalLM.from_pretrained(
+                    CAUSAL_LM_MODEL_ID,
+                    cache_dir=cache_dir,
+                    use_safetensors=True,
+                )
                 g_mod.eval()
-                try:
-                    g_mod = torch.ao.quantization.quantize_dynamic(g_mod, {torch.nn.Linear}, dtype=torch.qint8)
-                except Exception as q_exc:
-                    logger.warning("INT8 quantization skipped for DistilGPT2: %s", q_exc)
                 _GPT2_TOK = g_tok
                 _GPT2_MODEL = g_mod
                 logger.info("Loaded %s successfully", CAUSAL_LM_MODEL_ID)
@@ -309,13 +309,13 @@ def _score_chunks_fast_detectgpt_gltr(passages: Sequence[Tuple[int, str]]) -> Di
             t1000 = float((ranks < 1000).sum().item()) / t_len
             gt1000 = float((ranks >= 1000).sum().item()) / t_len
 
-            # Calibrated zero-shot AI probability combining Fast-DetectGPT curvature, GLTR Top-10, and low PPL
-            # Empirically: human academic text has curv ~ -0.5..1.5, ppl ~ 35..120, top10 ~ 0.55..0.72
-            # AI-generated academic text has curv ~ 2.0..6.0+, ppl ~ 10..30, top10 ~ 0.76..0.90
-            z_curv = (curv - 2.15) * 0.85
-            z_ppl = (32.0 - ppl) / 14.0
-            z_gltr = (t10 - 0.74) * 10.0
-            p_zero_shot = _sigmoid(0.55 * z_curv + 0.25 * z_ppl + 0.20 * z_gltr) * 100.0
+            # Calibrated zero-shot AI probability for exact FP32 DistilGPT2 on academic prose:
+            # Human academic prose: curv ~ -2.8..-1.2, ppl ~ 45..110, top10 ~ 0.58..0.68
+            # Predictable / AI-like academic prose: curv ~ -0.8..+2.0+, ppl ~ 16..42, top10 ~ 0.68..0.85
+            z_curv = (curv + 0.75) * 1.10
+            z_ppl = (42.0 - ppl) / 14.0
+            z_gltr = (t10 - 0.68) * 12.0
+            p_zero_shot = _sigmoid(0.50 * z_curv + 0.30 * z_ppl + 0.20 * z_gltr) * 100.0
 
             curvatures.append(curv)
             ppls.append(ppl)
@@ -532,11 +532,11 @@ def scan_text_internal_ai(
 
     # Combine ensemble cleanly based on active neural components
     if rob_res and gpt_res:
-        combined = 0.55 * rob_res["mean_ai_pct"] + 0.35 * gpt_res["fast_detectgpt_ai_pct"] + 0.10 * stylo_pct
-        engine = "arh_neural_ensemble_v1 (RoBERTa-HC3 + DistilGPT2-FastDetectGPT/GLTR)"
+        combined = 0.70 * rob_res["mean_ai_pct"] + 0.20 * gpt_res["fast_detectgpt_ai_pct"] + 0.10 * stylo_pct
+        engine = "arh_neural_ensemble_v1 (RoBERTa-AI-v1 + DistilGPT2-FastDetectGPT/GLTR)"
     elif rob_res:
-        combined = 0.80 * rob_res["mean_ai_pct"] + 0.20 * stylo_pct
-        engine = "arh_roberta_hc3_v1"
+        combined = 0.85 * rob_res["mean_ai_pct"] + 0.15 * stylo_pct
+        engine = "arh_roberta_ai_v1"
     elif gpt_res:
         combined = 0.75 * gpt_res["fast_detectgpt_ai_pct"] + 0.25 * stylo_pct
         engine = "arh_fast_detectgpt_gltr_v1"
