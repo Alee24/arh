@@ -15,6 +15,7 @@ import {
   Settings,
   ShieldCheck,
   Sun,
+  Target,
   X,
 } from 'lucide-react';
 import type { User } from '../types';
@@ -28,6 +29,7 @@ interface LayoutProps {
 
 const NAV_ITEMS = [
   { to: '/', label: 'Research Dashboard', icon: LayoutDashboard, end: true },
+  { to: '/campaigns', label: 'Thesis Campaigns', icon: Target },
   { to: '/repositories/add', label: 'Add & Configure', icon: PlusCircle },
   { to: '/local', label: 'Local Processing', icon: FolderUp },
   { to: '/explorer', label: 'Repository Explorer', icon: FolderTree },

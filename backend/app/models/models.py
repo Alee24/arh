@@ -43,6 +43,7 @@ class Institution(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    canonical_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     short_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     country: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     website_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
@@ -56,8 +57,10 @@ class Repository(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     institution_id: Mapped[int] = mapped_column(ForeignKey("institutions.id", ondelete="RESTRICT"), nullable=False, index=True)
+    institution_canonical: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     base_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    normalized_base_url: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True, index=True)
     entry_url: Mapped[str] = mapped_column(String(1024), unique=True, nullable=False, index=True)
     scope_type: Mapped[str] = mapped_column(String(32), nullable=False, default="repository")  # repository, community, subcommunity, collection, submission, direct_link
     platform_type: Mapped[str] = mapped_column(String(64), nullable=False, default="unknown")  # dspace_7_8, dspace_5_6, eprints, invenio_rdm, digital_commons, oai_pmh, custom_web, direct_link
@@ -153,7 +156,19 @@ class AcademicSubmission(Base):
     faculty: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     department: Mapped[Optional[str]] = mapped_column(String(512), nullable=True)
     academic_discipline: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
+    discipline_stratum: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
+    discipline_confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     document_type: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    doc_type_normalized: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    author_pseudonym_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    repo_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    internal_pdf_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    year_verified: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    date_conflict_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    provenance_status: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    is_academic_scholarly: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True, index=True)
+    non_academic_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    harvest_timestamp_utc: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     language: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     submission_url: Mapped[str] = mapped_column(String(1024), nullable=False)
     license_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
@@ -239,6 +254,15 @@ class DocumentFile(Base):
     detected_language: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
     extracted_text_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     processed_text_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    view_a_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    view_a_word_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    view_a_sentence_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    pii_redaction_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    pii_redaction_log: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    body_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    near_dup_cluster_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    eligibility_status: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)  # INCLUDED, EXCLUDED, NEEDS_REVIEW
+    exclusion_reason: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
     extraction_quality_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     used_ocr: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     near_dup_signature: Mapped[Optional[str]] = mapped_column(String(128), nullable=True, index=True)
@@ -621,3 +645,103 @@ class ExcerptRevision(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     excerpt: Mapped["ExtractedExcerpt"] = relationship("ExtractedExcerpt", back_populates="revisions")
+
+
+class AuthorPseudonymKey(Base):
+    """DPA 2019 restricted linkage table mapping pseudonymized author_id (AUTH_<12-hex>)
+    to raw harvested author names. Stored strictly inside the database, NEVER exported in research bundles."""
+
+    __tablename__ = "author_pseudonym_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    author_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    normalized_name: Mapped[str] = mapped_column(String(512), unique=True, nullable=False, index=True)
+    raw_author_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    salt_version: Mapped[str] = mapped_column(String(32), nullable=False, default="v1")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class HarvestCampaign(Base):
+    """Targeted MSc Thesis Harvest Campaign with stratified Discipline x Degree Level quotas,
+    institution caps, strict pre-cutoff date window, and live screening funnel tracking."""
+
+    __tablename__ = "harvest_campaigns"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft", index=True)  # draft, queued, running, paused, completed, failed, cancelled
+    min_year: Mapped[int] = mapped_column(Integer, nullable=False, default=2014)
+    max_year: Mapped[int] = mapped_column(Integer, nullable=False, default=2020)
+    target_total_docs: Mapped[int] = mapped_column(Integer, nullable=False, default=200)
+    max_institution_share: Mapped[float] = mapped_column(Float, nullable=False, default=0.40)
+    language: Mapped[str] = mapped_column(String(16), nullable=False, default="en")
+    min_body_words: Mapped[int] = mapped_column(Integer, nullable=False, default=500)
+    min_extraction_quality: Mapped[float] = mapped_column(Float, nullable=False, default=0.75)
+    repository_ids: Mapped[List[int]] = mapped_column(JSON, nullable=False, default=list)
+    discipline_quotas: Mapped[Dict[str, int]] = mapped_column(JSON, nullable=False, default=dict)
+    doc_type_quotas: Mapped[Dict[str, int]] = mapped_column(JSON, nullable=False, default=dict)
+    institution_caps: Mapped[Dict[str, int]] = mapped_column(JSON, nullable=False, default=dict)
+    progress_snapshot: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    screening_funnel: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    export_bundle_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    celery_task_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    quotas: Mapped[List["HarvestQuota"]] = relationship(
+        "HarvestQuota", back_populates="campaign", cascade="all, delete-orphan"
+    )
+    provenance_audits: Mapped[List["ProvenanceAudit"]] = relationship(
+        "ProvenanceAudit", back_populates="campaign", cascade="all, delete-orphan"
+    )
+
+
+class HarvestQuota(Base):
+    """Per-cell stratified quota tracking (discipline, doc_type, institution, or discipline::doc_type cell)."""
+
+    __tablename__ = "harvest_quotas"
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "dimension", "bucket_key", name="uq_campaign_dim_bucket"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("harvest_campaigns.id", ondelete="CASCADE"), nullable=False, index=True)
+    dimension: Mapped[str] = mapped_column(String(64), nullable=False)  # discipline, doc_type, institution, cell
+    bucket_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    current_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
+
+    campaign: Mapped["HarvestCampaign"] = relationship("HarvestCampaign", back_populates="quotas")
+
+
+class ProvenanceAudit(Base):
+    """Dual-date provenance cross-check and manual adjudication record (Chapter 3 Section 3.7)."""
+
+    __tablename__ = "provenance_audits"
+    __table_args__ = (
+        Index("ix_prov_audit_sub_status", "submission_id", "provenance_status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[Optional[int]] = mapped_column(ForeignKey("harvest_campaigns.id", ondelete="SET NULL"), nullable=True, index=True)
+    submission_id: Mapped[int] = mapped_column(ForeignKey("academic_submissions.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_file_id: Mapped[Optional[int]] = mapped_column(ForeignKey("document_files.id", ondelete="CASCADE"), nullable=True, index=True)
+    repo_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    internal_pdf_year: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    year_verified: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    date_conflict_flag: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    provenance_status: Mapped[str] = mapped_column(String(64), nullable=False, default="PENDING", index=True)
+    title_page_evidence: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    adjudicated_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    adjudication_notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    adjudicated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    campaign: Mapped[Optional["HarvestCampaign"]] = relationship("HarvestCampaign", back_populates="provenance_audits")
+    submission: Mapped["AcademicSubmission"] = relationship("AcademicSubmission")
+    document_file: Mapped[Optional["DocumentFile"]] = relationship("DocumentFile")

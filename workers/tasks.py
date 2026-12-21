@@ -11,6 +11,7 @@ from backend.app.models.models import HarvestingJob, Repository
 from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.services.dataset_service import build_research_dataset
 from backend.app.services.download_engine import execute_harvesting_job
+from backend.app.services.thesis_campaign_service import execute_thesis_campaign
 from workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,21 @@ def run_harvest_job(self, job_id: int, skip_discovery: bool = False) -> Dict[str
 def run_dataset_build_job(self, dataset_id: int, processing_job_id: Optional[int] = None) -> Dict[str, Any]:
     logger.info("Celery task building research dataset %s", dataset_id)
     return build_research_dataset(dataset_id, processing_job_id=processing_job_id)
+
+
+@celery_app.task(name="workers.tasks.run_thesis_campaign", bind=True)
+def run_thesis_campaign(
+    self,
+    campaign_id: int,
+    max_scan_per_repo: Optional[int] = None,
+    polite_delay_seconds: float = 1.5,
+) -> Dict[str, Any]:
+    logger.info("Celery task executing thesis harvest campaign %s", campaign_id)
+    return execute_thesis_campaign(
+        campaign_id,
+        max_scan_per_repo=max_scan_per_repo,
+        polite_delay_seconds=polite_delay_seconds,
+    )
 
 
 @celery_app.task(name="workers.tasks.run_scheduled_syncs")
@@ -116,3 +132,45 @@ def dispatch_dataset_build(dataset_id: int, processing_job_id: Optional[int] = N
         )
         t.start()
         return f"local-thread-ds-{dataset_id}"
+
+
+def dispatch_thesis_campaign(
+    campaign_id: int,
+    *,
+    max_scan_per_repo: Optional[int] = None,
+    polite_delay_seconds: float = 1.5,
+) -> str:
+    settings = get_settings()
+    if settings.celery_task_always_eager:
+        res = run_thesis_campaign.apply(args=[campaign_id, max_scan_per_repo, polite_delay_seconds])
+        return str(res.id)
+    if os.getenv("ARH_USE_LOCAL_WORKER", "").lower() in {"1", "true", "yes"}:
+        t = threading.Thread(
+            target=execute_thesis_campaign,
+            kwargs={
+                "campaign_id": campaign_id,
+                "max_scan_per_repo": max_scan_per_repo,
+                "polite_delay_seconds": polite_delay_seconds,
+            },
+            daemon=True,
+        )
+        t.start()
+        return f"local-thread-campaign-{campaign_id}"
+    try:
+        res = run_thesis_campaign.apply_async(
+            args=[campaign_id, max_scan_per_repo, polite_delay_seconds], retry=False
+        )
+        return str(res.id)
+    except Exception as exc:
+        logger.warning("Celery broker unavailable (%s); launching local background thread for campaign %s", exc, campaign_id)
+        t = threading.Thread(
+            target=execute_thesis_campaign,
+            kwargs={
+                "campaign_id": campaign_id,
+                "max_scan_per_repo": max_scan_per_repo,
+                "polite_delay_seconds": polite_delay_seconds,
+            },
+            daemon=True,
+        )
+        t.start()
+        return f"local-thread-campaign-{campaign_id}"

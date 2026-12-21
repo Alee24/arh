@@ -290,27 +290,31 @@ class DSpace78Adapter(BaseRepositoryAdapter):
         item_id = str(item_obj.get("uuid") or item_obj.get("id"))
         bundles_url = (item_obj.get("_links", {}).get("bundles", {}) or {}).get("href") or f"{self.api_base}/core/items/{item_id}/bundles"
         files: List[DiscoveredFile] = []
-        try:
-            for bundle in self._paginate_embedded(bundles_url, "bundles", page_size=20):
-                bname = str(bundle.get("name") or "ORIGINAL")
-                if bname.strip().upper() in NON_DOCUMENT_BUNDLES:
-                    continue
-                bit_url = (bundle.get("_links", {}).get("bitstreams", {}) or {}).get("href") or f"{self.api_base}/core/bundles/{bundle.get('uuid')}/bitstreams"
-                for bs in self._paginate_embedded(bit_url, "bitstreams", page_size=50):
-                    bs_id = str(bs.get("uuid") or bs.get("id"))
-                    fname = bs.get("name") or f"{bs_id}.bin"
-                    content_href = (bs.get("_links", {}).get("content", {}) or {}).get("href") or f"{self.api_base}/core/bitstreams/{bs_id}/content"
-                    mime = bs.get("mimeType") or (bs.get("_embedded", {}).get("format", {}) or {}).get("mimetype")
-                    if is_non_document_asset(fname, bname, mime):
+        original_files: List[DiscoveredFile] = []
+        other_files: List[DiscoveredFile] = []
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                for bundle in self._paginate_embedded(bundles_url, "bundles", page_size=20):
+                    bname = str(bundle.get("name") or "ORIGINAL")
+                    if bname.strip().upper() in NON_DOCUMENT_BUNDLES:
                         continue
-                    fmt = infer_format_from_name_or_mime(fname, mime)
-                    supp = is_likely_supplementary(fname, bname, mime)
-                    checksum = None
-                    cs = bs.get("checkSum") or bs.get("checksum")
-                    if isinstance(cs, dict) and str(cs.get("checkSumAlgorithm", "")).upper().replace("-", "") == "SHA256":
-                        checksum = cs.get("value")
-                    files.append(
-                        DiscoveredFile(
+                    is_orig_bundle = bname.strip().upper() == "ORIGINAL"
+                    bit_url = (bundle.get("_links", {}).get("bitstreams", {}) or {}).get("href") or f"{self.api_base}/core/bundles/{bundle.get('uuid')}/bitstreams"
+                    for bs in self._paginate_embedded(bit_url, "bitstreams", page_size=50):
+                        bs_id = str(bs.get("uuid") or bs.get("id"))
+                        fname = bs.get("name") or f"{bs_id}.bin"
+                        content_href = (bs.get("_links", {}).get("content", {}) or {}).get("href") or f"{self.api_base}/core/bitstreams/{bs_id}/content"
+                        mime = bs.get("mimeType") or (bs.get("_embedded", {}).get("format", {}) or {}).get("mimetype")
+                        if is_non_document_asset(fname, bname, mime):
+                            continue
+                        fmt = infer_format_from_name_or_mime(fname, mime)
+                        supp = is_likely_supplementary(fname, bname, mime)
+                        checksum = None
+                        cs = bs.get("checkSum") or bs.get("checksum")
+                        if isinstance(cs, dict) and str(cs.get("checkSumAlgorithm", "")).upper().replace("-", "") == "SHA256":
+                            checksum = cs.get("value")
+                        df = DiscoveredFile(
                             external_id=bs_id,
                             original_filename=fname,
                             download_url=urljoin(self.detection.base_url, content_href),
@@ -320,9 +324,19 @@ class DSpace78Adapter(BaseRepositoryAdapter):
                             sha256_checksum=checksum,
                             is_supplementary=supp,
                         )
-                    )
-        except Exception as exc:
-            logger.warning("Failed fetching bundles for DSpace 7/8 item %s: %s", item_id, exc)
+                        if is_orig_bundle:
+                            original_files.append(df)
+                        else:
+                            other_files.append(df)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+        if last_exc is not None:
+            logger.warning("Failed fetching bundles for DSpace 7/8 item %s: %s", item_id, last_exc)
+        # Prioritize ORIGINAL bundle primary PDFs first (largest non-supplementary PDF first)
+        original_files.sort(key=lambda f: (f.is_supplementary, f.detected_format != "pdf", -(f.file_size_bytes or 0)))
+        files = original_files + other_files
         return files
 
     def _parse_item(
@@ -354,6 +368,8 @@ class DSpace78Adapter(BaseRepositoryAdapter):
         community_external_ids: Optional[List[str]] = None,
         collection_external_ids: Optional[List[str]] = None,
         since_iso: Optional[str] = None,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
         max_items: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> Iterable[DiscoveredSubmission]:
@@ -383,21 +399,35 @@ class DSpace78Adapter(BaseRepositoryAdapter):
         for comm_id, col_id in scopes:
             scope_id = col_id or comm_id
             page = 0
+            use_upstream_date_filter = (min_year is not None or max_year is not None)
             while True:
                 params: Dict[str, Any] = {"dsoType": "ITEM", "size": 100, "page": page}
                 if scope_id:
                     params["scope"] = scope_id
                 if since_iso:
                     params["query"] = f"lastModified:[{since_iso} TO *]"
+                if use_upstream_date_filter:
+                    lo = str(min_year) if min_year is not None else "*"
+                    hi = str(max_year) if max_year is not None else "*"
+                    # Push date range directly into DSpace 7/8 Discovery facet filter
+                    params["f.dateIssued"] = f"[{lo} TO {hi}],equals"
                 try:
                     data = self._get_json(search_url, params=params)
                 except Exception as exc:
+                    if use_upstream_date_filter and page == 0:
+                        logger.info("DSpace 7/8 upstream f.dateIssued unsupported (%s); retrying with client-side pre-download date filter.", exc)
+                        use_upstream_date_filter = False
+                        continue
                     logger.warning("DSpace 7/8 discover search failed (scope=%s): %s", scope_id, exc)
                     break
 
                 sr = (data.get("_embedded") or {}).get("searchResult") or {}
                 objects = (sr.get("_embedded") or {}).get("objects") or []
                 if not objects:
+                    if use_upstream_date_filter and page == 0:
+                        # Some DSpace 7 instances ignore or return 0 for bracket range syntax; try standard query fallback once
+                        use_upstream_date_filter = False
+                        continue
                     break
 
                 page_items: List[Dict[str, Any]] = []
@@ -407,6 +437,16 @@ class DSpace78Adapter(BaseRepositoryAdapter):
                     if not uid or uid in seen_items:
                         continue
                     seen_items.add(uid)
+                    # Pre-filter post-cutoff / out-of-range items BEFORE fetching bitstreams!
+                    if min_year is not None or max_year is not None:
+                        dc_prev = _dspace7_meta_map(idx_obj.get("metadata") or {})
+                        d_prev = extract_dublin_core_dates(dc_prev)
+                        p_d = d_prev.get("publication") or d_prev.get("accession") or d_prev.get("availability")
+                        if p_d and p_d.year is not None:
+                            if max_year is not None and p_d.year > max_year:
+                                continue
+                            if min_year is not None and p_d.year < min_year:
+                                continue
                     page_items.append(idx_obj)
                     if max_items and (yielded + len(page_items)) >= max_items:
                         break
@@ -1032,16 +1072,29 @@ class DSpace56Adapter(BaseRepositoryAdapter):
         community_external_ids: Optional[List[str]] = None,
         collection_external_ids: Optional[List[str]] = None,
         since_iso: Optional[str] = None,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
         max_items: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> Iterable[DiscoveredSubmission]:
         if not self.detection.api_base_url:
-            yield from self._iter_submissions_html(
+            for sub in self._iter_submissions_html(
                 community_external_ids=community_external_ids,
                 collection_external_ids=collection_external_ids,
-                max_items=max_items,
+                max_items=None,
                 on_progress=on_progress,
-            )
+            ):
+                p_d = sub.dates.get("publication") or sub.dates.get("accession") or sub.dates.get("availability")
+                if p_d and p_d.year is not None:
+                    if max_year is not None and p_d.year > max_year:
+                        continue
+                    if min_year is not None and p_d.year < min_year:
+                        continue
+                yield sub
+                if max_items:
+                    max_items -= 1
+                    if max_items <= 0:
+                        return
             return
 
         target_collections: List[tuple[Optional[str], str]] = []
@@ -1077,6 +1130,15 @@ class DSpace56Adapter(BaseRepositoryAdapter):
                     seen.add(uid)
                     if since_iso and item.get("lastModified") and str(item["lastModified"]) < since_iso:
                         continue
+                    if min_year is not None or max_year is not None:
+                        dc_prev = _dspace6_meta_map(item.get("metadata") or [])
+                        d_prev = extract_dublin_core_dates(dc_prev)
+                        p_d = d_prev.get("publication") or d_prev.get("accession") or d_prev.get("availability")
+                        if p_d and p_d.year is not None:
+                            if max_year is not None and p_d.year > max_year:
+                                continue
+                            if min_year is not None and p_d.year < min_year:
+                                continue
                     sub = self._parse_item(item, comm_id, col_id)
                     if on_progress:
                         on_progress(sub.title)

@@ -651,6 +651,27 @@ def execute_harvesting_job(
         )
 
         if not skip_discovery and not already_discovered and not selected_sub_ids:
+            # Derive upstream min_year / max_year from date_filter_cfg so adapters skip post-cutoff items BEFORE download!
+            upstream_min_year: Optional[int] = None
+            upstream_max_year: Optional[int] = None
+            if isinstance(date_filter_cfg, dict):
+                if date_filter_cfg.get("min_year") is not None:
+                    upstream_min_year = int(date_filter_cfg["min_year"])
+                elif date_filter_cfg.get("start_date"):
+                    p_sd = parse_academic_date(str(date_filter_cfg["start_date"]))
+                    upstream_min_year = p_sd.year
+                if date_filter_cfg.get("max_year") is not None:
+                    upstream_max_year = int(date_filter_cfg["max_year"])
+                elif date_filter_cfg.get("end_date"):
+                    p_ed = parse_academic_date(str(date_filter_cfg["end_date"]))
+                    upstream_max_year = p_ed.year
+                elif date_filter_cfg.get("before_date") or date_filter_cfg.get("cutoff_date"):
+                    p_bd = parse_academic_date(str(date_filter_cfg.get("before_date") or date_filter_cfg.get("cutoff_date")))
+                    if p_bd.year is not None:
+                        upstream_max_year = p_bd.year - 1 if (p_bd.month == 1 and p_bd.day == 1) else p_bd.year
+                elif date_filter_cfg.get("preset") == "pre_2021":
+                    upstream_max_year = 2020
+
             with SessionLocal() as db:
                 repo = db.get(Repository, repo_id)
                 incremental = job_type == "incremental_sync"
@@ -744,6 +765,8 @@ def execute_harvesting_job(
                                 force_refresh_hierarchy=(job_type == "full_rescan"),
                                 allow_private=allow_private,
                                 rate_limit_rps=rate_limit_rps,
+                                min_year=upstream_min_year,
+                                max_year=upstream_max_year,
                                 on_progress=_on_disc_progress,
                                 on_submission_persisted=_on_sub_persisted,
                                 should_stop=lambda: (
@@ -770,6 +793,8 @@ def execute_harvesting_job(
                         force_refresh_hierarchy=(job_type == "full_rescan"),
                         allow_private=allow_private,
                         rate_limit_rps=rate_limit_rps,
+                        min_year=upstream_min_year,
+                        max_year=upstream_max_year,
                         on_progress=_on_disc_progress,
                         should_stop=lambda: _check_job_control_state(job_id) in {"paused", "cancelled"},
                     )

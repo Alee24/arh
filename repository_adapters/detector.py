@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
 
+from backend.app.services.thesis_guardrails import resolve_canonical_institution
 from repository_adapters.base import PlatformDetectionResult, SafeHttpClient
 
 logger = logging.getLogger(__name__)
@@ -32,14 +33,8 @@ def _infer_scope_type(url: str) -> str:
 
 
 def _derive_institution_name(hostname: str, title: Optional[str] = None) -> str:
-    if title:
-        cleaned = re.sub(r"\s*[-|:]\s*(DSpace|Home|Repository|Digital Commons|EPrints).*$", "", title, flags=re.I).strip()
-        if 3 <= len(cleaned) <= 100:
-            return cleaned
-    parts = [p for p in hostname.lower().split(".") if p not in {"www", "repo", "repository", "ir", "dspace", "erepository", "digital", "lib", "library"}]
-    if parts:
-        return parts[0].replace("-", " ").title()
-    return hostname
+    base_url = f"https://{hostname}" if hostname and "://" not in hostname else hostname
+    return resolve_canonical_institution(base_url=base_url, fallback_name=title)
 
 
 def detect_repository_platform(

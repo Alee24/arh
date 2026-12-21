@@ -587,6 +587,8 @@ class BaseRepositoryAdapter(ABC):
         community_external_ids: Optional[List[str]] = None,
         collection_external_ids: Optional[List[str]] = None,
         since_iso: Optional[str] = None,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
         max_items: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> Iterable[DiscoveredSubmission]:

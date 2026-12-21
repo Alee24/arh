@@ -26,6 +26,8 @@ class FileValidationResult:
     file_size_bytes: int
     page_count: Optional[int] = None
     error_message: Optional[str] = None
+    has_text_layer: Optional[bool] = None
+    sample_text_chars: int = 0
 
 
 def compute_sha256(path: Path) -> str:
@@ -90,11 +92,17 @@ def validate_downloaded_file(
     detected_fmt = "unknown"
     mime = "application/octet-stream"
     page_count: Optional[int] = None
+    has_text_layer: Optional[bool] = None
+    sample_text_chars = 0
 
     # PDF magic bytes (%PDF-)
     if stripped_head.startswith(b"%PDF-"):
         detected_fmt = "pdf"
         mime = "application/pdf"
+        if size < 512:
+            return FileValidationResult(
+                False, "corrupted", "pdf", mime, sha256, size, 0, "PDF file is implausibly small (<512 bytes)."
+            )
         try:
             import pymupdf  # PyMuPDF
 
@@ -105,6 +113,11 @@ def validate_downloaded_file(
                         return FileValidationResult(
                             False, "corrupted", "pdf", mime, sha256, size, 0, "PDF has zero pages."
                         )
+                    # Fast text-layer detection across first 5 pages (flags image-only scans immediately!)
+                    probe_pages = min(page_count, 5)
+                    for p_idx in range(probe_pages):
+                        sample_text_chars += len((doc[p_idx].get_text("text") or "").strip())
+                    has_text_layer = sample_text_chars >= 80
         except ImportError:
             # Structural check fallback if PyMuPDF not installed in minimal test env
             with path.open("rb") as f:
@@ -194,4 +207,6 @@ def validate_downloaded_file(
         sha256_checksum=sha256,
         file_size_bytes=size,
         page_count=page_count,
+        has_text_layer=has_text_layer,
+        sample_text_chars=sample_text_chars,
     )

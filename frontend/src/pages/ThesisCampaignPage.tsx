@@ -1,0 +1,886 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FolderArchive,
+  Loader2,
+  Pause,
+  Play,
+  RefreshCw,
+  RotateCw,
+  ShieldCheck,
+  Target,
+  Wrench,
+  X,
+} from 'lucide-react';
+import { apiRequest, formatBytes } from '../lib/api';
+import { StatusBadge } from '../components/StatusBadge';
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+const DISCIPLINES = [
+  'Computing & Engineering',
+  'Natural & Health Sciences',
+  'Business & Economics',
+  'Humanities, Education & Social Sciences',
+];
+
+const DOC_TYPES = [
+  'Undergraduate Project',
+  "Master's Thesis",
+  'Doctoral Dissertation',
+];
+
+export const ThesisCampaignPage: React.FC = () => {
+  const [presets, setPresets] = useState<any[]>([]);
+  const [campaigns, setCampaigns] = useState<any[]>([]);
+  const [selectedCampaign, setSelectedCampaign] = useState<any | null>(null);
+  const [healthMap, setHealthMap] = useState<Record<string, any>>({});
+  const [checkingHealth, setCheckingHealth] = useState<string | null>(null);
+  const [repairing, setRepairing] = useState(false);
+
+  // Campaign creation form state
+  const [name, setName] = useState('Kenya Pre-2021 MSc Thesis Corpus');
+  const [description, setDescription] = useState('Stratified pre-2021 Kenyan academic writing corpus (2014–2020) for false-positive AI detection research.');
+  const [minYear, setMinYear] = useState(2014);
+  const [maxYear, setMaxYear] = useState(2020);
+  const [targetTotal, setTargetTotal] = useState(200);
+  const [maxInstShare, setMaxInstShare] = useState(0.4);
+  const [minBodyWords, setMinBodyWords] = useState(500);
+  const [minQuality, setMinQuality] = useState(0.75);
+  const [politeDelay, setPoliteDelay] = useState(1.5);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([
+    'uon', 'ku', 'jkuat', 'strathmore', 'egerton', 'moi', 'maseno', 'rongo',
+  ]);
+  const [urlOverrides, setUrlOverrides] = useState<Record<string, string>>({});
+  const [discQuotas, setDiscQuotas] = useState<Record<string, number>>({
+    'Computing & Engineering': 50,
+    'Natural & Health Sciences': 50,
+    'Business & Economics': 50,
+    'Humanities, Education & Social Sciences': 50,
+  });
+  const [typeQuotas, setTypeQuotas] = useState<Record<string, number>>({
+    'Undergraduate Project': 40,
+    "Master's Thesis": 110,
+    'Doctoral Dissertation': 50,
+  });
+  const [creating, setCreating] = useState(false);
+
+  // Selected campaign inspection tabs
+  const [activeTab, setActiveTab] = useState<'quotas' | 'funnel' | 'review'>('quotas');
+  const [reviewKind, setReviewKind] = useState<'all' | 'date_conflict' | 'unassigned_discipline' | 'included'>('all');
+  const [reviewItems, setReviewItems] = useState<any[]>([]);
+  const [loadingReview, setLoadingReview] = useState(false);
+
+  // Bundle export options
+  const [uploadWordCap, setUploadWordCap] = useState(6000);
+  const [uploadBatchSize, setUploadBatchSize] = useState(25);
+  const [exportingBundleId, setExportingBundleId] = useState<number | null>(null);
+  const [retryingId, setRetryingId] = useState<number | null>(null);
+
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadAll = async (selectFirst = false) => {
+    try {
+      const [presetRes, campList] = await Promise.all([
+        apiRequest<any>('/api/campaigns/presets'),
+        apiRequest<any[]>('/api/campaigns'),
+      ]);
+      setPresets(presetRes.kenyan_repositories || []);
+      setCampaigns(campList || []);
+      if (selectedCampaign) {
+        const refreshed = (campList || []).find((c) => c.id === selectedCampaign.id) || null;
+        setSelectedCampaign(refreshed);
+      } else if (selectFirst && campList && campList.length > 0) {
+        setSelectedCampaign(campList[0]);
+      }
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  useEffect(() => {
+    loadAll(true);
+  }, []);
+
+  const loadReviewQueue = async (campId: number, kind = reviewKind) => {
+    setLoadingReview(true);
+    try {
+      const res = await apiRequest<any>(`/api/campaigns/${campId}/review-queue?kind=${kind}&limit=100`);
+      setReviewItems(res.items || []);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setLoadingReview(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedCampaign && activeTab === 'review') {
+      loadReviewQueue(selectedCampaign.id, reviewKind);
+    }
+  }, [selectedCampaign?.id, activeTab, reviewKind]);
+
+  const applyTargetPreset = (n: number) => {
+    setTargetTotal(n);
+    const perDisc = Math.floor(n / 4);
+    setDiscQuotas({
+      'Computing & Engineering': perDisc,
+      'Natural & Health Sciences': perDisc,
+      'Business & Economics': perDisc,
+      'Humanities, Education & Social Sciences': n - perDisc * 3,
+    });
+    const m = Math.round(n * 0.55);
+    const p = Math.round(n * 0.25);
+    setTypeQuotas({
+      'Undergraduate Project': Math.max(0, n - m - p),
+      "Master's Thesis": m,
+      'Doctoral Dissertation': p,
+    });
+  };
+
+  const runHealthCheck = async (keys?: string[]) => {
+    setError(null);
+    const tag = keys && keys.length === 1 ? keys[0] : 'ALL';
+    setCheckingHealth(tag);
+    try {
+      const body: any = {};
+      if (keys && keys.length > 0) {
+        body.urls = keys.map((k) => {
+          const p = presets.find((x) => x.key === k);
+          return (urlOverrides[k] || p?.url || '').trim();
+        }).filter(Boolean);
+      }
+      const res = await apiRequest<any>('/api/campaigns/health-check', {
+        method: 'POST',
+        body: JSON.stringify(keys && keys.length > 0 ? { keys } : {}),
+      });
+      const nextMap = { ...healthMap };
+      for (const r of res.results || []) {
+        if (r.key) nextMap[r.key] = r;
+      }
+      setHealthMap(nextMap);
+      setStatusBanner(`Connection health check completed for ${res.checked} Kenyan repository endpoint(s).`);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setCheckingHealth(null);
+    }
+  };
+
+  const handleRepairCanonical = async () => {
+    setError(null);
+    setRepairing(true);
+    try {
+      const res = await apiRequest<any>('/api/campaigns/repair-canonical', { method: 'POST' });
+      setStatusBanner(
+        `Canonical repair complete: ${res.repositories_updated} repositories & ${res.institutions_updated} institutions normalized, ${res.submissions_flagged_non_academic} administrative URLs flagged (zero records deleted).`
+      );
+      await loadAll(false);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setRepairing(false);
+    }
+  };
+
+  const handleCreateCampaign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setCreating(true);
+    try {
+      const created = await apiRequest<any>('/api/campaigns', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          description: description.trim() || null,
+          min_year: minYear,
+          max_year: maxYear,
+          target_total_docs: targetTotal,
+          max_institution_share: maxInstShare,
+          language: 'en',
+          min_body_words: minBodyWords,
+          min_extraction_quality: minQuality,
+          preset_keys: selectedKeys,
+          url_overrides: urlOverrides,
+          discipline_quotas: discQuotas,
+          doc_type_quotas: typeQuotas,
+          auto_start: true,
+          polite_delay_seconds: politeDelay,
+        }),
+      });
+      setStatusBanner(`Thesis Harvest Campaign "${created.name}" launched across ${selectedKeys.length} Kenyan repositories.`);
+      await loadAll(false);
+      setSelectedCampaign(created);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleExportThesisBundle = async (camp: any) => {
+    setError(null);
+    setExportingBundleId(camp.id);
+    try {
+      const res = await apiRequest<any>(`/api/campaigns/${camp.id}/export-thesis-bundle`, {
+        method: 'POST',
+        body: JSON.stringify({
+          upload_word_cap: uploadWordCap,
+          upload_batch_size: uploadBatchSize,
+        }),
+      });
+      const a = document.createElement('a');
+      a.href = `${API_BASE}${res.download_url}`;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setStatusBanner(
+        `Exported & streaming MSc Thesis Bundle (${res.total_included} INCLUDED / ${res.total_discovered} total, ${formatBytes(res.bundle_zip_size_bytes)}).`
+      );
+      await loadAll(false);
+    } catch (err: any) {
+      setError(`Thesis bundle export failed: ${err.message}`);
+    } finally {
+      setExportingBundleId(null);
+    }
+  };
+
+  const handleRetryFailed = async (camp: any) => {
+    setError(null);
+    setRetryingId(camp.id);
+    try {
+      const res = await apiRequest<any>(`/api/campaigns/${camp.id}/retry-failed?limit=100`, { method: 'POST' });
+      setStatusBanner(
+        `Retry queue finished: retried=${res.retried}, recovered=${res.recovered_downloads}, newly admitted=${res.newly_admitted}, still failed=${res.still_failed}.`
+      );
+      await loadAll(false);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
+  const handleAdjudicate = async (subId: number, updates: Record<string, any>) => {
+    try {
+      await apiRequest(`/api/campaigns/adjudicate/${subId}`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      });
+      setStatusBanner(`Updated submission #${subId} provenance/covariates.`);
+      if (selectedCampaign) loadReviewQueue(selectedCampaign.id, reviewKind);
+    } catch (err: any) {
+      setError(err.message);
+    }
+  };
+
+  const toggleKey = (key: string) => {
+    setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            MSc Thesis Harvest Campaigns (Kenya Pre-2021 Corpus)
+          </h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Configure stratified Discipline &times; Degree Level quotas across 8 Kenyan open-access repositories, enforce dual-date provenance &amp; DPA 2019 PII scrubbing, and export Turnitin/DrillBit + Pipeline-ready bundles.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" disabled={repairing} onClick={handleRepairCanonical} className="btn-secondary text-xs">
+            {repairing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Wrench className="h-3.5 w-3.5" />}
+            Repair Canonical Institutions
+          </button>
+          <button
+            type="button"
+            disabled={checkingHealth === 'ALL'}
+            onClick={() => runHealthCheck()}
+            className="btn-secondary text-xs"
+          >
+            {checkingHealth === 'ALL' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Activity className="h-3.5 w-3.5" />}
+            Health-Check All 8 Kenyan Repos
+          </button>
+          <button type="button" onClick={() => loadAll(false)} className="btn-secondary text-xs">
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {statusBanner && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/60 dark:text-emerald-200">
+          <span>{statusBanner}</span>
+          <button type="button" onClick={() => setStatusBanner(null)}><X className="h-4 w-4" /></button>
+        </div>
+      )}
+      {error && (
+        <div className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700 dark:border-red-900 dark:bg-red-950/60 dark:text-red-300">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError(null)}><X className="h-4 w-4" /></button>
+        </div>
+      )}
+
+      {/* Pre-Configured Kenyan Open-Access Repositories & Campaign Builder */}
+      <form onSubmit={handleCreateCampaign} className="card p-6 space-y-6">
+        <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Target className="h-4 w-4 text-brand-600" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Configure Targeted MSc Thesis Harvest Campaign
+            </h2>
+          </div>
+          <div className="flex items-center gap-1.5 text-xs">
+            <span className="text-slate-500">Target Preset:</span>
+            {[200, 400, 600].map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => applyTargetPreset(n)}
+                className={`rounded px-2.5 py-1 font-mono font-semibold ${
+                  targetTotal === n
+                    ? 'bg-brand-600 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {n} docs
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Core Parameters */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-6">
+          <div className="lg:col-span-2">
+            <label className="mb-1 block text-xs font-medium">Campaign Name</label>
+            <input type="text" required value={name} onChange={(e) => setName(e.target.value)} className="input-field text-xs" />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium">Min Year</label>
+            <input type="number" min={1960} max={2020} value={minYear} onChange={(e) => setMinYear(Number(e.target.value))} className="input-field font-mono text-xs" />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium">Max Year (Strict Pre-AI)</label>
+            <input type="number" min={1960} max={2020} value={maxYear} onChange={(e) => setMaxYear(Number(e.target.value))} className="input-field font-mono text-xs" />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium">Min Body Words</label>
+            <input type="number" min={300} max={5000} value={minBodyWords} onChange={(e) => setMinBodyWords(Number(e.target.value))} className="input-field font-mono text-xs" />
+          </div>
+          <div>
+            <label className="mb-1 block text-xs font-medium">Min Quality / Max Inst Share</label>
+            <div className="grid grid-cols-2 gap-1.5">
+              <input type="number" step="0.05" min={0.3} max={0.99} value={minQuality} onChange={(e) => setMinQuality(Number(e.target.value))} className="input-field font-mono text-xs" title="Minimum extraction quality (default 0.75)" />
+              <input type="number" step="0.05" min={0.1} max={1.0} value={maxInstShare} onChange={(e) => setMaxInstShare(Number(e.target.value))} className="input-field font-mono text-xs" title="Max share from any single university (default 0.40)" />
+            </div>
+          </div>
+        </div>
+
+        {/* 8 Kenyan Repositories Table */}
+        <div>
+          <div className="mb-2 flex items-center justify-between">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Pre-Configured Kenyan Open-Access University Repositories ({selectedKeys.length}/8 Selected)
+            </h3>
+            <span className="text-[11px] text-slate-500">
+              Scholarly DSpace/OAI-PMH endpoints only — corporate administrative URLs blocked automatically
+            </span>
+          </div>
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+            <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+              <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500 dark:bg-slate-950">
+                <tr>
+                  <th className="w-10 px-3 py-2">Use</th>
+                  <th className="px-3 py-2">Canonical University</th>
+                  <th className="px-3 py-2">Repository Endpoint (Editable)</th>
+                  <th className="px-3 py-2">Adapter / OAI-PMH</th>
+                  <th className="px-3 py-2">Health</th>
+                  <th className="px-3 py-2 text-right">Check</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {presets.map((p) => {
+                  const hc = healthMap[p.key];
+                  return (
+                    <tr key={p.key} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
+                      <td className="px-3 py-2">
+                        <input
+                          type="checkbox"
+                          checked={selectedKeys.includes(p.key)}
+                          onChange={() => toggleKey(p.key)}
+                          className="rounded border-slate-300 text-brand-600"
+                        />
+                      </td>
+                      <td className="px-3 py-2 font-medium text-slate-900 dark:text-white">
+                        {p.institution_canonical}
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-400">({p.short_name})</span>
+                      </td>
+                      <td className="px-3 py-2">
+                        <input
+                          type="text"
+                          value={urlOverrides[p.key] ?? p.url}
+                          onChange={(e) => setUrlOverrides({ ...urlOverrides, [p.key]: e.target.value })}
+                          className="input-field py-1 font-mono text-[11px]"
+                        />
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-500">
+                        {hc?.platform_type || p.platform_detected || p.platform_hint}
+                        {hc?.oai_pmh_ok ? ' + OAI-PMH' : ''}
+                      </td>
+                      <td className="px-3 py-2 text-[11px]">
+                        {hc ? (
+                          hc.reachable ? (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" />
+                              OK ({hc.latency_ms}ms)
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded bg-red-50 px-2 py-0.5 font-semibold text-red-700 dark:bg-red-950/60 dark:text-red-300">
+                              <AlertTriangle className="h-3 w-3" />
+                              Unreachable
+                            </span>
+                          )
+                        ) : (
+                          <span className="text-slate-400">Not checked</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right">
+                        <button
+                          type="button"
+                          disabled={checkingHealth === p.key}
+                          onClick={() => runHealthCheck([p.key])}
+                          className="btn-secondary px-2 py-1 text-[11px]"
+                        >
+                          {checkingHealth === p.key ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Test'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Stratified Quota Matrix (4 Disciplines & 3 Degree Levels) */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800 space-y-2.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              4 Academic Discipline Quotas (Auto-Stop When Full)
+            </h3>
+            {DISCIPLINES.map((d) => (
+              <div key={d} className="flex items-center justify-between gap-3 text-xs">
+                <span className="text-slate-700 dark:text-slate-300">{d}</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={discQuotas[d] ?? 0}
+                  onChange={(e) => setDiscQuotas({ ...discQuotas, [d]: Number(e.target.value) })}
+                  className="input-field w-24 py-1 text-right font-mono text-xs"
+                />
+              </div>
+            ))}
+          </div>
+          <div className="rounded-lg border border-slate-200 p-4 dark:border-slate-800 space-y-2.5">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              3 Document Level Quotas &amp; Polite Delay
+            </h3>
+            {DOC_TYPES.map((dt) => (
+              <div key={dt} className="flex items-center justify-between gap-3 text-xs">
+                <span className="text-slate-700 dark:text-slate-300">{dt}</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={typeQuotas[dt] ?? 0}
+                  onChange={(e) => setTypeQuotas({ ...typeQuotas, [dt]: Number(e.target.value) })}
+                  className="input-field w-24 py-1 text-right font-mono text-xs"
+                />
+              </div>
+            ))}
+            <div className="flex items-center justify-between gap-3 border-t border-slate-100 pt-2 text-xs dark:border-slate-800">
+              <span className="text-slate-500">Polite Delay Between Requests (1.5–3.0s)</span>
+              <input
+                type="number"
+                step="0.5"
+                min={0.5}
+                max={10}
+                value={politeDelay}
+                onChange={(e) => setPoliteDelay(Number(e.target.value))}
+                className="input-field w-24 py-1 text-right font-mono text-xs"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <button type="submit" disabled={creating || selectedKeys.length === 0} className="btn-primary">
+            {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+            {creating ? 'Launching Stratified Campaign...' : `Launch Campaign (${targetTotal} Target Docs, ${minYear}–${maxYear})`}
+          </button>
+        </div>
+      </form>
+
+      {/* Active & Past Campaigns Table */}
+      <div className="card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+            Thesis Harvest Campaigns ({campaigns.length})
+          </h2>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-slate-500">
+              <span>Upload Word Cap:</span>
+              <select value={uploadWordCap} onChange={(e) => setUploadWordCap(Number(e.target.value))} className="input-field py-0.5 text-xs">
+                <option value={6000}>6,000 words (sentence trim)</option>
+                <option value={3000}>3,000 words (sentence trim)</option>
+                <option value={0}>Full View A Text</option>
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-500">
+              <span>Batch Size:</span>
+              <select value={uploadBatchSize} onChange={(e) => setUploadBatchSize(Number(e.target.value))} className="input-field py-0.5 text-xs">
+                <option value={25}>25 files/ZIP</option>
+                <option value={50}>50 files/ZIP</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+            <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500 dark:bg-slate-950">
+              <tr>
+                <th className="px-5 py-3">Campaign</th>
+                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Date Cohort</th>
+                <th className="px-4 py-3">Admitted / Target</th>
+                <th className="px-4 py-3 text-right">Actions &amp; MSc Thesis Bundle</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              {campaigns.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-5 py-8 text-center text-slate-400">
+                    No thesis campaigns launched yet. Configure your quotas above and launch a targeted pre-2021 harvest.
+                  </td>
+                </tr>
+              ) : (
+                campaigns.map((c) => {
+                  const snap = c.progress_snapshot || {};
+                  const admitted = snap.admitted_total ?? c.screening_funnel?.funnel_counts?.final_admitted_n ?? 0;
+                  return (
+                    <tr
+                      key={c.id}
+                      onClick={() => setSelectedCampaign(c)}
+                      className={`cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40 ${
+                        selectedCampaign?.id === c.id ? 'bg-brand-50/50 dark:bg-brand-950/30' : ''
+                      }`}
+                    >
+                      <td className="px-5 py-3">
+                        <div className="font-semibold text-slate-900 dark:text-white">{c.name}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {c.repository_ids?.length || 0} repos · min {c.min_body_words}w · qual &ge; {c.min_extraction_quality}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3"><StatusBadge status={c.status} /></td>
+                      <td className="px-4 py-3 font-mono">{c.min_year}–{c.max_year} ({c.language.toUpperCase()})</td>
+                      <td className="px-4 py-3 font-mono">
+                        <span className="font-bold text-brand-700 dark:text-brand-300">{admitted}</span> / {c.target_total_docs}
+                      </td>
+                      <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            disabled={exportingBundleId === c.id}
+                            onClick={() => handleExportThesisBundle(c)}
+                            className="btn-primary px-2.5 py-1 text-[11px]"
+                            title="Export Turnitin/DrillBit DOCX + View A + corpus_metadata.csv + screening_funnel.json + commercial template ZIP"
+                          >
+                            {exportingBundleId === c.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderArchive className="h-3.5 w-3.5" />}
+                            MSc Thesis Bundle ZIP
+                          </button>
+                          <button
+                            type="button"
+                            disabled={retryingId === c.id}
+                            onClick={() => handleRetryFailed(c)}
+                            className="btn-secondary px-2 py-1 text-[11px]"
+                            title="Retry failed/missing PDF downloads without re-scraping metadata"
+                          >
+                            <RotateCw className={`h-3.5 w-3.5 ${retryingId === c.id ? 'animate-spin' : ''}`} />
+                            Retry Failed
+                          </button>
+                          {c.status === 'running' ? (
+                            <button
+                              type="button"
+                              onClick={() => apiRequest(`/api/campaigns/${c.id}/pause`, { method: 'POST' }).then(() => loadAll(false))}
+                              className="btn-secondary px-2 py-1 text-[11px]"
+                            >
+                              <Pause className="h-3.5 w-3.5" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => apiRequest(`/api/campaigns/${c.id}/start`, { method: 'POST' }).then(() => loadAll(false))}
+                              className="btn-secondary px-2 py-1 text-[11px]"
+                            >
+                              <Play className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Selected Campaign Details: Live Quotas, Screening Funnel & Adjudication Review Queue */}
+      {selectedCampaign && (
+        <div className="card overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-brand-600" />
+              <h3 className="text-sm font-semibold">{selectedCampaign.name}</h3>
+              <StatusBadge status={selectedCampaign.status} />
+            </div>
+            <div className="flex gap-1.5 text-xs">
+              {[
+                ['quotas', 'Stratified Quotas'],
+                ['funnel', 'Table 4.1 Screening Funnel'],
+                ['review', 'Date Conflicts & Discipline Override'],
+              ].map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setActiveTab(key as any)}
+                  className={`rounded-md px-3 py-1.5 font-medium ${
+                    activeTab === key
+                      ? 'bg-brand-600 text-white'
+                      : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {activeTab === 'quotas' && (
+            <div className="grid grid-cols-1 gap-6 p-5 lg:grid-cols-2">
+              <div className="space-y-3">
+                <h4 className="text-xs font-semibold uppercase text-slate-500">Discipline Strata Progress</h4>
+                {DISCIPLINES.map((d) => {
+                  const q = (selectedCampaign.quotas || []).find((x: any) => x.dimension === 'discipline' && x.bucket_key === d);
+                  const cur = q?.current_count ?? selectedCampaign.progress_snapshot?.admitted_by_discipline?.[d] ?? 0;
+                  const tgt = q?.target_count ?? selectedCampaign.discipline_quotas?.[d] ?? 0;
+                  const pct = tgt > 0 ? Math.min(100, Math.round((cur / tgt) * 100)) : 0;
+                  return (
+                    <div key={d} className="space-y-1 text-xs">
+                      <div className="flex justify-between">
+                        <span className="font-medium">{d}</span>
+                        <span className="font-mono">{cur} / {tgt} ({pct}%)</span>
+                      </div>
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        <div className="h-full bg-brand-600" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="space-y-3">
+                <h4 className="text-xs font-semibold uppercase text-slate-500">Document Level &amp; Institution Cap Progress</h4>
+                {DOC_TYPES.map((dt) => {
+                  const q = (selectedCampaign.quotas || []).find((x: any) => x.dimension === 'doc_type' && x.bucket_key === dt);
+                  const cur = q?.current_count ?? selectedCampaign.progress_snapshot?.admitted_by_doc_type?.[dt] ?? 0;
+                  const tgt = q?.target_count ?? selectedCampaign.doc_type_quotas?.[dt] ?? 0;
+                  const pct = tgt > 0 ? Math.min(100, Math.round((cur / tgt) * 100)) : 0;
+                  return (
+                    <div key={dt} className="space-y-1 text-xs">
+                      <div className="flex justify-between">
+                        <span className="font-medium">{dt}</span>
+                        <span className="font-mono">{cur} / {tgt} ({pct}%)</span>
+                      </div>
+                      <div className="h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                        <div className="h-full bg-emerald-600" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {activeTab === 'funnel' && (
+            <div className="p-5 space-y-4">
+              {selectedCampaign.screening_funnel?.funnel_stages ? (
+                <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                  <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+                    <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500 dark:bg-slate-950">
+                      <tr>
+                        <th className="px-4 py-2.5">Chapter 4 Table 4.1 Screening Stage</th>
+                        <th className="px-4 py-2.5 text-right">Count</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {selectedCampaign.screening_funnel.funnel_stages.map((st: any) => (
+                        <tr
+                          key={st.stage_key}
+                          className={st.stage_key === 'final_admitted_n' ? 'bg-emerald-50/70 font-bold dark:bg-emerald-950/30' : ''}
+                        >
+                          <td className="px-4 py-2">{st.stage_label}</td>
+                          <td className="px-4 py-2 text-right font-mono">{st.count}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="text-xs text-slate-400">
+                  Click &quot;MSc Thesis Bundle ZIP&quot; on this campaign to compute and export the full Table 4.1 screening funnel.
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'review' && (
+            <div className="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex gap-1.5">
+                  {[
+                    ['all', 'Needs Adjudication'],
+                    ['date_conflict', 'Date Conflicts (>2 yr)'],
+                    ['unassigned_discipline', 'Unassigned Discipline'],
+                    ['included', 'Included Corpus'],
+                  ].map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setReviewKind(k as any)}
+                      className={`rounded px-2.5 py-1 font-medium ${
+                        reviewKind === k
+                          ? 'bg-brand-600 text-white'
+                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono text-slate-500">{reviewItems.length} item(s)</span>
+              </div>
+
+              {loadingReview ? (
+                <div className="flex items-center justify-center gap-2 py-8 text-xs text-slate-500">
+                  <Loader2 className="h-4 w-4 animate-spin" /> Loading review queue...
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                  <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+                    <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500 dark:bg-slate-950">
+                      <tr>
+                        <th className="px-3 py-2">Document &amp; Institution</th>
+                        <th className="px-3 py-2">Dates (Repo / PDF / Verified)</th>
+                        <th className="px-3 py-2">Discipline Override</th>
+                        <th className="px-3 py-2">Degree Level</th>
+                        <th className="px-3 py-2 text-right">Adjudicate</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                      {reviewItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
+                            No items in this review queue.
+                          </td>
+                        </tr>
+                      ) : (
+                        reviewItems.map((it) => (
+                          <tr key={it.submission_id}>
+                            <td className="max-w-xs px-3 py-2">
+                              <div className="line-clamp-2 font-medium text-slate-900 dark:text-white">{it.title}</div>
+                              <div className="text-[10px] text-slate-500">
+                                {it.institution} · {it.author_pseudonym_id || '—'} · {it.word_count ?? '—'}w
+                                {it.submission_url && (
+                                  <a href={it.submission_url} target="_blank" rel="noreferrer" className="ml-1.5 inline-flex text-brand-600 hover:underline">
+                                    <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 font-mono text-[11px]">
+                              <div>Repo: {it.repo_year ?? '—'} · PDF: {it.internal_pdf_year ?? '—'}</div>
+                              <div className="text-[10px] text-slate-500">
+                                Verified: <b>{it.year_verified ?? '—'}</b> ({it.provenance_status || 'PENDING'})
+                              </div>
+                            </td>
+                            <td className="px-3 py-2">
+                              <select
+                                value={it.discipline_stratum || 'Unassigned'}
+                                onChange={(e) => handleAdjudicate(it.submission_id, { discipline_stratum: e.target.value })}
+                                className="input-field py-1 text-[11px]"
+                              >
+                                <option value="Unassigned">Unassigned</option>
+                                {DISCIPLINES.map((d) => <option key={d} value={d}>{d}</option>)}
+                              </select>
+                            </td>
+                            <td className="px-3 py-2">
+                              <select
+                                value={it.doc_type_normalized || "Master's Thesis"}
+                                onChange={(e) => handleAdjudicate(it.submission_id, { doc_type_normalized: e.target.value })}
+                                className="input-field py-1 text-[11px]"
+                              >
+                                {DOC_TYPES.map((dt) => <option key={dt} value={dt}>{dt}</option>)}
+                              </select>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right">
+                              <div className="inline-flex gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleAdjudicate(it.submission_id, {
+                                      provenance_status: 'VERIFIED_PRE_CUTOFF',
+                                      year_verified: it.repo_year || it.internal_pdf_year || 2019,
+                                      eligibility_status: 'INCLUDED',
+                                    })
+                                  }
+                                  className="btn-secondary px-2 py-1 text-[10px] text-emerald-700"
+                                >
+                                  Admit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleAdjudicate(it.submission_id, {
+                                      eligibility_status: 'EXCLUDED',
+                                      exclusion_reason: 'MANUAL_EXCLUSION',
+                                    })
+                                  }
+                                  className="btn-secondary px-2 py-1 text-[10px] text-red-600"
+                                >
+                                  Exclude
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

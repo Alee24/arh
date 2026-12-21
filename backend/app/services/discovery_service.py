@@ -19,6 +19,14 @@ from backend.app.models.models import (
     SubmissionAuthor,
 )
 from backend.app.services.date_service import ParsedDate, evaluate_date_filter
+from backend.app.services.thesis_guardrails import (
+    classify_academic_scholarly_submission,
+    classify_discipline_stratum,
+    classify_doc_type,
+    get_or_create_author_pseudonym,
+    is_blocked_non_academic_url,
+    resolve_canonical_institution,
+)
 from repository_adapters.base import (
     DiscoveredSubmission,
     HierarchyDiscoveryResult,
@@ -80,12 +88,19 @@ def probe_and_preview_repository(
 
 
 def get_or_create_institution(db: Session, name: str, website_url: Optional[str] = None) -> Institution:
-    cleaned = name.strip() or "Unknown Institution"
-    inst = db.query(Institution).filter(Institution.name == cleaned).first()
+    canonical = resolve_canonical_institution(base_url=website_url, fallback_name=name)
+    cleaned = canonical or name.strip() or "Unknown Institution"
+    inst = (
+        db.query(Institution)
+        .filter((Institution.canonical_name == cleaned) | (Institution.name == cleaned))
+        .first()
+    )
     if not inst:
-        inst = Institution(name=cleaned, website_url=website_url)
+        inst = Institution(name=cleaned, canonical_name=cleaned, website_url=website_url)
         db.add(inst)
         db.flush()
+    elif not inst.canonical_name:
+        inst.canonical_name = cleaned
     return inst
 
 
@@ -227,6 +242,35 @@ def upsert_submission(
     }
 
     ml_compat = classify_ml_license(dsub.license_name, dsub.license_url, dsub.rights_statement)
+    is_scholarly, non_acad_reason = classify_academic_scholarly_submission(
+        url=dsub.submission_url,
+        title=dsub.title,
+        dc_meta=dsub.raw_metadata if isinstance(dsub.raw_metadata, dict) else None,
+        platform_type=repo.platform_type,
+        handle=dsub.handle,
+    )
+    disc_stratum, disc_conf = classify_discipline_stratum(
+        community_name=comm.name if comm else None,
+        collection_name=coll.name if coll else None,
+        department=dsub.department,
+        subjects=dsub.keywords,
+        title=dsub.title,
+        abstract=dsub.abstract,
+    )
+    doc_type_norm = classify_doc_type(
+        dc_type=dsub.document_type,
+        collection_name=coll.name if coll else None,
+        community_name=comm.name if comm else None,
+        title=dsub.title,
+    )
+    # Earliest valid repository year (preferring publication/issued date)
+    repo_yr: Optional[int] = None
+    for role_key in ("publication", "submission", "accession", "availability"):
+        pd = dsub.dates.get(role_key)
+        if pd and pd.year is not None:
+            repo_yr = pd.year
+            break
+    primary_author_raw = dsub.authors[0] if dsub.authors else None
     changed = True
 
     if not existing:
@@ -242,7 +286,15 @@ def upsert_submission(
             abstract=dsub.abstract,
             keywords=dsub.keywords,
             department=_trunc(dsub.department, 512),
+            academic_discipline=_trunc(disc_stratum if disc_stratum != "Unassigned" else None, 255),
+            discipline_stratum=_trunc(disc_stratum, 128),
+            discipline_confidence=disc_conf,
             document_type=_trunc(dsub.document_type, 128),
+            doc_type_normalized=_trunc(doc_type_norm, 64),
+            repo_year=repo_yr,
+            is_academic_scholarly=is_scholarly,
+            non_academic_reason=_trunc(non_acad_reason, 255),
+            harvest_timestamp_utc=now,
             language=_trunc(dsub.language, 64),
             submission_url=_trunc(dsub.submission_url, 1024) or "",
             license_name=_trunc(dsub.license_name, 255),
@@ -258,6 +310,7 @@ def upsert_submission(
         )
         db.add(sub)
         db.flush()
+        sub.author_pseudonym_id = get_or_create_author_pseudonym(db, primary_author_raw, doc_id_fallback=f"SUB{sub.id}")
     else:
         sub = existing
         changed = sub.metadata_checksum != checksum
@@ -398,6 +451,8 @@ def discover_repository_full(
     force_refresh_hierarchy: bool = False,
     allow_private: Optional[bool] = None,
     rate_limit_rps: Optional[float] = None,
+    min_year: Optional[int] = None,
+    max_year: Optional[int] = None,
     on_progress: Optional[Callable[[str, int], None]] = None,
     on_submission_persisted: Optional[Callable[[AcademicSubmission], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
@@ -452,12 +507,23 @@ def discover_repository_full(
                 on_submission_persisted(sub_obj)
 
         if not direct_subs:
-            for dsub in adapter.iter_submissions(
-                community_external_ids=comm_ext_ids,
-                collection_external_ids=coll_ext_ids,
-                since_iso=since_iso,
-                max_items=max_items,
-            ):
+            iter_kwargs: Dict[str, Any] = {
+                "community_external_ids": comm_ext_ids,
+                "collection_external_ids": coll_ext_ids,
+                "since_iso": since_iso,
+                "max_items": max_items,
+            }
+            if min_year is not None:
+                iter_kwargs["min_year"] = min_year
+            if max_year is not None:
+                iter_kwargs["max_year"] = max_year
+            try:
+                sub_iter = adapter.iter_submissions(**iter_kwargs)
+            except TypeError:
+                iter_kwargs.pop("min_year", None)
+                iter_kwargs.pop("max_year", None)
+                sub_iter = adapter.iter_submissions(**iter_kwargs)
+            for dsub in sub_iter:
                 if should_stop and should_stop():
                     break
                 try:

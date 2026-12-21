@@ -11,6 +11,10 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from backend.app.services.date_service import parse_academic_date
+from backend.app.services.thesis_guardrails import (
+    classify_academic_scholarly_submission,
+    is_blocked_non_academic_url,
+)
 from repository_adapters.base import (
     BaseRepositoryAdapter,
     DiscoveredCollection,
@@ -35,6 +39,11 @@ def parse_structured_html_submission(
     collection_external_id: Optional[str] = None,
 ) -> Optional[DiscoveredSubmission]:
     """Extract scholarly metadata & document links from citation_*, DC.*, JSON-LD, and links."""
+    # Block administrative corporate URLs (tenders, service forms, KUCCPS downloads, fee structures, vacancies, brochures, etc.)
+    blocked_page, _reason = is_blocked_non_academic_url(url)
+    if blocked_page:
+        return None
+
     soup = BeautifulSoup(html, "lxml")
 
     # Meta tags
@@ -97,6 +106,9 @@ def parse_structured_html_submission(
             fname = abs_u.split("?")[0].rstrip("/").split("/")[-1] or "document.pdf"
             if is_non_document_asset(fname):
                 continue
+            blocked_file, _bf_reason = is_blocked_non_academic_url(abs_u, filename=fname, title=a.get_text(" ", strip=True))
+            if blocked_file:
+                continue
             fmt = infer_format_from_name_or_mime(fname)
             files.append(
                 DiscoveredFile(
@@ -123,6 +135,16 @@ def parse_structured_html_submission(
         or (soup.title.string.strip() if soup.title and soup.title.string else None)
         or url
     )
+
+    is_scholarly, _sch_reason = classify_academic_scholarly_submission(
+        url=url,
+        title=title,
+        dc_meta=meta_map,
+        platform_type="custom_web",
+        handle=None,
+    )
+    if not is_scholarly:
+        return None
 
     authors = meta_map.get("citation_author") or meta_map.get("dc.creator") or meta_map.get("author") or []
     if not authors and ld.get("author"):
@@ -296,7 +318,12 @@ class CustomWebAdapter(BaseRepositoryAdapter):
             return HierarchyDiscoveryResult(communities, collections, direct_submissions)
 
         # Look for collection/category links on entry page
-        soup = BeautifulSoup(html, "lxml")
+        # Block administrative corporate URLs (tenders, service forms, KUCCPS downloads, fee structures, vacancies, brochures, etc.)
+    blocked_page, _reason = is_blocked_non_academic_url(url)
+    if blocked_page:
+        return None
+
+    soup = BeautifulSoup(html, "lxml")
         entry_origin = f"{urlparse(entry).scheme}://{urlparse(entry).netloc}"
         seen: Set[str] = set()
         for a in soup.select("nav a[href], .collections a[href], .communities a[href], section a[href], ul a[href]"):
@@ -332,6 +359,8 @@ class CustomWebAdapter(BaseRepositoryAdapter):
         community_external_ids: Optional[List[str]] = None,
         collection_external_ids: Optional[List[str]] = None,
         since_iso: Optional[str] = None,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
         max_items: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> Iterable[DiscoveredSubmission]:
@@ -342,13 +371,14 @@ class CustomWebAdapter(BaseRepositoryAdapter):
         # Priority 3: Sitemap URLs if crawling full repository
         if not collection_external_ids and self.detection.scope_type == "repository":
             for sm_u in self._discover_sitemap_urls():
-                if sm_u.startswith(origin):
+                if sm_u.startswith(origin) and not is_blocked_non_academic_url(sm_u)[0]:
                     queue.append((sm_u, self.detection.entry_url, 0))
 
         seeds = collection_external_ids or [self.detection.entry_url]
         for seed in seeds:
             if seed.startswith("http://") or seed.startswith("https://"):
-                queue.append((seed, seed, 0))
+                if not is_blocked_non_academic_url(seed)[0]:
+                    queue.append((seed, seed, 0))
             else:
                 queue.append((self.detection.entry_url, seed, 0))
 
@@ -360,6 +390,8 @@ class CustomWebAdapter(BaseRepositoryAdapter):
             page_url, col_ext, depth = queue.popleft()
             norm_url = page_url.split("#")[0]
             if norm_url in visited or not norm_url.startswith(origin):
+                continue
+            if is_blocked_non_academic_url(norm_url)[0]:
                 continue
             visited.add(norm_url)
 
@@ -385,17 +417,27 @@ class CustomWebAdapter(BaseRepositoryAdapter):
 
             sub = parse_structured_html_submission(norm_url, html, col_ext)
             if sub and sub.files:
-                if on_progress:
-                    on_progress(sub.title)
-                yield sub
-                yielded += 1
-                if max_items and yielded >= max_items:
-                    return
+                pub_d = sub.dates.get("publication") or sub.dates.get("accession") or sub.dates.get("availability")
+                yr = pub_d.year if pub_d else None
+                if (max_year is not None and yr is not None and yr > max_year) or (min_year is not None and yr is not None and yr < min_year):
+                    pass
+                else:
+                    if on_progress:
+                        on_progress(sub.title)
+                    yield sub
+                    yielded += 1
+                    if max_items and yielded >= max_items:
+                        return
 
             if depth >= 4:
                 continue
 
-            soup = BeautifulSoup(html, "lxml")
+            # Block administrative corporate URLs (tenders, service forms, KUCCPS downloads, fee structures, vacancies, brochures, etc.)
+    blocked_page, _reason = is_blocked_non_academic_url(url)
+    if blocked_page:
+        return None
+
+    soup = BeautifulSoup(html, "lxml")
             # Follow pagination links and submission links
             for a in soup.find_all("a", href=True):
                 href = a["href"].strip()

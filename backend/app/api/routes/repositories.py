@@ -39,6 +39,10 @@ from backend.app.services.discovery_service import (
     upsert_submission,
 )
 from backend.app.services.export_service import serialize_submission_metadata
+from backend.app.services.thesis_guardrails import (
+    normalize_base_url,
+    resolve_canonical_institution,
+)
 from repository_adapters.base import (
     DiscoveredCollection,
     DiscoveredCommunity,
@@ -85,8 +89,10 @@ def _serialize_repo(repo: Repository, db: Session) -> Dict[str, Any]:
         "id": repo.id,
         "name": repo.name,
         "institution_id": repo.institution_id,
-        "institution_name": repo.institution.name if repo.institution else None,
+        "institution_name": repo.institution_canonical or (repo.institution.canonical_name if repo.institution and repo.institution.canonical_name else None) or (repo.institution.name if repo.institution else None),
+        "institution_canonical": repo.institution_canonical or resolve_canonical_institution(base_url=repo.base_url, fallback_name=repo.institution.name if repo.institution else repo.name),
         "base_url": repo.base_url,
+        "normalized_base_url": repo.normalized_base_url or normalize_base_url(repo.base_url),
         "entry_url": repo.entry_url,
         "scope_type": repo.scope_type,
         "platform_type": repo.platform_type,
@@ -154,9 +160,25 @@ CURATED_ACADEMIC_REPOSITORIES: List[Dict[str, Any]] = [
         "name": "Moi University Institutional Repository",
         "institution": "Moi University",
         "country": "KE",
-        "url": "https://ir.mu.ac.ke/",
+        "url": "http://ir.mu.ac.ke:8080/",
         "platform_hint": "DSpace",
         "topics": "kenya africa medicine information science engineering education theses",
+    },
+    {
+        "name": "Maseno University Institutional Repository",
+        "institution": "Maseno University",
+        "country": "KE",
+        "url": "https://repository.maseno.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa health science education business computing theses",
+    },
+    {
+        "name": "Rongo University Institutional Repository",
+        "institution": "Rongo University",
+        "country": "KE",
+        "url": "https://repository.rongovarsity.ac.ke/",
+        "platform_hint": "DSpace",
+        "topics": "kenya africa information science education humanities business theses",
     },
     {
         "name": "Egerton University Institutional Repository",
@@ -433,12 +455,38 @@ def create_repository(
         oai_pmh_url = payload.oai_pmh_url or detection.oai_pmh_url
         robots_policy = detection.robots_policy_summary
 
-    inst = get_or_create_institution(db, inst_display, website_url=base_url)
+    inst_canonical = resolve_canonical_institution(base_url=base_url, fallback_name=inst_display)
+    norm_base = normalize_base_url(base_url)
+
+    # Deduplicate repository registrations by normalized_base_url for full-repository scope
+    if scope_type == "repository":
+        dup_repo = (
+            db.query(Repository)
+            .filter(
+                Repository.scope_type == "repository",
+                (Repository.normalized_base_url == norm_base) | (Repository.base_url == base_url),
+            )
+            .first()
+        )
+        if dup_repo:
+            if not dup_repo.institution_canonical:
+                dup_repo.institution_canonical = inst_canonical
+            if not dup_repo.normalized_base_url:
+                dup_repo.normalized_base_url = norm_base
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Repository for '{norm_base}' ({inst_canonical}) is already registered (ID {dup_repo.id}).",
+            )
+
+    inst = get_or_create_institution(db, inst_canonical, website_url=base_url)
 
     repo = Repository(
         institution_id=inst.id,
+        institution_canonical=inst_canonical,
         name=repo_display,
         base_url=base_url,
+        normalized_base_url=norm_base,
         entry_url=validated_url,
         scope_type=scope_type,
         platform_type=platform_type,

@@ -20,6 +20,7 @@ from repository_adapters.base import (
     is_likely_supplementary,
 )
 from backend.app.services.date_service import parse_academic_date
+from backend.app.services.thesis_guardrails import is_blocked_non_academic_url
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,8 @@ class OaiPmhAdapter(BaseRepositoryAdapter):
         community_external_ids: Optional[List[str]] = None,
         collection_external_ids: Optional[List[str]] = None,
         since_iso: Optional[str] = None,
+        min_year: Optional[int] = None,
+        max_year: Optional[int] = None,
         max_items: Optional[int] = None,
         on_progress: Optional[Callable[[str], None]] = None,
     ) -> Iterable[DiscoveredSubmission]:
@@ -195,11 +198,23 @@ class OaiPmhAdapter(BaseRepositoryAdapter):
                         params["set"] = set_spec
                     if since_iso:
                         params["from"] = since_iso[:10]
+                    if max_year is not None:
+                        # Push historical cutoff upstream into OAI-PMH ListRecords!
+                        params["until"] = f"{int(max_year)}-12-31"
                 try:
                     root = self._fetch_xml(params)
                 except Exception as exc:
-                    logger.warning("OAI-PMH ListRecords failed (set=%s): %s", set_spec, exc)
-                    break
+                    if "until" in params:
+                        # Fallback without until if a server rejects OAI-PMH date granularity
+                        params.pop("until", None)
+                        try:
+                            root = self._fetch_xml(params)
+                        except Exception as exc2:
+                            logger.warning("OAI-PMH ListRecords failed (set=%s): %s", set_spec, exc2)
+                            break
+                    else:
+                        logger.warning("OAI-PMH ListRecords failed (set=%s): %s", set_spec, exc)
+                        break
 
                 records = root.findall(".//oai:record", OAI_NS)
                 for rec in records:
@@ -222,6 +237,15 @@ class OaiPmhAdapter(BaseRepositoryAdapter):
                                 dc_map.setdefault(f"dc.{local}", []).append(child.text.strip())
 
                     title = (dc_map.get("dc.title") or [oai_id])[0]
+                    if is_blocked_non_academic_url("", title=title)[0]:
+                        continue
+                    dates_preview = extract_dublin_core_dates(dc_map)
+                    pub_preview = dates_preview.get("publication") or dates_preview.get("accession") or dates_preview.get("availability")
+                    if pub_preview and pub_preview.year is not None:
+                        if max_year is not None and pub_preview.year > max_year:
+                            continue
+                        if min_year is not None and pub_preview.year < min_year:
+                            continue
                     identifiers = dc_map.get("dc.identifier", []) + dc_map.get("dc.relation", [])
                     urls = [u for u in identifiers if u.startswith("http://") or u.startswith("https://")]
                     sub_url = urls[0] if urls else self.endpoint
