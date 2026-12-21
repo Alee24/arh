@@ -126,6 +126,9 @@ def trim_text_at_sentence_boundary(text: str, max_words: Optional[int]) -> str:
     return "\n\n".join(out_paras).strip()
 
 
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
+
+
 def write_anonymous_upload_docx(docx_path: Path, body_text: str) -> None:
     """Write a clean, anonymous Word (.docx) file containing ONLY scrubbed View A body prose
     (no author names, metadata properties, titles, or application comments) for Turnitin/DrillBit."""
@@ -138,7 +141,8 @@ def write_anonymous_upload_docx(docx_path: Path, body_text: str) -> None:
     d.core_properties.comments = ""
     d.core_properties.keywords = ""
 
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", (body_text or "").strip()) if p.strip()]
+    clean_body = _XML_ILLEGAL_CTRL_RE.sub("", (body_text or "").strip())
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", clean_body) if p.strip()]
     for para in paragraphs:
         d.add_paragraph(para)
     d.save(str(docx_path))

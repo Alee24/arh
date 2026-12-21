@@ -224,13 +224,25 @@ def detect_english_strict(text: str) -> Tuple[str, float]:
     return ("en", round(min(0.99, en_rate * 2.5), 4)) if en_rate >= 0.18 else ("other", 0.5)
 
 
+# XML 1.0 illegal control characters (NULL bytes, form feeds, vertical tabs, C0 controls except \t \n \r)
+_XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
+
+
+def strip_xml_control_chars(text: str) -> str:
+    """Remove non-printable XML-illegal control characters (e.g. NUL, form-feed from PDFs)
+    without altering any visible prose, punctuation, capitalization, spelling, or line breaks."""
+    return _XML_ILLEGAL_CTRL_RE.sub("", text or "")
+
+
 def normalize_view_a_text_nondestructive(raw_body: str) -> str:
     """Apply ONLY non-destructive normalization for View A:
     - Unicode NFC normalization
+    - Strip invisible PDF/XML-illegal control chars (NUL, form-feed, etc.)
     - Rejoin hyphenated line breaks across PDF lines (e.g. 'methodo-\nlogy' -> 'methodology')
     - Preserve exact vocabulary, spelling, grammar, capitalization, and punctuation!"""
     text = unicodedata.normalize("NFC", raw_body or "")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = strip_xml_control_chars(text)
     # Rejoin soft hyphenated line breaks where a lowercase letter continues on the next line
     text = re.sub(r"([A-Za-z])-\n([a-z])", r"\1\2", text)
     # Remove soft hyphen control character U+00AD

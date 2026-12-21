@@ -492,3 +492,19 @@ def test_f_msc_thesis_bundle_export_schema_docx_funnel_and_checksums(tmp_path: P
             assert "upload_batches/turnitin_drillbit_docx/KE_DOC_0001.docx" in znames
     finally:
         db.close()
+
+
+def test_g_docx_xml_control_char_sanitization_preserves_surface_prose(tmp_path: Path):
+    """Real university PDFs often contain form-feeds (\\x0c) or NUL (\\x00) bytes;
+    DOCX export must strip XML-illegal control chars without altering punctuation or casing."""
+    from backend.app.services.thesis_bundle_exporter import write_anonymous_upload_docx
+
+    noisy = "Chapter Two:\x00 Empirical Findings.\x0c\n\nKenya's SMEs (2014–2020) achieved 87.5% growth;\x0b however, gaps remain!"
+    out_docx = tmp_path / "clean_upload.docx"
+    write_anonymous_upload_docx(out_docx, noisy)
+
+    d = docx.Document(str(out_docx))
+    joined = "\n\n".join(p.text for p in d.paragraphs)
+    assert "Chapter Two: Empirical Findings." in joined
+    assert "Kenya's SMEs (2014–2020) achieved 87.5% growth; however, gaps remain!" in joined
+    assert "\x00" not in joined and "\x0c" not in joined and "\x0b" not in joined

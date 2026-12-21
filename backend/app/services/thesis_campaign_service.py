@@ -426,6 +426,24 @@ def _screen_and_process_downloaded_doc(
     )
     sub.doc_type_normalized = refined_doc_type
 
+    # Refine discipline stratum using PDF title/school/department pages + abstract/body lead when Unassigned or low confidence
+    if not sub.discipline_stratum or sub.discipline_stratum == "Unassigned" or (sub.discipline_confidence or 0.0) < 0.60:
+        refined_disc, refined_conf = classify_discipline_stratum(
+            community_name=sub.community.name if sub.community else None,
+            collection_name=sub.collection.name if sub.collection else None,
+            department=" ".join(filter(None, [sub.department, va_res.first_pages_text[:2500]])),
+            subjects=sub.keywords if isinstance(sub.keywords, list) else None,
+            title=sub.title,
+            abstract=" ".join(filter(None, [sub.abstract, va_res.view_a_text[:2500]])),
+        )
+        if refined_disc != "Unassigned" and refined_conf >= (sub.discipline_confidence or 0.0):
+            sub.discipline_stratum = refined_disc
+            sub.discipline_confidence = refined_conf
+            sub.academic_discipline = refined_disc
+        elif not sub.discipline_stratum:
+            sub.discipline_stratum = "Unassigned"
+            sub.discipline_confidence = refined_conf
+
     # Ensure pseudonymized author_id is set
     if not sub.author_pseudonym_id:
         sub.author_pseudonym_id = get_or_create_author_pseudonym(

@@ -338,6 +338,24 @@ def upsert_submission(
             sub.metadata_checksum = checksum
             sub.last_modified_remote = _trunc(dsub.last_modified_remote, 64) or sub.last_modified_remote
 
+        # Always backfill thesis covariates on pre-existing submissions if missing or Unassigned
+        if not sub.discipline_stratum or sub.discipline_stratum == "Unassigned":
+            sub.discipline_stratum = _trunc(disc_stratum, 128)
+            sub.discipline_confidence = disc_conf
+            if disc_stratum != "Unassigned" and not sub.academic_discipline:
+                sub.academic_discipline = _trunc(disc_stratum, 255)
+        if not sub.doc_type_normalized:
+            sub.doc_type_normalized = _trunc(doc_type_norm, 64)
+        if sub.repo_year is None and repo_yr is not None:
+            sub.repo_year = repo_yr
+        if sub.is_academic_scholarly is None:
+            sub.is_academic_scholarly = is_scholarly
+            sub.non_academic_reason = _trunc(non_acad_reason, 255)
+        if not sub.harvest_timestamp_utc:
+            sub.harvest_timestamp_utc = now
+        if not sub.author_pseudonym_id:
+            sub.author_pseudonym_id = get_or_create_author_pseudonym(db, primary_author_raw, doc_id_fallback=f"SUB{sub.id}")
+
     # Upsert Authors & Supervisors
     for role, names in (("author", dsub.authors), ("supervisor", dsub.supervisors)):
         for idx, raw_name in enumerate(names):
