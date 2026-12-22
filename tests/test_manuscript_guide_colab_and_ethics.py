@@ -31,7 +31,14 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     Base.metadata.create_all(bind=eng)
 
     from backend.app.core.security import create_access_token, hash_password
-    from backend.app.models.models import AcademicSubmission, DocumentFile, Repository, ThesisAnalyticsRun, User
+    from backend.app.models.models import (
+        AcademicSubmission,
+        DocumentFile,
+        Institution,
+        Repository,
+        ThesisAnalyticsRun,
+        User,
+    )
 
     db = SessionLocal()
     user = User(
@@ -44,25 +51,31 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db.add(user)
     db.flush()
 
+    i1 = Institution(name="University of Nairobi", canonical_name="University of Nairobi", country="Kenya")
+    i2 = Institution(name="Strathmore University", canonical_name="Strathmore University", country="Kenya")
+    db.add_all([i1, i2])
+    db.flush()
+
     r1 = Repository(
+        institution_id=i1.id,
         name="University of Nairobi IR",
         base_url="https://erepository.uonbi.ac.ke",
-        institution_name="University of Nairobi",
+        entry_url="https://erepository.uonbi.ac.ke",
         institution_canonical="University of Nairobi",
-        country="Kenya",
     )
     r2 = Repository(
+        institution_id=i2.id,
         name="Strathmore SU-Plus",
         base_url="https://su-plus.strathmore.edu",
-        institution_name="Strathmore University",
+        entry_url="https://su-plus.strathmore.edu",
         institution_canonical="Strathmore University",
-        country="Kenya",
     )
     db.add_all([r1, r2])
     db.flush()
 
     sub = AcademicSubmission(
         repository_id=r1.id,
+        external_id="handle:11295/99999",
         title="Empirical Study of Formal Prose in Kenyan Theses",
         year_verified=2018,
         repo_year=2018,
@@ -78,22 +91,21 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     doc = DocumentFile(
         submission_id=sub.id,
         repository_id=r1.id,
-        file_url="https://erepository.uonbi.ac.ke/bitstream/1/sample.pdf",
+        download_url="https://erepository.uonbi.ac.ke/bitstream/1/sample.pdf",
         original_filename="sample_thesis.pdf",
         local_path=str(pdf_p),
         file_size_bytes=204800,
-        download_status="downloaded",
+        download_status="completed",
         eligibility_status="INCLUDED",
         word_count=1200,
-        institution_canonical="University of Nairobi",
         internal_ai_score_pct=62.5,
         internal_ai_band="High FP Risk",
-        internal_ai_details_json={
+        internal_ai_scan_json={
             "combined_score_pct": 62.5,
             "roberta_ai_pct": 74.0,
             "fast_detectgpt_pct": 51.0,
         },
-        thesis_features_json={
+        stylometric_features={
             "stylo_avg_sentence_length": 24.5,
             "ling_burstiness_cv": 0.31,
             "stylo_heylighen_formality_f": 73.2,

@@ -153,19 +153,22 @@ def list_active_universities(db: Session) -> List[Dict[str, Any]]:
     )
     dl_counts = dict(
         db.query(DocumentFile.repository_id, func.count(DocumentFile.id))
-        .filter(DocumentFile.download_status == "downloaded")
+        .filter(DocumentFile.download_status == "completed")
         .group_by(DocumentFile.repository_id)
         .all()
     )
 
     grouped: Dict[str, Dict[str, Any]] = {}
     for r in repos:
-        uni = (r.institution_canonical or r.institution_name or r.name or "Unknown University").strip()
+        inst = r.institution
+        inst_name = (inst.canonical_name or inst.name) if inst else None
+        uni = (r.institution_canonical or inst_name or r.name or "Unknown University").strip()
         if not uni or uni.lower() in {"dspace", "local", "manual uploads"}:
-            uni = r.name or r.base_url
+            uni = (inst_name or r.name or r.base_url).strip()
         key = uni.lower()
         dc = int(doc_counts.get(r.id, 0))
         dlc = int(dl_counts.get(r.id, 0))
+        country = (inst.country if inst and inst.country else "Kenya")
         if key not in grouped:
             grouped[key] = {
                 "university_name": uni,
@@ -175,7 +178,7 @@ def list_active_universities(db: Session) -> List[Dict[str, Any]]:
                 "repository_ids": [r.id],
                 "doc_count": dc,
                 "downloaded_count": dlc,
-                "country": r.country or "Kenya",
+                "country": country,
             }
         else:
             if r.base_url not in grouped[key]["repository_urls"]:
@@ -183,30 +186,6 @@ def list_active_universities(db: Session) -> List[Dict[str, Any]]:
             grouped[key]["repository_ids"].append(r.id)
             grouped[key]["doc_count"] += dc
             grouped[key]["downloaded_count"] += dlc
-
-    # Also include any university present only on DocumentFile.institution_canonical (e.g., uploaded docs)
-    extra_unis = (
-        db.query(DocumentFile.institution_canonical, func.count(DocumentFile.id))
-        .filter(DocumentFile.institution_canonical.isnot(None))
-        .group_by(DocumentFile.institution_canonical)
-        .all()
-    )
-    for uni_raw, cnt in extra_unis:
-        uni = (uni_raw or "").strip()
-        if not uni or uni.lower() in {"dspace", "unknown", "unknown university"}:
-            continue
-        key = uni.lower()
-        if key not in grouped:
-            grouped[key] = {
-                "university_name": uni,
-                "slug": _safe_slug(uni),
-                "repository_url": "Institutional Digital Repository",
-                "repository_urls": ["Institutional Digital Repository"],
-                "repository_ids": [],
-                "doc_count": int(cnt),
-                "downloaded_count": int(cnt),
-                "country": "Kenya",
-            }
 
     results = sorted(grouped.values(), key=lambda x: (-x["downloaded_count"], x["university_name"].lower()))
     return results
