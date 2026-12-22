@@ -46,7 +46,7 @@ def _seed_admin(db) -> User:
     user = User(
         email="curation-admin@arh.test",
         full_name="Curation Admin",
-        hashed_password=hash_password("StrongPass123!"),
+        password_hash=hash_password("StrongPass123!"),
         role="admin",
         is_active=True,
     )

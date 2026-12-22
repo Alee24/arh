@@ -194,11 +194,17 @@ def wipe_all_harvested_data(
             detail='Confirmation required: type "WIPE ALL DATA" exactly to confirm.',
         )
 
-    # Best-effort purge of queued Celery tasks so no queued job writes back after wipe
+    # Best-effort purge of queued Celery tasks (only when Redis broker is reachable within 1s)
     try:
-        from workers.celery_app import celery_app
+        import os
+        import redis
 
-        celery_app.control.purge()
+        if os.getenv("CELERY_TASK_ALWAYS_EAGER", "").lower() != "true":
+            r_chk = redis.Redis.from_url(get_settings().redis_url, socket_connect_timeout=1, socket_timeout=1)
+            r_chk.ping()
+            from workers.celery_app import celery_app
+
+            celery_app.control.purge()
     except Exception:
         pass
 
