@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -7,13 +7,18 @@ import {
   ExternalLink,
   FileDown,
   FolderArchive,
+  FolderTree,
   Loader2,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   RotateCw,
+  Save,
+  Search,
   ShieldCheck,
   Target,
+  Upload,
   Wrench,
   X,
 } from 'lucide-react';
@@ -21,9 +26,12 @@ import {
   apiRequest,
   downloadSingleDocumentStream,
   formatBytes,
+  getToken,
   triggerBrowserDownload,
 } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 const DISCIPLINES = [
   'Computing & Engineering',
@@ -40,11 +48,31 @@ const DOC_TYPES = [
 
 export const ThesisCampaignPage: React.FC = () => {
   const [presets, setPresets] = useState<any[]>([]);
+  const [customRepos, setCustomRepos] = useState<any[]>([]);
+  const [selectedCustomRepoIds, setSelectedCustomRepoIds] = useState<number[]>([]);
   const [campaigns, setCampaigns] = useState<any[]>([]);
   const [selectedCampaign, setSelectedCampaign] = useState<any | null>(null);
   const [healthMap, setHealthMap] = useState<Record<string, any>>({});
   const [checkingHealth, setCheckingHealth] = useState<string | null>(null);
   const [repairing, setRepairing] = useState(false);
+
+  // Add custom university URL / Bulk CSV upload state
+  const [showAddRepoForm, setShowAddRepoForm] = useState(false);
+  const [newRepoUniv, setNewRepoUniv] = useState('');
+  const [newRepoUrl, setNewRepoUrl] = useState('');
+  const [newRepoCountry, setNewRepoCountry] = useState('KE');
+  const [addingRepo, setAddingRepo] = useState(false);
+  const [importingReposCsv, setImportingReposCsv] = useState(false);
+  const csvRepoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Community & Collection Explorer Modal state
+  const [exploreModal, setExploreModal] = useState<any | null>(null);
+  const [loadingExplore, setLoadingExplore] = useState(false);
+  const [savingScope, setSavingScope] = useState(false);
+  const [exploreSearch, setExploreSearch] = useState('');
+  const [draftCommIds, setDraftCommIds] = useState<Set<string>>(new Set());
+  const [draftCollIds, setDraftCollIds] = useState<Set<string>>(new Set());
+  const [scopesByRepoId, setScopesByRepoId] = useState<Record<string, { community_external_ids: string[]; collection_external_ids: string[] }>>({});
 
   // Campaign creation form state
   const [name, setName] = useState('Kenya Pre-2021 MSc Thesis Corpus');
@@ -97,7 +125,20 @@ export const ThesisCampaignPage: React.FC = () => {
         apiRequest<any>('/api/campaigns/presets'),
         apiRequest<any[]>('/api/campaigns'),
       ]);
-      setPresets(presetRes.kenyan_repositories || []);
+      const pList = presetRes.kenyan_repositories || [];
+      const cList = presetRes.custom_repositories || [];
+      setPresets(pList);
+      setCustomRepos(cList);
+      const nextScopes: Record<string, { community_external_ids: string[]; collection_external_ids: string[] }> = {};
+      for (const item of [...pList, ...cList]) {
+        if (item.repository_id && ((item.selected_community_external_ids || []).length > 0 || (item.selected_collection_external_ids || []).length > 0)) {
+          nextScopes[String(item.repository_id)] = {
+            community_external_ids: item.selected_community_external_ids || [],
+            collection_external_ids: item.selected_collection_external_ids || [],
+          };
+        }
+      }
+      setScopesByRepoId((prev) => ({ ...prev, ...nextScopes }));
       setCampaigns(campList || []);
       if (selectedCampaign) {
         const refreshed = (campList || []).find((c) => c.id === selectedCampaign.id) || null;
@@ -213,14 +254,18 @@ export const ThesisCampaignPage: React.FC = () => {
           min_body_words: minBodyWords,
           min_extraction_quality: minQuality,
           preset_keys: selectedKeys,
+          repository_ids: selectedCustomRepoIds,
           url_overrides: urlOverrides,
+          selected_scopes_by_repo: scopesByRepoId,
           discipline_quotas: discQuotas,
           doc_type_quotas: typeQuotas,
           auto_start: true,
           polite_delay_seconds: politeDelay,
         }),
       });
-      setStatusBanner(`Thesis Harvest Campaign "${created.name}" launched across ${selectedKeys.length} Kenyan repositories.`);
+      setStatusBanner(
+        `Thesis Harvest Campaign "${created.name}" launched across ${selectedKeys.length + selectedCustomRepoIds.length} selected university repositories.`
+      );
       await loadAll(false);
       setSelectedCampaign(created);
     } catch (err: any) {
@@ -365,6 +410,197 @@ export const ThesisCampaignPage: React.FC = () => {
     setSelectedKeys((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
   };
 
+  const toggleCustomRepo = (id: number) => {
+    setSelectedCustomRepoIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleAddSingleRepo = async () => {
+    if (!newRepoUrl.trim()) {
+      setError('Enter a valid university repository URL.');
+      return;
+    }
+    setAddingRepo(true);
+    setError(null);
+    try {
+      const res = await apiRequest<any>('/api/campaigns/add-repository', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: newRepoUrl.trim(),
+          university_name: newRepoUniv.trim() || null,
+          country: newRepoCountry.trim() || 'KE',
+          probe_live: true,
+        }),
+      });
+      const rid = res.repository?.repository_id;
+      if (rid) {
+        setSelectedCustomRepoIds((prev) => (prev.includes(rid) ? prev : [...prev, rid]));
+      }
+      setNewRepoUniv('');
+      setNewRepoUrl('');
+      setShowAddRepoForm(false);
+      setStatusBanner(
+        `${res.created ? 'Registered' : 'Reused existing'} university repository: ${res.repository?.institution_canonical} (${res.repository?.url}). Click "Communities" to choose specific thesis collections.`
+      );
+      await loadAll(false);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setAddingRepo(false);
+    }
+  };
+
+  const handleUploadReposCsv = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportingReposCsv(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const token = getToken();
+      const resp = await fetch(`${API_BASE}/api/campaigns/import-repositories-csv?probe_live=false`, {
+        method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        body: form,
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || `CSV import failed (${resp.status})`);
+      const newIds: number[] = [...(data.imported || []), ...(data.reused || [])]
+        .map((r: any) => Number(r.repository_id))
+        .filter((x: number) => Number.isFinite(x) && x > 0);
+      setSelectedCustomRepoIds((prev) => Array.from(new Set([...prev, ...newIds])));
+      setStatusBanner(
+        `Uploaded "${file.name}": ${data.imported_count} new university repository URL(s) added, ${data.reused_count} already registered${
+          data.error_count > 0 ? `, ${data.error_count} skipped` : ''
+        }.`
+      );
+      await loadAll(false);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setImportingReposCsv(false);
+    }
+  };
+
+  const handleDownloadCsvTemplate = () => {
+    const token = getToken();
+    fetch(`${API_BASE}/api/campaigns/repositories-csv-template`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    })
+      .then((r) => r.blob())
+      .then((blob) => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'university_repositories_template.csv';
+        a.click();
+        URL.revokeObjectURL(url);
+      })
+      .catch((err) => setError(err.message));
+  };
+
+  const openCommunityExplorer = async (opts: { repository_id?: number | null; preset_key?: string; url?: string; refresh?: boolean }) => {
+    setError(null);
+    setLoadingExplore(true);
+    setExploreSearch('');
+    setExploreModal({ loading: true, repository_name: opts.url || opts.preset_key || 'Repository' });
+    try {
+      const tree = await apiRequest<any>('/api/campaigns/repositories/explore-communities', {
+        method: 'POST',
+        body: JSON.stringify({
+          repository_id: opts.repository_id || null,
+          preset_key: opts.preset_key || null,
+          url: opts.url || null,
+          refresh: Boolean(opts.refresh),
+        }),
+      });
+      setExploreModal(tree);
+      const saved = scopesByRepoId[String(tree.repository_id)];
+      setDraftCommIds(new Set(saved?.community_external_ids || tree.selected_community_external_ids || []));
+      setDraftCollIds(new Set(saved?.collection_external_ids || tree.selected_collection_external_ids || []));
+      await loadAll(false);
+    } catch (err: any) {
+      setError(err.message);
+      setExploreModal(null);
+    } finally {
+      setLoadingExplore(false);
+    }
+  };
+
+  const toggleDraftComm = (extId: string) => {
+    setDraftCommIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(extId)) next.delete(extId);
+      else next.add(extId);
+      return next;
+    });
+  };
+
+  const toggleDraftColl = (extId: string) => {
+    setDraftCollIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(extId)) next.delete(extId);
+      else next.add(extId);
+      return next;
+    });
+  };
+
+  const handleSelectThesesOnlyInExplorer = () => {
+    if (!exploreModal) return;
+    const kw = /(thesis|theses|dissertation|postgraduate|graduate|masters|doctoral|phd|research project|school of|faculty of|college of)/i;
+    const nextComms = new Set<string>();
+    const nextColls = new Set<string>();
+    const walk = (nodes: any[]) => {
+      for (const n of nodes || []) {
+        if (kw.test(n.name || '')) nextComms.add(n.external_id);
+        for (const col of n.collections || []) {
+          if (kw.test(col.name || '')) nextColls.add(col.external_id);
+        }
+        walk(n.subcommunities || []);
+      }
+    };
+    walk(exploreModal.communities || []);
+    for (const oc of exploreModal.orphan_collections || []) {
+      if (kw.test(oc.name || '')) nextColls.add(oc.external_id);
+    }
+    setDraftCommIds(nextComms);
+    setDraftCollIds(nextColls);
+  };
+
+  const handleSaveCommunityScope = async () => {
+    if (!exploreModal?.repository_id) return;
+    setSavingScope(true);
+    setError(null);
+    try {
+      const commArr = Array.from(draftCommIds);
+      const collArr = Array.from(draftCollIds);
+      await apiRequest(`/api/campaigns/repositories/${exploreModal.repository_id}/selected-communities`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          community_external_ids: commArr,
+          collection_external_ids: collArr,
+        }),
+      });
+      setScopesByRepoId((prev) => ({
+        ...prev,
+        [String(exploreModal.repository_id)]: {
+          community_external_ids: commArr,
+          collection_external_ids: collArr,
+        },
+      }));
+      setStatusBanner(
+        `Saved community/collection scope for ${exploreModal.institution_canonical}: ${commArr.length} community(ies) and ${collArr.length} collection(s) selected.`
+      );
+      setExploreModal(null);
+      await loadAll(false);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingScope(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -480,16 +716,89 @@ export const ThesisCampaignPage: React.FC = () => {
           </div>
         </div>
 
-        {/* 8 Kenyan Repositories Table */}
-        <div>
-          <div className="mb-2 flex items-center justify-between">
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-              Pre-Configured Kenyan Open-Access University Repositories ({selectedKeys.length}/8 Selected)
-            </h3>
-            <span className="text-[11px] text-slate-500">
-              Scholarly DSpace/OAI-PMH endpoints only — corporate administrative URLs blocked automatically
-            </span>
+        {/* Pre-Configured + Custom University Repositories Table with CSV Upload & Community Explorer */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+                University Repositories ({selectedKeys.length + selectedCustomRepoIds.length} Selected: {selectedKeys.length}/{presets.length} Presets + {selectedCustomRepoIds.length}/{customRepos.length} Added)
+              </h3>
+              <p className="text-[11px] text-slate-500">
+                Add any university repository URL, upload a CSV of URLs, or click <strong>Explore Communities</strong> to select specific thesis collections instead of blind full-site scanning.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowAddRepoForm((v) => !v)}
+                className="btn-secondary px-2.5 py-1.5 text-xs"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add University URL
+              </button>
+              <input
+                ref={csvRepoInputRef}
+                type="file"
+                accept=".csv,.txt"
+                onChange={handleUploadReposCsv}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={importingReposCsv}
+                onClick={() => csvRepoInputRef.current?.click()}
+                className="btn-secondary px-2.5 py-1.5 text-xs"
+              >
+                {importingReposCsv ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                {importingReposCsv ? 'Importing CSV...' : 'Upload University URLs CSV'}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadCsvTemplate}
+                className="text-[11px] font-medium text-brand-600 underline hover:text-brand-700"
+              >
+                CSV Template
+              </button>
+            </div>
           </div>
+
+          {showAddRepoForm && (
+            <div className="grid grid-cols-1 gap-2.5 rounded-lg border border-brand-200 bg-brand-50/40 p-3 sm:grid-cols-4 dark:border-brand-900 dark:bg-brand-950/20">
+              <input
+                type="text"
+                placeholder="University Name (e.g. Riara University)"
+                value={newRepoUniv}
+                onChange={(e) => setNewRepoUniv(e.target.value)}
+                className="input-field text-xs"
+              />
+              <input
+                type="url"
+                placeholder="Repository URL (e.g. https://erepo.usiu.ac.ke)"
+                value={newRepoUrl}
+                onChange={(e) => setNewRepoUrl(e.target.value)}
+                className="input-field font-mono text-xs sm:col-span-2"
+              />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  maxLength={4}
+                  placeholder="KE"
+                  value={newRepoCountry}
+                  onChange={(e) => setNewRepoCountry(e.target.value)}
+                  className="input-field w-16 font-mono text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={addingRepo}
+                  onClick={handleAddSingleRepo}
+                  className="btn-primary flex-1 text-xs"
+                >
+                  {addingRepo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Add'}
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
             <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
               <thead className="bg-slate-50 text-left font-semibold uppercase text-slate-500 dark:bg-slate-950">
@@ -497,14 +806,18 @@ export const ThesisCampaignPage: React.FC = () => {
                   <th className="w-10 px-3 py-2">Use</th>
                   <th className="px-3 py-2">Canonical University</th>
                   <th className="px-3 py-2">Repository Endpoint (Editable)</th>
-                  <th className="px-3 py-2">Adapter / OAI-PMH</th>
+                  <th className="px-3 py-2">Adapter / Scope</th>
                   <th className="px-3 py-2">Health</th>
-                  <th className="px-3 py-2 text-right">Check</th>
+                  <th className="px-3 py-2 text-right">Communities &amp; Test</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {presets.map((p) => {
                   const hc = healthMap[p.key];
+                  const savedScope = p.repository_id ? scopesByRepoId[String(p.repository_id)] : undefined;
+                  const scopedCount =
+                    (savedScope?.community_external_ids?.length || p.selected_community_external_ids?.length || 0) +
+                    (savedScope?.collection_external_ids?.length || p.selected_collection_external_ids?.length || 0);
                   return (
                     <tr key={p.key} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
                       <td className="px-3 py-2">
@@ -528,8 +841,17 @@ export const ThesisCampaignPage: React.FC = () => {
                         />
                       </td>
                       <td className="px-3 py-2 font-mono text-[11px] text-slate-500">
-                        {hc?.platform_type || p.platform_detected || p.platform_hint}
-                        {hc?.oai_pmh_ok ? ' + OAI-PMH' : ''}
+                        <div>
+                          {hc?.platform_type || p.platform_detected || p.platform_hint}
+                          {hc?.oai_pmh_ok ? ' + OAI-PMH' : ''}
+                        </div>
+                        {scopedCount > 0 ? (
+                          <span className="inline-block mt-0.5 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
+                            {scopedCount} community/coll selected
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">All communities</span>
+                        )}
                       </td>
                       <td className="px-3 py-2 text-[11px]">
                         {hc ? (
@@ -548,14 +870,81 @@ export const ThesisCampaignPage: React.FC = () => {
                           <span className="text-slate-400">Not checked</span>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-right">
+                      <td className="whitespace-nowrap px-3 py-2 text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openCommunityExplorer({
+                                repository_id: p.repository_id,
+                                preset_key: p.key,
+                                url: urlOverrides[p.key] ?? p.url,
+                              })
+                            }
+                            className="rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200 inline-flex items-center gap-1"
+                            title="Explore & choose specific communities/collections to pull from this university"
+                          >
+                            <FolderTree className="h-3 w-3" />
+                            Communities
+                          </button>
+                          <button
+                            type="button"
+                            disabled={checkingHealth === p.key}
+                            onClick={() => runHealthCheck([p.key])}
+                            className="btn-secondary px-2 py-1 text-[11px]"
+                          >
+                            {checkingHealth === p.key ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Test'}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+                {customRepos.map((cr) => {
+                  const savedScope = scopesByRepoId[String(cr.repository_id)];
+                  const scopedCount =
+                    (savedScope?.community_external_ids?.length || cr.selected_community_external_ids?.length || 0) +
+                    (savedScope?.collection_external_ids?.length || cr.selected_collection_external_ids?.length || 0);
+                  return (
+                    <tr key={cr.key} className="bg-brand-50/20 hover:bg-slate-50 dark:bg-brand-950/10 dark:hover:bg-slate-900/40">
+                      <td className="px-3 py-2">
+                        <input
+                          type="checkbox"
+                          checked={selectedCustomRepoIds.includes(cr.repository_id)}
+                          onChange={() => toggleCustomRepo(cr.repository_id)}
+                          className="rounded border-slate-300 text-brand-600"
+                        />
+                      </td>
+                      <td className="px-3 py-2 font-medium text-slate-900 dark:text-white">
+                        {cr.institution_canonical}
+                        <span className="ml-1.5 rounded bg-brand-100 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-brand-800 dark:bg-brand-900 dark:text-brand-200">
+                          ADDED
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        {cr.url}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-[11px] text-slate-500">
+                        <div>{cr.platform_detected || 'dspace'}</div>
+                        {scopedCount > 0 ? (
+                          <span className="inline-block mt-0.5 rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
+                            {scopedCount} community/coll selected
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-slate-400">All communities</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-[11px] text-slate-400">
+                        Registered
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2 text-right">
                         <button
                           type="button"
-                          disabled={checkingHealth === p.key}
-                          onClick={() => runHealthCheck([p.key])}
-                          className="btn-secondary px-2 py-1 text-[11px]"
+                          onClick={() => openCommunityExplorer({ repository_id: cr.repository_id, url: cr.url })}
+                          className="rounded border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200 inline-flex items-center gap-1"
                         >
-                          {checkingHealth === p.key ? <Loader2 className="h-3 w-3 animate-spin" /> : 'Test'}
+                          <FolderTree className="h-3 w-3" />
+                          Communities
                         </button>
                       </td>
                     </tr>
@@ -617,7 +1006,7 @@ export const ThesisCampaignPage: React.FC = () => {
         </div>
 
         <div className="flex justify-end">
-          <button type="submit" disabled={creating || selectedKeys.length === 0} className="btn-primary">
+          <button type="submit" disabled={creating || (selectedKeys.length === 0 && selectedCustomRepoIds.length === 0)} className="btn-primary">
             {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
             {creating ? 'Launching Stratified Campaign...' : `Launch Campaign (${targetTotal} Target Docs, ${minYear}–${maxYear})`}
           </button>
@@ -1039,6 +1428,184 @@ export const ThesisCampaignPage: React.FC = () => {
               )}
             </div>
           )}
+        </div>
+      )}
+      {/* Community & Collection Selective Harvesting Modal */}
+      {exploreModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="card flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+              <div className="min-w-0 pr-3">
+                <div className="flex items-center gap-2">
+                  <FolderTree className="h-4 w-4 text-indigo-600" />
+                  <h3 className="truncate text-base font-semibold text-slate-900 dark:text-white">
+                    Select Communities &amp; Collections: {exploreModal.institution_canonical || exploreModal.repository_name}
+                  </h3>
+                </div>
+                {!exploreModal.loading && (
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    {exploreModal.total_communities || 0} communities · {exploreModal.total_collections || 0} collections · {exploreModal.discovery_note}
+                  </p>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                {!exploreModal.loading && (
+                  <button
+                    type="button"
+                    disabled={loadingExplore}
+                    onClick={() => openCommunityExplorer({ repository_id: exploreModal.repository_id, refresh: true })}
+                    className="btn-secondary px-2.5 py-1 text-xs"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loadingExplore ? 'animate-spin' : ''}`} />
+                    Refresh Live
+                  </button>
+                )}
+                <button type="button" onClick={() => setExploreModal(null)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+
+            {loadingExplore ? (
+              <div className="flex items-center justify-center gap-3 py-16 text-sm text-slate-500">
+                <Loader2 className="h-5 w-5 animate-spin text-indigo-600" />
+                Discovering repository communities &amp; collections live...
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50 px-5 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={exploreSearch}
+                      onChange={(e) => setExploreSearch(e.target.value)}
+                      placeholder="Filter communities or collections (e.g. thesis, business, computing)..."
+                      className="input-field py-1 pl-8 text-xs"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleSelectThesesOnlyInExplorer}
+                      className="rounded border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950 dark:text-indigo-200"
+                    >
+                      Auto-Select Theses &amp; Faculties
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDraftCommIds(new Set());
+                        setDraftCollIds(new Set());
+                      }}
+                      className="btn-secondary px-2 py-1 text-[11px]"
+                    >
+                      Clear ({draftCommIds.size + draftCollIds.size})
+                    </button>
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-5 text-xs space-y-2">
+                  {(exploreModal.communities || []).length === 0 && (exploreModal.orphan_collections || []).length === 0 ? (
+                    <div className="rounded-lg border border-slate-200 p-6 text-center text-slate-500 dark:border-slate-800">
+                      No communities or collections were returned by this repository endpoint. Leave selection empty to harvest all eligible scholarly items from this repository.
+                    </div>
+                  ) : (
+                    <>
+                      {(() => {
+                        const q = exploreSearch.trim().toLowerCase();
+                        const renderNode = (node: any, depth = 0): React.ReactNode => {
+                          const nodeMatches = !q || (node.name || '').toLowerCase().includes(q);
+                          const matchingColls = (node.collections || []).filter(
+                            (col: any) => !q || nodeMatches || (col.name || '').toLowerCase().includes(q)
+                          );
+                          const renderedSubs = (node.subcommunities || [])
+                            .map((sub: any) => renderNode(sub, depth + 1))
+                            .filter(Boolean);
+                          if (!nodeMatches && matchingColls.length === 0 && renderedSubs.length === 0) return null;
+                          return (
+                            <div key={node.external_id} style={{ marginLeft: depth * 16 }} className="rounded border border-slate-200/80 p-2.5 dark:border-slate-800 space-y-1.5">
+                              <label className="flex items-center gap-2 font-semibold text-slate-900 dark:text-white cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={draftCommIds.has(node.external_id)}
+                                  onChange={() => toggleDraftComm(node.external_id)}
+                                  className="rounded border-slate-300 text-indigo-600"
+                                />
+                                <span>{node.name}</span>
+                                <span className="font-mono text-[10px] font-normal text-slate-400">
+                                  ({(node.collections || []).length} colls)
+                                </span>
+                              </label>
+                              {matchingColls.length > 0 && (
+                                <div className="ml-6 space-y-1 border-l border-slate-200 pl-3 dark:border-slate-800">
+                                  {matchingColls.map((col: any) => (
+                                    <label key={col.external_id} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
+                                      <span className="inline-flex items-center gap-2">
+                                        <input
+                                          type="checkbox"
+                                          checked={draftCollIds.has(col.external_id)}
+                                          onChange={() => toggleDraftColl(col.external_id)}
+                                          className="rounded border-slate-300 text-brand-600"
+                                        />
+                                        <span>{col.name}</span>
+                                      </span>
+                                      {col.item_count > 0 && (
+                                        <span className="font-mono text-[10px] text-slate-400">{col.item_count} items</span>
+                                      )}
+                                    </label>
+                                  ))}
+                                </div>
+                              )}
+                              {renderedSubs.length > 0 && <div className="space-y-1.5 pt-1">{renderedSubs}</div>}
+                            </div>
+                          );
+                        };
+                        return (exploreModal.communities || []).map((c: any) => renderNode(c, 0));
+                      })()}
+
+                      {(exploreModal.orphan_collections || []).length > 0 && (
+                        <div className="rounded border border-slate-200 p-3 dark:border-slate-800 space-y-1.5">
+                          <div className="font-semibold text-slate-700 dark:text-slate-300">Standalone Collections / OAI-PMH Sets</div>
+                          {(exploreModal.orphan_collections || [])
+                            .filter((oc: any) => !exploreSearch.trim() || (oc.name || '').toLowerCase().includes(exploreSearch.trim().toLowerCase()))
+                            .map((oc: any) => (
+                              <label key={oc.external_id} className="flex items-center justify-between gap-2 text-slate-700 dark:text-slate-300 cursor-pointer">
+                                <span className="inline-flex items-center gap-2">
+                                  <input
+                                    type="checkbox"
+                                    checked={draftCollIds.has(oc.external_id)}
+                                    onChange={() => toggleDraftColl(oc.external_id)}
+                                    className="rounded border-slate-300 text-brand-600"
+                                  />
+                                  <span>{oc.name}</span>
+                                </span>
+                                {oc.item_count > 0 && <span className="font-mono text-[10px] text-slate-400">{oc.item_count} items</span>}
+                              </label>
+                            ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3.5 text-xs dark:border-slate-800">
+                  <span className="text-slate-500">
+                    Selected: <strong>{draftCommIds.size}</strong> communities, <strong>{draftCollIds.size}</strong> collections (empty = all scholarly items)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button type="button" onClick={() => setExploreModal(null)} className="btn-secondary text-xs">
+                      Cancel
+                    </button>
+                    <button type="button" disabled={savingScope} onClick={handleSaveCommunityScope} className="btn-primary text-xs">
+                      {savingScope ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                      Save Selected Scope
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       )}
     </div>

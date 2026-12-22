@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import csv
+import io
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -15,10 +17,12 @@ from sqlalchemy.orm import Session
 from backend.app.api.deps import get_current_user, record_audit_log, require_roles
 from backend.app.api.routes.documents import _apply_document_only_filter
 from backend.app.core.config import get_settings
-from backend.app.core.security import SecurityError, decode_access_token
+from backend.app.core.security import SecurityError, decode_access_token, validate_url
 from backend.app.db.session import get_db
 from backend.app.models.models import (
     AcademicSubmission,
+    Collection,
+    Community,
     DocumentFile,
     HarvestCampaign,
     HarvestQuota,
@@ -26,6 +30,15 @@ from backend.app.models.models import (
     Repository,
     User,
 )
+from backend.app.services.discovery_service import (
+    _detection_from_repo,
+    get_or_create_institution,
+    persist_hierarchy,
+)
+from repository_adapters.base import PlatformDetectionResult, SafeHttpClient
+from repository_adapters.detector import detect_repository_platform
+from repository_adapters.oai_pmh import OaiPmhAdapter
+from repository_adapters.registry import get_adapter
 from backend.app.services.streaming_zip import (
     StreamingZip64Builder,
     build_streaming_zip_response,
@@ -78,12 +91,34 @@ class CreateCampaignRequest(BaseModel):
     repository_ids: Optional[List[int]] = None
     preset_keys: Optional[List[str]] = None
     url_overrides: Dict[str, str] = Field(default_factory=dict)
+    selected_scopes_by_repo: Dict[str, Dict[str, List[str]]] = Field(default_factory=dict)
     discipline_quotas: Optional[Dict[str, int]] = None
     doc_type_quotas: Optional[Dict[str, int]] = None
     institution_caps: Optional[Dict[str, int]] = None
     auto_start: bool = True
     max_scan_per_repo: Optional[int] = None
     polite_delay_seconds: float = Field(default=1.5, ge=0.5, le=10.0)
+
+
+class AddCampaignRepositoryRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=1024)
+    university_name: Optional[str] = Field(default=None, max_length=255)
+    repository_name: Optional[str] = Field(default=None, max_length=255)
+    country: Optional[str] = Field(default="KE", max_length=8)
+    oai_pmh_url: Optional[str] = Field(default=None, max_length=1024)
+    probe_live: bool = True
+
+
+class ExploreCommunitiesRequest(BaseModel):
+    repository_id: Optional[int] = None
+    url: Optional[str] = None
+    preset_key: Optional[str] = None
+    refresh: bool = False
+
+
+class SaveRepositoryCommunitiesRequest(BaseModel):
+    community_external_ids: List[str] = Field(default_factory=list)
+    collection_external_ids: List[str] = Field(default_factory=list)
 
 
 class AdjudicateSubmissionRequest(BaseModel):
@@ -313,9 +348,14 @@ def get_thesis_campaign_presets(
         by_norm.setdefault(nb, r)
 
     presets_out: List[Dict[str, Any]] = []
+    preset_norms: set[str] = set()
     for spec in KENYAN_THESIS_REPOSITORIES:
         nb = normalize_base_url(spec["url"])
+        preset_norms.add(nb)
         reg = by_norm.get(nb)
+        extra = (reg.extra_config or {}) if reg and isinstance(reg.extra_config, dict) else {}
+        comm_cnt = db.query(func.count(Community.id)).filter(Community.repository_id == reg.id).scalar() if reg else 0
+        coll_cnt = db.query(func.count(Collection.id)).filter(Collection.repository_id == reg.id).scalar() if reg else 0
         presets_out.append(
             {
                 **spec,
@@ -323,16 +363,483 @@ def get_thesis_campaign_presets(
                 "repository_id": reg.id if reg else None,
                 "platform_detected": reg.platform_type if reg else spec["platform_hint"],
                 "discovery_strategy": reg.discovery_strategy if reg else None,
+                "communities_count": int(comm_cnt or 0),
+                "collections_count": int(coll_cnt or 0),
+                "selected_community_external_ids": list(extra.get("selected_community_external_ids") or []),
+                "selected_collection_external_ids": list(extra.get("selected_collection_external_ids") or []),
+            }
+        )
+
+    custom_repos_out: List[Dict[str, Any]] = []
+    for r in existing_repos:
+        nb = r.normalized_base_url or normalize_base_url(r.base_url)
+        if nb in preset_norms:
+            continue
+        extra = r.extra_config if isinstance(r.extra_config, dict) else {}
+        comm_cnt = db.query(func.count(Community.id)).filter(Community.repository_id == r.id).scalar() or 0
+        coll_cnt = db.query(func.count(Collection.id)).filter(Collection.repository_id == r.id).scalar() or 0
+        custom_repos_out.append(
+            {
+                "repository_id": r.id,
+                "key": f"repo_{r.id}",
+                "name": r.name,
+                "institution_canonical": r.institution_canonical or resolve_canonical_institution(base_url=r.base_url, fallback_name=r.name),
+                "short_name": (r.institution.short_name if r.institution and r.institution.short_name else None) or f"R{r.id}",
+                "country": (r.institution.country if r.institution and r.institution.country else "KE"),
+                "url": r.base_url,
+                "oai_pmh_url": r.oai_pmh_url,
+                "platform_detected": r.platform_type,
+                "discovery_strategy": r.discovery_strategy,
+                "registered": True,
+                "communities_count": int(comm_cnt),
+                "collections_count": int(coll_cnt),
+                "selected_community_external_ids": list(extra.get("selected_community_external_ids") or []),
+                "selected_collection_external_ids": list(extra.get("selected_collection_external_ids") or []),
             }
         )
 
     return {
         "kenyan_repositories": presets_out,
+        "custom_repositories": custom_repos_out,
         "disciplines": list(THESIS_DISCIPLINES),
         "doc_types": list(THESIS_DOC_TYPES),
         "target_presets": [200, 400, 600],
         "default_min_year": 2014,
         "default_max_year": 2020,
+    }
+
+
+def _register_or_get_campaign_repo(
+    db: Session,
+    *,
+    raw_url: str,
+    university_name: Optional[str] = None,
+    repository_name: Optional[str] = None,
+    country: Optional[str] = "KE",
+    oai_pmh_url: Optional[str] = None,
+    probe_live: bool = True,
+) -> Tuple[Repository, bool]:
+    """Validate and idempotently register a university repository URL for Thesis Campaigns."""
+    validated_url = validate_url(raw_url.strip())
+    norm_base = normalize_base_url(validated_url)
+    existing = (
+        db.query(Repository)
+        .filter(
+            (Repository.normalized_base_url == norm_base)
+            | (Repository.base_url == validated_url.rstrip("/"))
+            | (Repository.entry_url == validated_url)
+        )
+        .order_by(Repository.id.asc())
+        .first()
+    )
+    if existing:
+        if university_name and university_name.strip():
+            existing.institution_canonical = university_name.strip()[:255]
+        if oai_pmh_url and not existing.oai_pmh_url:
+            existing.oai_pmh_url = oai_pmh_url.strip()
+        return existing, False
+
+    canon_inst = (university_name or "").strip() or resolve_canonical_institution(
+        base_url=validated_url, fallback_name=repository_name
+    )
+    repo_name = (repository_name or "").strip() or f"{canon_inst} Institutional Repository"
+    platform_type = "dspace_5_6"
+    discovery_strategy = "oai_pmh"
+    api_base_url = None
+    detected_oai = oai_pmh_url.strip() if oai_pmh_url and oai_pmh_url.strip() else None
+
+    if probe_live:
+        try:
+            with SafeHttpClient(rate_limit_rps=4.0, timeout=8, respect_robots_txt=False) as client:
+                det = detect_repository_platform(validated_url, client)
+                if det.connection_ok:
+                    platform_type = det.platform_type
+                    discovery_strategy = det.discovery_strategy
+                    api_base_url = det.api_base_url
+                    detected_oai = det.oai_pmh_url or detected_oai
+                    if not (repository_name or "").strip() and det.repository_name and det.repository_name.lower() not in {"dspace", "ir library"}:
+                        repo_name = det.repository_name
+        except Exception:
+            pass
+
+    inst = get_or_create_institution(db, canon_inst, website_url=validated_url)
+    if country and not inst.country:
+        inst.country = country.strip().upper()[:8]
+
+    repo = Repository(
+        institution_id=inst.id,
+        institution_canonical=canon_inst,
+        name=repo_name[:255],
+        base_url=validated_url.rstrip("/"),
+        normalized_base_url=norm_base,
+        entry_url=validated_url,
+        scope_type="repository",
+        platform_type=platform_type,
+        discovery_strategy=discovery_strategy,
+        api_base_url=api_base_url,
+        oai_pmh_url=detected_oai,
+        concurrency_limit=2,
+        rate_limit_rps=0.5,
+        allowed_formats=["pdf"],
+        include_supplementary=False,
+        respect_robots_txt=True,
+        extra_config={},
+    )
+    db.add(repo)
+    db.flush()
+    return repo, True
+
+
+@router.post("/add-repository", status_code=status.HTTP_201_CREATED)
+def add_campaign_repository(
+    payload: AddCampaignRepositoryRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Register a single university repository URL directly from the Thesis Campaigns page."""
+    try:
+        repo, created = _register_or_get_campaign_repo(
+            db,
+            raw_url=payload.url,
+            university_name=payload.university_name,
+            repository_name=payload.repository_name,
+            country=payload.country,
+            oai_pmh_url=payload.oai_pmh_url,
+            probe_live=payload.probe_live,
+        )
+    except SecurityError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="campaign.repository_added",
+        resource_type="repository",
+        resource_id=str(repo.id),
+        request=request,
+        details={"url": repo.base_url, "institution": repo.institution_canonical, "created": created},
+    )
+    db.commit()
+    return {
+        "created": created,
+        "repository": {
+            "repository_id": repo.id,
+            "key": f"repo_{repo.id}",
+            "name": repo.name,
+            "institution_canonical": repo.institution_canonical,
+            "url": repo.base_url,
+            "platform_detected": repo.platform_type,
+            "oai_pmh_url": repo.oai_pmh_url,
+        },
+    }
+
+
+@router.get("/repositories-csv-template")
+def download_repositories_csv_template(_user: User = Depends(get_current_user)):
+    """Download a ready-to-fill CSV template for bulk-uploading university repository URLs."""
+    content = (
+        "university_name,repository_url,country,oai_pmh_url\n"
+        "Riara University,https://repository.riarauniversity.ac.ke,KE,\n"
+        "Mount Kenya University,https://erepository.mku.ac.ke,KE,\n"
+        "United States International University - Africa,https://erepo.usiu.ac.ke,KE,\n"
+        "Technical University of Kenya,http://repository.tukenya.ac.ke,KE,\n"
+        "Kabarak University,http://ir.kabarak.ac.ke,KE,\n"
+    )
+    return PlainTextResponse(
+        content=content,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="university_repositories_template.csv"'},
+    )
+
+
+@router.post("/import-repositories-csv")
+async def import_campaign_repositories_csv(
+    file: UploadFile = File(...),
+    probe_live: bool = False,
+    request: Request = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Bulk-import university repository URLs from a CSV file (with headers like
+    university_name, repository_url, country, oai_pmh_url — or plain 1-URL-per-line)."""
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded CSV file is empty.")
+    text_data = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+    lines = [ln.strip() for ln in text_data.splitlines() if ln.strip()]
+    if not lines:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No rows found in uploaded file.")
+
+    parsed_rows: List[Dict[str, Optional[str]]] = []
+    first_low = lines[0].lower()
+    has_header = any(tok in first_low for tok in ("url", "university", "institution", "repository", "name")) and not first_low.startswith("http")
+
+    if has_header:
+        reader = csv.DictReader(io.StringIO(text_data))
+        for row in reader:
+            norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            url_val = (
+                norm.get("repository_url")
+                or norm.get("url")
+                or norm.get("base_url")
+                or norm.get("repo_url")
+                or norm.get("link")
+                or ""
+            )
+            univ_val = (
+                norm.get("university_name")
+                or norm.get("university")
+                or norm.get("institution")
+                or norm.get("institution_canonical")
+                or norm.get("name")
+                or ""
+            )
+            country_val = norm.get("country") or "KE"
+            oai_val = norm.get("oai_pmh_url") or norm.get("oai_url") or ""
+            if url_val:
+                parsed_rows.append({"url": url_val, "university_name": univ_val or None, "country": country_val, "oai_pmh_url": oai_val or None})
+    else:
+        for ln in lines:
+            parts = [p.strip() for p in next(csv.reader([ln]))]
+            url_part = next((p for p in parts if p.lower().startswith(("http://", "https://"))), None)
+            if not url_part and parts:
+                url_part = parts[0]
+            univ_part = next((p for p in parts if p != url_part and p), None)
+            if url_part:
+                parsed_rows.append({"url": url_part, "university_name": univ_part, "country": "KE", "oai_pmh_url": None})
+
+    imported: List[Dict[str, Any]] = []
+    reused: List[Dict[str, Any]] = []
+    errors: List[Dict[str, str]] = []
+    seen_urls: set[str] = set()
+
+    for entry in parsed_rows:
+        u = (entry["url"] or "").strip()
+        if not u:
+            continue
+        if not u.lower().startswith(("http://", "https://")):
+            u = f"https://{u}"
+        if u.lower() in seen_urls:
+            continue
+        seen_urls.add(u.lower())
+        try:
+            repo, created = _register_or_get_campaign_repo(
+                db,
+                raw_url=u,
+                university_name=entry.get("university_name"),
+                country=entry.get("country") or "KE",
+                oai_pmh_url=entry.get("oai_pmh_url"),
+                probe_live=probe_live,
+            )
+            item = {
+                "repository_id": repo.id,
+                "key": f"repo_{repo.id}",
+                "name": repo.name,
+                "institution_canonical": repo.institution_canonical,
+                "url": repo.base_url,
+                "platform_detected": repo.platform_type,
+            }
+            if created:
+                imported.append(item)
+            else:
+                reused.append(item)
+        except Exception as exc:
+            errors.append({"url": u, "error": str(exc)})
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="campaign.repositories_csv_imported",
+        resource_type="repository",
+        request=request,
+        details={"filename": file.filename, "imported": len(imported), "reused": len(reused), "errors": len(errors)},
+    )
+    db.commit()
+    return {
+        "imported_count": len(imported),
+        "reused_count": len(reused),
+        "error_count": len(errors),
+        "imported": imported,
+        "reused": reused,
+        "errors": errors,
+    }
+
+
+def _build_community_tree_for_repo(db: Session, repo: Repository) -> Dict[str, Any]:
+    communities = db.query(Community).filter(Community.repository_id == repo.id).order_by(Community.name.asc()).all()
+    collections = db.query(Collection).filter(Collection.repository_id == repo.id).order_by(Collection.name.asc()).all()
+
+    colls_by_comm: Dict[Optional[int], List[Dict[str, Any]]] = {}
+    for col in collections:
+        colls_by_comm.setdefault(col.community_id, []).append(
+            {
+                "id": col.id,
+                "external_id": col.external_id,
+                "name": col.name,
+                "handle": col.handle,
+                "url": col.url,
+                "item_count": int(col.item_count or 0),
+            }
+        )
+
+    comm_nodes: Dict[int, Dict[str, Any]] = {}
+    for c in communities:
+        comm_nodes[c.id] = {
+            "id": c.id,
+            "external_id": c.external_id,
+            "parent_community_id": c.parent_community_id,
+            "name": c.name,
+            "handle": c.handle,
+            "url": c.url,
+            "subcommunities": [],
+            "collections": colls_by_comm.get(c.id, []),
+        }
+
+    roots: List[Dict[str, Any]] = []
+    for _cid, node in comm_nodes.items():
+        pid = node["parent_community_id"]
+        if pid and pid in comm_nodes:
+            comm_nodes[pid]["subcommunities"].append(node)
+        else:
+            roots.append(node)
+
+    extra = repo.extra_config if isinstance(repo.extra_config, dict) else {}
+    return {
+        "repository_id": repo.id,
+        "repository_name": repo.name,
+        "institution_canonical": repo.institution_canonical or resolve_canonical_institution(base_url=repo.base_url, fallback_name=repo.name),
+        "base_url": repo.base_url,
+        "platform_type": repo.platform_type,
+        "total_communities": len(communities),
+        "total_collections": len(collections),
+        "communities": roots,
+        "orphan_collections": colls_by_comm.get(None, []),
+        "selected_community_external_ids": list(extra.get("selected_community_external_ids") or []),
+        "selected_collection_external_ids": list(extra.get("selected_collection_external_ids") or []),
+    }
+
+
+@router.post("/repositories/explore-communities")
+def explore_repository_communities(
+    payload: ExploreCommunitiesRequest,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Live-discover and return a repository's Communities, Subcommunities, and Collections
+    so researchers can cherry-pick exact communities/collections (e.g. Theses & Dissertations)
+    before running a Thesis Campaign instead of blind full-repository scanning."""
+    repo: Optional[Repository] = None
+    if payload.repository_id:
+        repo = db.get(Repository, payload.repository_id)
+    elif payload.preset_key:
+        repos = ensure_kenyan_repositories_registered(
+            db,
+            selected_keys=[payload.preset_key],
+            custom_overrides={payload.preset_key: payload.url} if payload.url else None,
+        )
+        repo = repos[0] if repos else None
+    elif payload.url:
+        try:
+            repo, _created = _register_or_get_campaign_repo(db, raw_url=payload.url, probe_live=True)
+            db.commit()
+        except SecurityError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not repo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+
+    existing_count = (
+        (db.query(func.count(Community.id)).filter(Community.repository_id == repo.id).scalar() or 0)
+        + (db.query(func.count(Collection.id)).filter(Collection.repository_id == repo.id).scalar() or 0)
+    )
+    discovery_note = "Loaded cached community hierarchy."
+    if payload.refresh or existing_count == 0:
+        detection = _detection_from_repo(repo)
+        discovered_any = False
+        try:
+            with SafeHttpClient(rate_limit_rps=4.0, timeout=20, respect_robots_txt=False) as client:
+                # Re-detect if platform wasn't verified yet
+                try:
+                    det_live = detect_repository_platform(repo.base_url, client)
+                    if det_live.connection_ok and det_live.platform_type != "custom_web":
+                        repo.platform_type = det_live.platform_type
+                        repo.discovery_strategy = det_live.discovery_strategy
+                        repo.api_base_url = det_live.api_base_url or repo.api_base_url
+                        repo.oai_pmh_url = det_live.oai_pmh_url or repo.oai_pmh_url
+                        detection = det_live
+                except Exception:
+                    pass
+
+                adapter = get_adapter(detection, client)
+                hier = adapter.discover_hierarchy()
+                if hier.communities or hier.collections:
+                    persist_hierarchy(db, repo, hier)
+                    discovered_any = True
+                    discovery_note = f"Discovered {len(hier.communities)} communities and {len(hier.collections)} collections via {detection.platform_type}."
+
+                # Graceful OAI-PMH ListSets fallback if primary adapter returned 0 communities/collections
+                if not discovered_any and repo.oai_pmh_url:
+                    oai_det = PlatformDetectionResult(
+                        platform_type="oai_pmh",
+                        discovery_strategy="oai_pmh",
+                        base_url=repo.base_url,
+                        entry_url=repo.oai_pmh_url,
+                        scope_type="repository",
+                        repository_name=repo.name,
+                        institution_name=repo.institution_canonical or repo.name,
+                        oai_pmh_url=repo.oai_pmh_url,
+                    )
+                    oai_hier = OaiPmhAdapter(client, oai_det).discover_hierarchy()
+                    if oai_hier.communities or oai_hier.collections:
+                        persist_hierarchy(db, repo, oai_hier)
+                        discovered_any = True
+                        discovery_note = f"Discovered {len(oai_hier.communities)} communities and {len(oai_hier.collections)} OAI-PMH sets."
+                if not discovered_any:
+                    discovery_note = "Repository reachable, but no structured communities/collections were advertised by its API/OAI-PMH endpoint."
+        except Exception as exc:
+            discovery_note = f"Live hierarchy discovery warning: {str(exc)[:200]}"
+        db.commit()
+
+    tree = _build_community_tree_for_repo(db, repo)
+    tree["discovery_note"] = discovery_note
+    return tree
+
+
+@router.put("/repositories/{repo_id}/selected-communities")
+def save_repository_selected_communities(
+    repo_id: int,
+    payload: SaveRepositoryCommunitiesRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Persist the researcher's chosen communities & collections on a repository so every
+    campaign harvests ONLY from those selected academic communities/collections."""
+    repo = db.get(Repository, repo_id)
+    if not repo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found.")
+    extra = dict(repo.extra_config or {}) if isinstance(repo.extra_config, dict) else {}
+    extra["selected_community_external_ids"] = sorted({x.strip() for x in payload.community_external_ids if x and x.strip()})
+    extra["selected_collection_external_ids"] = sorted({x.strip() for x in payload.collection_external_ids if x and x.strip()})
+    repo.extra_config = extra
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="campaign.repository_communities_selected",
+        resource_type="repository",
+        resource_id=str(repo.id),
+        request=request,
+        details={
+            "communities": len(extra["selected_community_external_ids"]),
+            "collections": len(extra["selected_collection_external_ids"]),
+        },
+    )
+    db.commit()
+    return {
+        "repository_id": repo.id,
+        "selected_community_external_ids": extra["selected_community_external_ids"],
+        "selected_collection_external_ids": extra["selected_collection_external_ids"],
     }
 
 
@@ -495,16 +1002,41 @@ def create_campaign(
     if payload.min_year > payload.max_year:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="min_year cannot exceed max_year.")
 
-    repo_ids = list(payload.repository_ids or [])
-    if not repo_ids:
-        repos = ensure_kenyan_repositories_registered(
+    repo_ids: List[int] = list(payload.repository_ids or [])
+    if payload.preset_keys:
+        preset_repos = ensure_kenyan_repositories_registered(
             db,
             selected_keys=payload.preset_keys,
             custom_overrides=payload.url_overrides,
         )
-        repo_ids = [r.id for r in repos]
+        for r in preset_repos:
+            if r.id not in repo_ids:
+                repo_ids.append(r.id)
+    elif not repo_ids:
+        preset_repos = ensure_kenyan_repositories_registered(
+            db,
+            selected_keys=None,
+            custom_overrides=payload.url_overrides,
+        )
+        repo_ids = [r.id for r in preset_repos]
     if not repo_ids:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Select at least one repository.")
+
+    # Merge explicit per-repo community/collection scope selections with saved repository defaults
+    scopes_by_repo: Dict[str, Dict[str, List[str]]] = dict(payload.selected_scopes_by_repo or {})
+    for rid in repo_ids:
+        r_obj = db.get(Repository, rid)
+        if not r_obj:
+            continue
+        r_key = str(rid)
+        if r_key not in scopes_by_repo and isinstance(r_obj.extra_config, dict):
+            sc_comm = list(r_obj.extra_config.get("selected_community_external_ids") or [])
+            sc_coll = list(r_obj.extra_config.get("selected_collection_external_ids") or [])
+            if sc_comm or sc_coll:
+                scopes_by_repo[r_key] = {
+                    "community_external_ids": sc_comm,
+                    "collection_external_ids": sc_coll,
+                }
 
     d_quotas, t_quotas = build_default_quotas(
         payload.target_total_docs,
@@ -527,6 +1059,7 @@ def create_campaign(
         discipline_quotas=d_quotas,
         doc_type_quotas=t_quotas,
         institution_caps=payload.institution_caps or {},
+        progress_snapshot={"selected_scopes_by_repo": scopes_by_repo} if scopes_by_repo else {},
         created_by_user_id=user.id,
     )
     db.add(c)

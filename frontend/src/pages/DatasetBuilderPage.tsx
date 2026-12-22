@@ -23,7 +23,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { apiDownloadBlob, apiRequest, formatBytes, getToken } from '../lib/api';
+import { apiDownloadBlob, apiRequest, formatBytes, getToken, triggerBrowserDownload } from '../lib/api';
 import { StatusBadge } from '../components/StatusBadge';
 import {
   FeatureDimensionDef,
@@ -49,6 +49,8 @@ function formatFeatureName(col: string): string {
 
 export const DatasetBuilderPage: React.FC = () => {
   const [datasets, setDatasets] = useState<ResearchDataset[]>([]);
+  const [campaigns, setCampaigns] = useState<any[]>([]);
+  const [campaignDlBusy, setCampaignDlBusy] = useState<string | null>(null);
   const [repos, setRepos] = useState<Repository[]>([]);
   const [selectedDataset, setSelectedDataset] = useState<ResearchDataset | null>(null);
   const [activeTab, setActiveTab] = useState<'documents' | 'analysis' | 'members'>('documents');
@@ -136,7 +138,78 @@ export const DatasetBuilderPage: React.FC = () => {
   useEffect(() => {
     loadDatasets(true);
     apiRequest<Repository[]>('/api/repositories').then(setRepos).catch(() => {});
+    apiRequest<any[]>('/api/campaigns').then((list) => setCampaigns(list || [])).catch(() => {});
   }, []);
+
+  const handleDownloadCampaignPdfs = async (camp: any, scope: 'included' | 'all_downloaded' = 'all_downloaded') => {
+    setError(null);
+    setCampaignDlBusy(`pdfs_${camp.id}`);
+    try {
+      const tkt = await apiRequest<any>(`/api/campaigns/${camp.id}/download-documents-ticket`, {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      });
+      triggerBrowserDownload(tkt.download_url, tkt.filename);
+      setStatusBanner(
+        `Streaming ${tkt.file_count.toLocaleString()} harvested document(s) from campaign "${camp.name}" (${formatBytes(tkt.estimated_zip_bytes)}) directly to your computer.`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setCampaignDlBusy(null);
+    }
+  };
+
+  const handleDownloadCampaignBundle = async (camp: any) => {
+    setError(null);
+    setCampaignDlBusy(`bundle_${camp.id}`);
+    try {
+      if (camp.has_thesis_bundle) {
+        const cached = await apiRequest<any>(`/api/campaigns/${camp.id}/bundle-download-link`);
+        triggerBrowserDownload(cached.download_url, cached.filename);
+        setStatusBanner(
+          `Streaming MSc Thesis Bundle for "${camp.name}" (${formatBytes(cached.bundle_zip_size_bytes)}) directly to your computer.`
+        );
+        return;
+      }
+      const res = await apiRequest<any>(`/api/campaigns/${camp.id}/export-thesis-bundle`, {
+        method: 'POST',
+        body: JSON.stringify({ upload_word_cap: 6000, upload_batch_size: 25 }),
+      });
+      triggerBrowserDownload(res.download_url, res.filename);
+      setStatusBanner(
+        `Built & streaming MSc Thesis Bundle for "${camp.name}" (${res.included_count} included docs, ${formatBytes(res.bundle_zip_size_bytes)}).`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setCampaignDlBusy(null);
+    }
+  };
+
+  const handleDownloadCampaignFeaturesCsv = async (camp: any) => {
+    setError(null);
+    setCampaignDlBusy(`csv_${camp.id}`);
+    try {
+      const link = await apiRequest<any>('/api/features/export-csv-link', {
+        method: 'POST',
+        body: JSON.stringify({
+          campaign_id: camp.id,
+          included_only: false,
+          extracted_only: false,
+          include_internal_ai: true,
+        }),
+      });
+      triggerBrowserDownload(link.download_url, link.filename);
+      setStatusBanner(
+        `Streaming Master Features & AI Detectors CSV for "${camp.name}" (${link.row_count.toLocaleString()} docs x ${link.column_count} columns).`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setCampaignDlBusy(null);
+    }
+  };
 
   const loadDocumentExcerpts = async (ds: ResearchDataset, pageNum = docPage) => {
     setDocLoading(true);
@@ -464,6 +537,73 @@ export const DatasetBuilderPage: React.FC = () => {
           </button>
         </div>
       )}
+
+      {/* Thesis Campaigns Direct Dataset & Document Downloads */}
+      <div className="card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+              Thesis Campaigns — Download Harvested Campaign Datasets
+            </h2>
+            <p className="text-xs text-slate-500">
+              Download original harvested PDFs, complete MSc Thesis Bundles (corpus metadata, View A text, Turnitin/DrillBit DOCX batches), or Master 289-Column Features &amp; AI CSVs directly from any Thesis Campaign.
+            </p>
+          </div>
+          <span className="font-mono text-xs text-slate-500">{campaigns.length} campaign(s)</span>
+        </div>
+        {campaigns.length === 0 ? (
+          <div className="px-5 py-6 text-center text-xs text-slate-400">
+            No Thesis Campaigns launched yet. Create one on the Thesis Campaigns page to download campaign datasets here.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {campaigns.map((camp) => (
+              <div key={camp.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 text-xs hover:bg-slate-50 dark:hover:bg-slate-900/40">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-900 dark:text-white">
+                      #{camp.id}: {camp.name}
+                    </span>
+                    <StatusBadge status={camp.status} />
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                    Years: {camp.min_year}–{camp.max_year} · Target: {camp.target_total_docs} · Included: {camp.included_count ?? camp.progress_snapshot?.admitted_total ?? 0} · Repos: {(camp.repository_ids || []).length}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={campaignDlBusy === `pdfs_${camp.id}`}
+                    onClick={() => handleDownloadCampaignPdfs(camp, 'all_downloaded')}
+                    className="btn-primary bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs"
+                  >
+                    {campaignDlBusy === `pdfs_${camp.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                    Download All PDFs (ZIP)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={campaignDlBusy === `bundle_${camp.id}`}
+                    onClick={() => handleDownloadCampaignBundle(camp)}
+                    className="btn-secondary px-3 py-1.5 text-xs"
+                  >
+                    {campaignDlBusy === `bundle_${camp.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FolderArchive className="h-3.5 w-3.5" />}
+                    MSc Thesis Bundle (ZIP)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={campaignDlBusy === `csv_${camp.id}`}
+                    onClick={() => handleDownloadCampaignFeaturesCsv(camp)}
+                    className="btn-secondary px-3 py-1.5 text-xs"
+                  >
+                    {campaignDlBusy === `csv_${camp.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FileSpreadsheet className="h-3.5 w-3.5" />}
+                    Features &amp; AI CSV
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Collapsible Dataset Creation Form */}
       {showCreateForm && (

@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BarChart3,
   BookOpen,
   CheckCircle2,
@@ -16,6 +19,7 @@ import {
   Search,
   ShieldAlert,
   SlidersHorizontal,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
@@ -70,16 +74,36 @@ export const FeatureExtractorPage: React.FC = () => {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
 
-  // Scope filters & options
+  // Scope filters, data-cleaning criteria & sorting
   const [search, setSearch] = useState('');
   const [repoFilter, setRepoFilter] = useState('');
   const [campaignFilter, setCampaignFilter] = useState('');
   const [includedOnly, setIncludedOnly] = useState(false);
   const [forceReextract, setForceReextract] = useState(false);
   const [includeInternalAiCsv, setIncludeInternalAiCsv] = useState(true);
-  const [sortBy, setSortBy] = useState<'recent' | 'ai_score_desc' | 'ai_score_asc'>('ai_score_desc');
+  const [sortBy, setSortBy] = useState<string>('ai_score');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [highAiThreshold, setHighAiThreshold] = useState<number>(50);
   const [filterHighAiOnly, setFilterHighAiOnly] = useState(false);
+
+  // Pre-scan data-cleaning filters (size KB, word count, year, non-academic junk)
+  const [minSizeKb, setMinSizeKb] = useState('');
+  const [maxSizeKb, setMaxSizeKb] = useState('');
+  const [minWords, setMinWords] = useState('');
+  const [maxWords, setMaxWords] = useState('');
+  const [minYear, setMinYear] = useState('');
+  const [maxYear, setMaxYear] = useState('');
+  const [missingOrPostDate, setMissingOrPostDate] = useState(false);
+  const [nonAcademicOnly, setNonAcademicOnly] = useState(false);
+
+  // Multi-select & bulk delete state
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [selectAllMatching, setSelectAllMatching] = useState(false);
+  const [deletingBulk, setDeletingBulk] = useState(false);
+
+  // Editable document metadata inside Inspector Modal
+  const [metaForm, setMetaForm] = useState<Record<string, string>>({});
+  const [savingMeta, setSavingMeta] = useState(false);
 
   // Active tab
   const [activeTab, setActiveTab] = useState<'documents' | 'report' | 'detectors'>('documents');
@@ -133,9 +157,129 @@ export const FeatureExtractorPage: React.FC = () => {
       qs.set('page', String(page));
       qs.set('page_size', String(pageSize));
       qs.set('sort_by', sortBy);
+      qs.set('sort_dir', sortDir);
       if (filterHighAiOnly) qs.set('min_internal_ai_pct', String(highAiThreshold));
+      if (minSizeKb.trim() !== '') qs.set('min_size_kb', minSizeKb.trim());
+      if (maxSizeKb.trim() !== '') qs.set('max_size_kb', maxSizeKb.trim());
+      if (minWords.trim() !== '') qs.set('min_words', minWords.trim());
+      if (maxWords.trim() !== '') qs.set('max_words', maxWords.trim());
+      if (minYear.trim() !== '') qs.set('min_year', minYear.trim());
+      if (maxYear.trim() !== '') qs.set('max_year', maxYear.trim());
+      if (missingOrPostDate) qs.set('missing_or_post_cutoff_date', 'true');
+      if (nonAcademicOnly) qs.set('non_academic_only', 'true');
     }
     return qs.toString();
+  };
+
+  const toggleSortColumn = (col: string) => {
+    setPage(1);
+    if (sortBy === col) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(col);
+      setSortDir(col === 'file_name' || col === 'university' ? 'asc' : 'desc');
+    }
+  };
+
+  const renderSortIcon = (col: string) => {
+    if (sortBy !== col) return <ArrowUpDown className="h-3 w-3 opacity-40" />;
+    return sortDir === 'asc' ? (
+      <ArrowUp className="h-3 w-3 text-brand-600" />
+    ) : (
+      <ArrowDown className="h-3 w-3 text-brand-600" />
+    );
+  };
+
+  const resetCleaningFilters = () => {
+    setSearch('');
+    setRepoFilter('');
+    setCampaignFilter('');
+    setIncludedOnly(false);
+    setFilterHighAiOnly(false);
+    setMinSizeKb('');
+    setMaxSizeKb('');
+    setMinWords('');
+    setMaxWords('');
+    setMinYear('');
+    setMaxYear('');
+    setMissingOrPostDate(false);
+    setNonAcademicOnly(false);
+    setSelectedIds(new Set());
+    setSelectAllMatching(false);
+    setPage(1);
+  };
+
+  const toggleSelectRow = (id: number) => {
+    setSelectAllMatching(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectPage = () => {
+    const pageIds = docs.map((d) => d.document_file_id);
+    const allSelectedOnPage = pageIds.length > 0 && pageIds.every((id) => selectedIds.has(id));
+    setSelectAllMatching(false);
+    if (allSelectedOnPage) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(pageIds));
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const countToDelete = selectAllMatching ? total : selectedIds.size;
+    if (countToDelete === 0) return;
+    const confirmed = window.confirm(
+      selectAllMatching
+        ? `Permanently delete ALL ${total.toLocaleString()} document(s) matching your current filter criteria (from both database and disk)? This cannot be undone.`
+        : `Permanently delete ${selectedIds.size.toLocaleString()} selected document(s) from database and disk? This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    setDeletingBulk(true);
+    setError(null);
+    try {
+      const payload: Record<string, any> = {
+        delete_all_matching: selectAllMatching,
+        delete_disk_files: true,
+      };
+      if (selectAllMatching) {
+        if (repoFilter) payload.repository_id = Number(repoFilter);
+        if (campaignFilter) payload.campaign_id = Number(campaignFilter);
+        if (includedOnly) payload.included_only = true;
+        if (search.trim()) payload.search = search.trim();
+        if (filterHighAiOnly) payload.min_internal_ai_pct = highAiThreshold;
+        if (minSizeKb.trim() !== '') payload.min_size_kb = Number(minSizeKb);
+        if (maxSizeKb.trim() !== '') payload.max_size_kb = Number(maxSizeKb);
+        if (minWords.trim() !== '') payload.min_words = Number(minWords);
+        if (maxWords.trim() !== '') payload.max_words = Number(maxWords);
+        if (minYear.trim() !== '') payload.min_year = Number(minYear);
+        if (maxYear.trim() !== '') payload.max_year = Number(maxYear);
+        if (missingOrPostDate) payload.missing_or_post_cutoff_date = true;
+        if (nonAcademicOnly) payload.non_academic_only = true;
+      } else {
+        payload.document_ids = Array.from(selectedIds);
+      }
+
+      const res = await apiRequest<any>('/api/features/documents/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setSelectedIds(new Set());
+      setSelectAllMatching(false);
+      setStatusBanner(
+        `Cleaned dataset: permanently deleted ${res.deleted_documents.toLocaleString()} document(s) and ${res.deleted_disk_files.toLocaleString()} file(s) (${formatBytes(res.freed_bytes)} freed).`
+      );
+      await loadData();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setDeletingBulk(false);
+    }
   };
 
   const loadMetadataSources = async () => {
@@ -223,7 +367,25 @@ export const FeatureExtractorPage: React.FC = () => {
 
   useEffect(() => {
     loadData();
-  }, [page, pageSize, repoFilter, campaignFilter, includedOnly, sortBy, filterHighAiOnly, highAiThreshold]);
+  }, [
+    page,
+    pageSize,
+    repoFilter,
+    campaignFilter,
+    includedOnly,
+    sortBy,
+    sortDir,
+    filterHighAiOnly,
+    highAiThreshold,
+    minSizeKb,
+    maxSizeKb,
+    minWords,
+    maxWords,
+    minYear,
+    maxYear,
+    missingOrPostDate,
+    nonAcademicOnly,
+  ]);
 
   const handleStartExtraction = async () => {
     setError(null);
@@ -486,10 +648,48 @@ export const FeatureExtractorPage: React.FC = () => {
         copyleaks_ai_pct: ds.copyleaks_ai_pct !== '' && ds.copyleaks_ai_pct !== undefined ? String(ds.copyleaks_ai_pct) : '',
         detector_notes: ds.detector_notes || '',
       });
+      setMetaForm({
+        document_title: detail.document_title || '',
+        original_filename: detail.file_name || '',
+        university: detail.university || '',
+        date_published: detail.date_published || '',
+        discipline: detail.discipline || '',
+        doc_type: detail.doc_type || '',
+        eligibility_status: detail.eligibility_status || 'INCLUDED',
+      });
     } catch (err: any) {
       setError(err.message);
     } finally {
       setLoadingDetail(false);
+    }
+  };
+
+  const handleSaveMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!inspectDetail) return;
+    setSavingMeta(true);
+    setError(null);
+    try {
+      const updated = await apiRequest<any>(`/api/features/documents/${inspectDetail.document_file_id}/metadata`, {
+        method: 'PATCH',
+        body: JSON.stringify(metaForm),
+      });
+      setInspectDetail({
+        ...inspectDetail,
+        file_name: updated.file_name,
+        document_title: updated.document_title,
+        university: updated.university,
+        date_published: updated.date_published,
+        discipline: updated.discipline,
+        doc_type: updated.doc_type,
+        eligibility_status: updated.eligibility_status,
+      });
+      setStatusBanner(`Updated metadata for ${updated.file_name} (${updated.university}, Pub: ${updated.date_published || 'Unknown'}).`);
+      await loadData();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingMeta(false);
     }
   };
 
@@ -830,22 +1030,173 @@ export const FeatureExtractorPage: React.FC = () => {
             ))}
           </select>
           <select
-            value={sortBy}
+            value={`${sortBy}:${sortDir}`}
             onChange={(e) => {
-              setSortBy(e.target.value as any);
+              const [col, dir] = e.target.value.split(':');
+              setSortBy(col);
+              setSortDir((dir as 'asc' | 'desc') || 'desc');
               setPage(1);
             }}
             className="input-field text-xs"
           >
-            <option value="ai_score_desc">Sort: Highest AI Score First</option>
-            <option value="recent">Sort: Most Recently Processed</option>
-            <option value="ai_score_asc">Sort: Lowest AI Score First</option>
+            <option value="ai_score:desc">Sort: Highest AI Score First</option>
+            <option value="ai_score:asc">Sort: Lowest AI Score First</option>
+            <option value="file_size:asc">Sort: Smallest File Size First (Clean Junk)</option>
+            <option value="file_size:desc">Sort: Largest File Size First</option>
+            <option value="word_count:asc">Sort: Fewest Words First (Abstracts/Scans)</option>
+            <option value="word_count:desc">Sort: Most Words First</option>
+            <option value="date_published:desc">Sort: Newest Publication Year First</option>
+            <option value="date_published:asc">Sort: Oldest Publication Year First</option>
+            <option value="university:asc">Sort: University (A-Z)</option>
+            <option value="recent:desc">Sort: Most Recently Processed</option>
           </select>
           <div className="flex gap-2">
             <button type="submit" className="btn-primary flex-1 text-xs">Filter</button>
             <button type="button" onClick={loadData} className="btn-secondary px-2.5 text-xs" title="Refresh">
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             </button>
+          </div>
+        </div>
+
+        {/* Pre-Scan Data Cleaning Filters: Size (KB), Word Count, Publication Year & Junk Presets */}
+        <div className="rounded-lg border border-amber-200/80 bg-amber-50/40 p-3 dark:border-amber-900/50 dark:bg-amber-950/20 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-amber-900 dark:text-amber-200">
+              Pre-Scan Data Cleaning Filters (Filter by Size, Words, Date or Junk &amp; Bulk-Delete)
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => {
+                  setMinSizeKb('');
+                  setMaxSizeKb('100');
+                  setSortBy('file_size');
+                  setSortDir('asc');
+                  setPage(1);
+                }}
+                className="rounded border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+              >
+                &lt; 100 KB (Small/Junk)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMinWords('');
+                  setMaxWords('500');
+                  setSortBy('word_count');
+                  setSortDir('asc');
+                  setPage(1);
+                }}
+                className="rounded border border-amber-300 bg-white px-2 py-0.5 font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200"
+              >
+                &lt; 500 Words (Abstracts/Scans)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNonAcademicOnly((v) => !v);
+                  setPage(1);
+                }}
+                className={`rounded border px-2 py-0.5 font-medium ${
+                  nonAcademicOnly
+                    ? 'border-red-600 bg-red-600 text-white'
+                    : 'border-amber-300 bg-white text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200'
+                }`}
+              >
+                Fee / Tender / Form Junk
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMissingOrPostDate((v) => !v);
+                  setPage(1);
+                }}
+                className={`rounded border px-2 py-0.5 font-medium ${
+                  missingOrPostDate
+                    ? 'border-red-600 bg-red-600 text-white'
+                    : 'border-amber-300 bg-white text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200'
+                }`}
+              >
+                Post-2020 / Undated
+              </button>
+              <button
+                type="button"
+                onClick={resetCleaningFilters}
+                className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+              >
+                Reset Filters
+              </button>
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+            <input
+              type="number"
+              min={0}
+              placeholder="Min Size (KB)"
+              value={minSizeKb}
+              onChange={(e) => {
+                setMinSizeKb(e.target.value);
+                setPage(1);
+              }}
+              className="input-field font-mono text-xs"
+            />
+            <input
+              type="number"
+              min={0}
+              placeholder="Max Size (KB, e.g. 100)"
+              value={maxSizeKb}
+              onChange={(e) => {
+                setMaxSizeKb(e.target.value);
+                setPage(1);
+              }}
+              className="input-field font-mono text-xs"
+            />
+            <input
+              type="number"
+              min={0}
+              placeholder="Min Words"
+              value={minWords}
+              onChange={(e) => {
+                setMinWords(e.target.value);
+                setPage(1);
+              }}
+              className="input-field font-mono text-xs"
+            />
+            <input
+              type="number"
+              min={0}
+              placeholder="Max Words (e.g. 500)"
+              value={maxWords}
+              onChange={(e) => {
+                setMaxWords(e.target.value);
+                setPage(1);
+              }}
+              className="input-field font-mono text-xs"
+            />
+            <input
+              type="number"
+              min={1900}
+              max={2030}
+              placeholder="Min Pub Year"
+              value={minYear}
+              onChange={(e) => {
+                setMinYear(e.target.value);
+                setPage(1);
+              }}
+              className="input-field font-mono text-xs"
+            />
+            <input
+              type="number"
+              min={1900}
+              max={2030}
+              placeholder="Max Pub Year"
+              value={maxYear}
+              onChange={(e) => {
+                setMaxYear(e.target.value);
+                setPage(1);
+              }}
+              className="input-field font-mono text-xs"
+            />
           </div>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600 dark:text-slate-400">
@@ -937,15 +1288,92 @@ export const FeatureExtractorPage: React.FC = () => {
       {/* TAB 1: Documents Table */}
       {activeTab === 'documents' && (
         <div className="card overflow-hidden">
+          {/* Bulk Selection & Delete Action Bar */}
+          {(selectedIds.size > 0 || selectAllMatching || total > 0) && (selectedIds.size > 0 || selectAllMatching) && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-200 bg-rose-50/80 px-4 py-2.5 text-xs dark:border-rose-900 dark:bg-rose-950/40">
+              <div className="flex flex-wrap items-center gap-3 text-rose-900 dark:text-rose-200">
+                <span className="font-semibold">
+                  {selectAllMatching
+                    ? `All ${total.toLocaleString()} document(s) matching current filter selected`
+                    : `${selectedIds.size.toLocaleString()} document(s) selected on this page`}
+                </span>
+                {!selectAllMatching && total > selectedIds.size && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectAllMatching(true)}
+                    className="font-semibold underline hover:text-rose-700"
+                  >
+                    Select all {total.toLocaleString()} document(s) matching this filter across all pages
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedIds(new Set());
+                    setSelectAllMatching(false);
+                  }}
+                  className="text-slate-600 underline hover:text-slate-800 dark:text-slate-400"
+                >
+                  Clear selection
+                </button>
+              </div>
+              <button
+                type="button"
+                disabled={deletingBulk}
+                onClick={handleBulkDelete}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {deletingBulk ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Trash2 className="h-3.5 w-3.5" />}
+                Delete Selected ({(selectAllMatching ? total : selectedIds.size).toLocaleString()}) Permanently
+              </button>
+            </div>
+          )}
+
           <div className="overflow-x-auto">
             <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
               <thead className="bg-slate-50 text-left font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950">
                 <tr>
-                  <th className="px-4 py-3">File Name &amp; Title</th>
-                  <th className="px-3 py-3">University &amp; Date</th>
-                  <th className="px-3 py-3">All AI Detector Scores</th>
+                  <th className="w-10 px-3 py-3">
+                    <input
+                      type="checkbox"
+                      checked={docs.length > 0 && docs.every((d) => selectAllMatching || selectedIds.has(d.document_file_id))}
+                      onChange={toggleSelectPage}
+                      title="Select all rows on this page"
+                      className="rounded border-slate-300 text-brand-600"
+                    />
+                  </th>
+                  <th className="px-3 py-3">
+                    <button type="button" onClick={() => toggleSortColumn('file_name')} className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white">
+                      File Name &amp; Title {renderSortIcon('file_name')}
+                    </button>
+                  </th>
+                  <th className="px-3 py-3">
+                    <div className="flex items-center gap-2">
+                      <button type="button" onClick={() => toggleSortColumn('university')} className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white">
+                        University {renderSortIcon('university')}
+                      </button>
+                      <span>/</span>
+                      <button type="button" onClick={() => toggleSortColumn('date_published')} className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white">
+                        Date {renderSortIcon('date_published')}
+                      </button>
+                    </div>
+                  </th>
+                  <th className="px-3 py-3 text-right">
+                    <button type="button" onClick={() => toggleSortColumn('file_size')} className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white">
+                      Size {renderSortIcon('file_size')}
+                    </button>
+                  </th>
+                  <th className="px-3 py-3 text-right">
+                    <button type="button" onClick={() => toggleSortColumn('word_count')} className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white">
+                      Words {renderSortIcon('word_count')}
+                    </button>
+                  </th>
+                  <th className="px-3 py-3">
+                    <button type="button" onClick={() => toggleSortColumn('ai_score')} className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white">
+                      All AI Detector Scores {renderSortIcon('ai_score')}
+                    </button>
+                  </th>
                   <th className="px-3 py-3">Model Sub-Features &amp; Causes</th>
-                  <th className="px-3 py-3">Stylometrics &amp; KE/L2</th>
                   <th className="px-3 py-3">5 External Detectors</th>
                   <th className="px-3 py-3 text-right">Inspect &amp; AI Scan</th>
                 </tr>
@@ -953,7 +1381,7 @@ export const FeatureExtractorPage: React.FC = () => {
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {docs.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-6 py-10 text-center text-slate-400">
+                    <td colSpan={9} className="px-6 py-10 text-center text-slate-400">
                       No documents match the current filters.
                     </td>
                   </tr>
@@ -964,9 +1392,20 @@ export const FeatureExtractorPage: React.FC = () => {
                     const aiSum = d.internal_ai_summary || {};
                     const hasFeats = Boolean(d.has_current_features);
                     const hasAi = d.internal_ai_score_pct !== null && d.internal_ai_score_pct !== undefined;
+                    const isChecked = selectAllMatching || selectedIds.has(d.document_file_id);
+                    const sizeBytes = Number(d.file_size_bytes || 0);
+                    const wordCnt = Number(d.word_count || sf.word_count || 0);
                     return (
-                      <tr key={d.document_file_id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="max-w-xs px-4 py-3">
+                      <tr key={d.document_file_id} className={`${isChecked ? 'bg-rose-50/40 dark:bg-rose-950/20' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'}`}>
+                        <td className="px-3 py-3">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleSelectRow(d.document_file_id)}
+                            className="rounded border-slate-300 text-rose-600"
+                          />
+                        </td>
+                        <td className="max-w-xs px-3 py-3">
                           <div className="truncate font-mono text-[11px] font-semibold text-brand-700 dark:text-brand-300" title={d.file_name}>
                             {d.file_name}
                           </div>
@@ -979,7 +1418,25 @@ export const FeatureExtractorPage: React.FC = () => {
                         </td>
                         <td className="whitespace-nowrap px-3 py-3">
                           <div className="font-medium text-slate-900 dark:text-white">{d.university}</div>
-                          <div className="font-mono text-[11px] text-slate-500">Pub: {d.date_published || 'Unknown'}</div>
+                          <div className={`font-mono text-[11px] ${!d.year_published || d.year_published > 2020 ? 'font-semibold text-amber-700 dark:text-amber-300' : 'text-slate-500'}`}>
+                            Pub: {d.date_published || 'Unknown'}
+                          </div>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3 text-right font-mono text-[11px]">
+                          <span className={sizeBytes > 0 && sizeBytes < 100 * 1024 ? 'rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-200' : 'text-slate-700 dark:text-slate-300'}>
+                            {sizeBytes > 0 ? formatBytes(sizeBytes) : '—'}
+                          </span>
+                          {d.page_count ? <div className="text-[10px] text-slate-400">{d.page_count}p</div> : null}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-3 text-right font-mono text-[11px]">
+                          <span className={wordCnt < 500 ? 'rounded bg-amber-100 px-1.5 py-0.5 font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-200' : 'font-semibold text-slate-800 dark:text-slate-200'}>
+                            {wordCnt.toLocaleString()}
+                          </span>
+                          {hasFeats && (
+                            <div className="text-[10px] text-slate-400">
+                              CV:{Number(sf.burstiness_cv || 0).toFixed(2)} · F:{Number(sf.heylighen_formality_f || 0).toFixed(0)}
+                            </div>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-3">
                           {hasAi ? (
@@ -1023,7 +1480,7 @@ export const FeatureExtractorPage: React.FC = () => {
                             <span className="text-[11px] text-slate-400">Not scanned</span>
                           )}
                         </td>
-                        <td className="max-w-[230px] px-3 py-3 text-[10px]">
+                        <td className="max-w-[220px] px-3 py-3 text-[10px]">
                           {hasAi ? (
                             <div className="space-y-1">
                               <div className="font-mono text-slate-700 dark:text-slate-200">
@@ -1037,7 +1494,7 @@ export const FeatureExtractorPage: React.FC = () => {
                                   {aiSum.top_ai_causes.slice(0, 2).map((c: any, idx: number) => (
                                     <span
                                       key={idx}
-                                      className="inline-block truncate max-w-[210px] rounded bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                      className="inline-block truncate max-w-[205px] rounded bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
                                       title={`${c.label}: ${c.value} (${c.level}) — pushed AI score UP`}
                                     >
                                       + {c.label}: {c.value}
@@ -1052,25 +1509,11 @@ export const FeatureExtractorPage: React.FC = () => {
                               )}
                             </div>
                           ) : hasFeats ? (
-                            <div className="font-mono">
-                              <div>{Number(sf.word_count || 0).toLocaleString()}w · {sf.sentence_count}s</div>
-                              <div className="text-slate-400">CV:{Number(sf.burstiness_cv || 0).toFixed(2)}</div>
+                            <div className="font-mono text-slate-500">
+                              MTLD:{Number(sf.mtld || 0).toFixed(1)} · KE:{Number(sf.ke_formulaic_thesis_phrases_per_1k || 0).toFixed(1)}/1k
                             </div>
                           ) : (
                             <span className="text-slate-400">{d.feature_extraction_error ? 'Error' : 'Pending'}</span>
-                          )}
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[10px]">
-                          {hasFeats ? (
-                            <>
-                              <div>{Number(sf.word_count || 0).toLocaleString()}w · CV:{Number(sf.burstiness_cv || 0).toFixed(2)} · Fano:{Number(sf.burstiness_fano || 0).toFixed(1)}</div>
-                              <div>MTLD:{Number(sf.mtld || 0).toFixed(1)} · F:{Number(sf.heylighen_formality_f || 0).toFixed(1)}</div>
-                              <div className="text-slate-400">
-                                KE:{Number(sf.ke_formulaic_thesis_phrases_per_1k || 0).toFixed(1)}/1k · UK:{Number(sf.ke_british_spelling_per_1k || 0).toFixed(1)}/1k
-                              </div>
-                            </>
-                          ) : (
-                            <span className="text-slate-400">—</span>
                           )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-3 font-mono text-[10px]">
@@ -1938,6 +2381,73 @@ export const FeatureExtractorPage: React.FC = () => {
               </div>
             ) : (
               <div className="flex-1 space-y-6 overflow-y-auto p-6 text-xs">
+                {/* Editable Document Metadata Panel */}
+                <form onSubmit={handleSaveMetadata} className="rounded-lg border border-slate-200 bg-slate-50/70 p-4 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="font-semibold text-slate-900 dark:text-white">
+                      Edit Document Metadata (Title, University, Publication Date, Discipline &amp; Level)
+                    </h4>
+                    <button type="submit" disabled={savingMeta} className="btn-secondary px-3 py-1 text-xs">
+                      {savingMeta ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                      Save Metadata
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                    <div className="sm:col-span-2">
+                      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">Document Title</label>
+                      <input
+                        type="text"
+                        value={metaForm.document_title ?? ''}
+                        onChange={(e) => setMetaForm({ ...metaForm, document_title: e.target.value })}
+                        className="input-field text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">Publication Date / Year</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. 2018 or 2018-06-15"
+                        value={metaForm.date_published ?? ''}
+                        onChange={(e) => setMetaForm({ ...metaForm, date_published: e.target.value })}
+                        className="input-field font-mono text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">University</label>
+                      <input
+                        type="text"
+                        value={metaForm.university ?? ''}
+                        onChange={(e) => setMetaForm({ ...metaForm, university: e.target.value })}
+                        className="input-field text-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">Academic Discipline</label>
+                      <select
+                        value={metaForm.discipline ?? ''}
+                        onChange={(e) => setMetaForm({ ...metaForm, discipline: e.target.value })}
+                        className="input-field text-xs"
+                      >
+                        {DISCIPLINE_OPTIONS.map((opt) => (
+                          <option key={opt || 'unassigned'} value={opt}>{opt || 'Unassigned'}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-slate-300">Document Level</label>
+                      <select
+                        value={metaForm.doc_type ?? ''}
+                        onChange={(e) => setMetaForm({ ...metaForm, doc_type: e.target.value })}
+                        className="input-field text-xs"
+                      >
+                        {DOC_TYPE_OPTIONS.map((opt) => (
+                          <option key={opt || 'unspecified'} value={opt}>{opt || 'Unspecified'}</option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </form>
+
                 <form onSubmit={handleSaveDetectorScores} className="rounded-lg border border-brand-200 bg-brand-50/40 p-4 dark:border-brand-900 dark:bg-brand-950/20 space-y-3">
                   <div className="flex items-center justify-between">
                     <h4 className="font-semibold text-slate-900 dark:text-white">

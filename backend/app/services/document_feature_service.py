@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from backend.app.api.routes.documents import _apply_document_only_filter
@@ -292,6 +293,31 @@ def _resolve_university(doc: DocumentFile, sub: Optional[AcademicSubmission], db
     return univ, repo_name
 
 
+_JUNK_DOC_KEYWORDS: Tuple[str, ...] = (
+    "fee structure",
+    "fees structure",
+    "tuition fee",
+    "tender",
+    "procurement",
+    "vacancy",
+    "vacancies",
+    "kuccps",
+    "service charter",
+    "timetable",
+    "prospectus",
+    "brochure",
+    "application form",
+    "admission form",
+    "clearance form",
+    "memo",
+    "circular",
+    "notice",
+    "call for papers",
+    "advert",
+    "job description",
+)
+
+
 def _query_downloaded_documents(
     db: Session,
     *,
@@ -302,10 +328,20 @@ def _query_downloaded_documents(
     extracted_only: bool = False,
     min_internal_ai_pct: Optional[float] = None,
     search: Optional[str] = None,
+    min_size_kb: Optional[float] = None,
+    max_size_kb: Optional[float] = None,
+    min_words: Optional[int] = None,
+    max_words: Optional[int] = None,
+    min_year: Optional[int] = None,
+    max_year: Optional[int] = None,
+    missing_or_post_cutoff_date: bool = False,
+    non_academic_only: bool = False,
+    university: Optional[str] = None,
 ):
     q = (
         _apply_document_only_filter(db.query(DocumentFile))
         .join(AcademicSubmission, AcademicSubmission.id == DocumentFile.submission_id)
+        .outerjoin(Repository, Repository.id == DocumentFile.repository_id)
         .filter(
             DocumentFile.download_status == "completed",
             DocumentFile.local_path.isnot(None),
@@ -328,12 +364,55 @@ def _query_downloaded_documents(
             DocumentFile.internal_ai_score_pct.isnot(None),
             DocumentFile.internal_ai_score_pct >= float(min_internal_ai_pct),
         )
+    if min_size_kb is not None:
+        q = q.filter(func.coalesce(DocumentFile.file_size_bytes, 0) >= int(round(float(min_size_kb) * 1024)))
+    if max_size_kb is not None:
+        q = q.filter(func.coalesce(DocumentFile.file_size_bytes, 0) <= int(round(float(max_size_kb) * 1024)))
+
+    wc_expr = func.coalesce(DocumentFile.view_a_word_count, DocumentFile.word_count, 0)
+    if min_words is not None:
+        q = q.filter(wc_expr >= int(min_words))
+    if max_words is not None:
+        q = q.filter(wc_expr <= int(max_words))
+
+    yr_expr = func.coalesce(
+        AcademicSubmission.year_verified,
+        AcademicSubmission.repo_year,
+        AcademicSubmission.internal_pdf_year,
+    )
+    if min_year is not None:
+        q = q.filter(yr_expr.isnot(None), yr_expr >= int(min_year))
+    if max_year is not None:
+        q = q.filter(yr_expr.isnot(None), yr_expr <= int(max_year))
+    if missing_or_post_cutoff_date:
+        q = q.filter(or_(yr_expr.is_(None), yr_expr > 2020))
+
+    if non_academic_only:
+        kw_clauses = [AcademicSubmission.is_academic_scholarly == False]  # noqa: E712
+        for kw in _JUNK_DOC_KEYWORDS:
+            pat = f"%{kw}%"
+            kw_clauses.append(AcademicSubmission.title.ilike(pat))
+            kw_clauses.append(DocumentFile.original_filename.ilike(pat))
+            kw_clauses.append(AcademicSubmission.submission_url.ilike(pat))
+        q = q.filter(or_(*kw_clauses))
+
+    if university and university.strip():
+        u_pat = f"%{university.strip()}%"
+        q = q.filter(
+            or_(
+                Repository.institution_canonical.ilike(u_pat),
+                Repository.name.ilike(u_pat),
+            )
+        )
+
     if search and search.strip():
         term = f"%{search.strip()}%"
         q = q.filter(
             AcademicSubmission.title.ilike(term)
             | DocumentFile.original_filename.ilike(term)
             | AcademicSubmission.discipline_stratum.ilike(term)
+            | Repository.institution_canonical.ilike(term)
+            | Repository.name.ilike(term)
         )
     return q
 

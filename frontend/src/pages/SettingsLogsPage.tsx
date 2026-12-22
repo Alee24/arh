@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Save, Shield, UserPlus } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { AlertTriangle, Loader2, RefreshCw, Save, Shield, Trash2, UserPlus } from 'lucide-react';
+import { apiRequest, formatBytes } from '../lib/api';
 import type { User } from '../types';
 
 export const SettingsLogsPage: React.FC<{ currentUser: User }> = ({ currentUser }) => {
@@ -26,6 +26,13 @@ export const SettingsLogsPage: React.FC<{ currentUser: User }> = ({ currentUser 
   const [newName, setNewName] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [newRole, setNewRole] = useState<'researcher' | 'viewer' | 'admin'>('researcher');
+
+  // Danger Zone: Wipe All Data & Start Afresh (admin only)
+  const [wipeConfirmText, setWipeConfirmText] = useState('');
+  const [wipeRepos, setWipeRepos] = useState(false);
+  const [wipeDiskFiles, setWipeDiskFiles] = useState(true);
+  const [keepHfCache, setKeepHfCache] = useState(true);
+  const [wiping, setWiping] = useState(false);
 
   const loadAll = async () => {
     setError(null);
@@ -118,6 +125,46 @@ export const SettingsLogsPage: React.FC<{ currentUser: User }> = ({ currentUser 
       await loadAll();
     } catch (err: any) {
       setError(err.message);
+    }
+  };
+
+  const handleWipeAllData = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (wipeConfirmText.trim().toUpperCase() !== 'WIPE ALL DATA') {
+      setError('Type "WIPE ALL DATA" exactly to confirm clearing the system.');
+      return;
+    }
+    const ok = window.confirm(
+      `This will permanently delete ALL harvested documents, submissions, excerpts, campaigns, dataset builds, and analytics runs${
+        wipeRepos ? ' AND all registered university repositories' : ' (while keeping your registered repositories and settings)'
+      }. Proceed?`
+    );
+    if (!ok) return;
+
+    setWiping(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<any>('/api/settings/wipe-all-data', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmation: wipeConfirmText.trim(),
+          delete_repositories: wipeRepos,
+          delete_disk_files: wipeDiskFiles,
+          keep_hf_model_cache: keepHfCache,
+        }),
+      });
+      setWipeConfirmText('');
+      setMessage(
+        `System wiped cleanly: ${res.total_rows_deleted.toLocaleString()} database record(s) removed and ${formatBytes(res.freed_bytes)} freed on disk. You can now start afresh with your existing settings${
+          res.repositories_preserved ? ' and registered repositories' : ''
+        }.`
+      );
+      await loadAll();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setWiping(false);
     }
   };
 
@@ -265,6 +312,71 @@ export const SettingsLogsPage: React.FC<{ currentUser: User }> = ({ currentUser 
             </table>
           </div>
         </div>
+      )}
+
+      {/* Danger Zone: Wipe All Harvested Data & Start Afresh (Admin Only) */}
+      {currentUser.role === 'admin' && (
+        <form onSubmit={handleWipeAllData} className="card border-red-200 bg-red-50/30 p-6 dark:border-red-900/70 dark:bg-red-950/20 space-y-4">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-red-600 dark:text-red-400" />
+            <div>
+              <h2 className="text-sm font-semibold uppercase tracking-wider text-red-800 dark:text-red-300">
+                Danger Zone — Wipe All Data &amp; Start Afresh
+              </h2>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-300">
+                Permanently clears all harvested documents, submissions, extracted excerpts, thesis campaigns, dataset builds, Chapter 4 analytics runs, and downloaded files on disk so you can start a completely clean corpus collection with your existing configuration. Your user account and app settings are always preserved.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-5 text-xs text-slate-700 dark:text-slate-300">
+            <label className="inline-flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={wipeDiskFiles}
+                onChange={(e) => setWipeDiskFiles(e.target.checked)}
+                className="rounded border-red-300 text-red-600"
+              />
+              Delete all downloaded PDFs, View A texts &amp; export archives on disk
+            </label>
+            <label className="inline-flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={keepHfCache}
+                onChange={(e) => setKeepHfCache(e.target.checked)}
+                className="rounded border-slate-300 text-brand-600"
+              />
+              Keep downloaded HuggingFace AI model cache (~3 GB, avoids re-downloading models)
+            </label>
+            <label className="inline-flex items-center gap-2 font-medium text-red-700 dark:text-red-300">
+              <input
+                type="checkbox"
+                checked={wipeRepos}
+                onChange={(e) => setWipeRepos(e.target.checked)}
+                className="rounded border-red-300 text-red-600"
+              />
+              Also remove all registered university repositories &amp; community trees
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <input
+              type="text"
+              value={wipeConfirmText}
+              onChange={(e) => setWipeConfirmText(e.target.value)}
+              placeholder='Type "WIPE ALL DATA" to enable button'
+              className="input-field max-w-xs border-red-300 font-mono text-xs dark:border-red-900"
+            />
+            <button
+              type="submit"
+              disabled={wiping || wipeConfirmText.trim().toUpperCase() !== 'WIPE ALL DATA'}
+              className="inline-flex items-center gap-2 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {wiping ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+              {wiping ? 'Wiping System Data...' : 'Wipe All Data & Start Afresh'}
+            </button>
+          </div>
+        </form>
       )}
 
       {/* Application & Audit Logs */}

@@ -11,6 +11,7 @@ import jwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.app.api.deps import get_current_user, record_audit_log, require_roles
@@ -19,9 +20,16 @@ from backend.app.core.security import SecurityError, decode_access_token
 from backend.app.db.session import get_db
 from backend.app.models.models import (
     AcademicSubmission,
+    DatasetMembership,
     DateMetadata,
+    DetectorResult,
     DocumentFile,
+    DocumentSection,
+    DownloadAttempt,
+    ExcerptRevision,
+    ExtractedExcerpt,
     Institution,
+    ProvenanceAudit,
     Repository,
     User,
 )
@@ -84,6 +92,37 @@ class AiScanRequest(BaseModel):
     included_only: bool = False
     force_rescan: bool = False
     use_neural: bool = True
+
+
+class BulkDeleteDocumentsRequest(BaseModel):
+    document_ids: Optional[List[int]] = None
+    delete_all_matching: bool = False
+    delete_disk_files: bool = True
+    repository_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    included_only: bool = False
+    extracted_only: bool = False
+    min_internal_ai_pct: Optional[float] = None
+    search: Optional[str] = None
+    min_size_kb: Optional[float] = None
+    max_size_kb: Optional[float] = None
+    min_words: Optional[int] = None
+    max_words: Optional[int] = None
+    min_year: Optional[int] = None
+    max_year: Optional[int] = None
+    missing_or_post_cutoff_date: bool = False
+    non_academic_only: bool = False
+    university: Optional[str] = None
+
+
+class UpdateDocumentMetadataRequest(BaseModel):
+    document_title: Optional[str] = None
+    original_filename: Optional[str] = None
+    university: Optional[str] = None
+    date_published: Optional[str] = None
+    discipline: Optional[str] = None
+    doc_type: Optional[str] = None
+    eligibility_status: Optional[str] = None
 
 
 class UpdateDetectorScoresRequest(BaseModel):
@@ -177,7 +216,17 @@ def list_document_features(
     included_only: bool = False,
     extracted_only: bool = False,
     min_internal_ai_pct: Optional[float] = Query(default=None, ge=0.0, le=100.0),
-    sort_by: str = Query(default="recent"),  # recent | ai_score_desc | ai_score_asc
+    min_size_kb: Optional[float] = Query(default=None, ge=0.0),
+    max_size_kb: Optional[float] = Query(default=None, ge=0.0),
+    min_words: Optional[int] = Query(default=None, ge=0),
+    max_words: Optional[int] = Query(default=None, ge=0),
+    min_year: Optional[int] = Query(default=None, ge=1900, le=2030),
+    max_year: Optional[int] = Query(default=None, ge=1900, le=2030),
+    missing_or_post_cutoff_date: bool = False,
+    non_academic_only: bool = False,
+    university: Optional[str] = None,
+    sort_by: str = Query(default="recent"),  # recent | ai_score | ai_score_desc | ai_score_asc | file_size | word_count | date_published | university | file_name
+    sort_dir: str = Query(default="desc"),  # asc | desc
     search: Optional[str] = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=200),
@@ -192,12 +241,45 @@ def list_document_features(
         extracted_only=extracted_only,
         min_internal_ai_pct=min_internal_ai_pct,
         search=search,
+        min_size_kb=min_size_kb,
+        max_size_kb=max_size_kb,
+        min_words=min_words,
+        max_words=max_words,
+        min_year=min_year,
+        max_year=max_year,
+        missing_or_post_cutoff_date=missing_or_post_cutoff_date,
+        non_academic_only=non_academic_only,
+        university=university,
     )
     total = q.count()
-    if sort_by == "ai_score_desc":
+
+    is_asc = (sort_dir or "desc").lower() == "asc"
+    wc_expr = func.coalesce(DocumentFile.view_a_word_count, DocumentFile.word_count, 0)
+    yr_expr = func.coalesce(
+        AcademicSubmission.year_verified,
+        AcademicSubmission.repo_year,
+        AcademicSubmission.internal_pdf_year,
+    )
+    if sort_by == "ai_score_desc" or (sort_by == "ai_score" and not is_asc):
         q_ord = q.order_by(DocumentFile.internal_ai_score_pct.desc().nullslast(), DocumentFile.id.desc())
-    elif sort_by == "ai_score_asc":
+    elif sort_by == "ai_score_asc" or (sort_by == "ai_score" and is_asc):
         q_ord = q.order_by(DocumentFile.internal_ai_score_pct.asc().nullslast(), DocumentFile.id.desc())
+    elif sort_by == "file_size":
+        col = func.coalesce(DocumentFile.file_size_bytes, 0)
+        q_ord = q.order_by(col.asc() if is_asc else col.desc(), DocumentFile.id.desc())
+    elif sort_by == "word_count":
+        q_ord = q.order_by(wc_expr.asc() if is_asc else wc_expr.desc(), DocumentFile.id.desc())
+    elif sort_by == "date_published":
+        q_ord = q.order_by(
+            (yr_expr.asc().nullslast() if is_asc else yr_expr.desc().nullslast()),
+            DocumentFile.id.desc(),
+        )
+    elif sort_by == "university":
+        u_col = func.coalesce(Repository.institution_canonical, Repository.name, "")
+        q_ord = q.order_by(u_col.asc() if is_asc else u_col.desc(), DocumentFile.id.desc())
+    elif sort_by == "file_name":
+        f_col = func.coalesce(DocumentFile.original_filename, AcademicSubmission.title, "")
+        q_ord = q.order_by(f_col.asc() if is_asc else f_col.desc(), DocumentFile.id.desc())
     else:
         q_ord = q.order_by(
             DocumentFile.internal_ai_scanned_at.desc().nullslast(),
@@ -235,6 +317,14 @@ def list_document_features(
                 "document_file_id": doc.id,
                 "doc_id": f"DOC_{doc.id:06d}",
                 "file_name": fname,
+                "file_size_bytes": int(doc.file_size_bytes or 0),
+                "word_count": int(
+                    doc.view_a_word_count
+                    or doc.word_count
+                    or (flat.get("stylo_word_count") if isinstance(flat.get("stylo_word_count"), (int, float)) else 0)
+                    or 0
+                ),
+                "page_count": doc.page_count,
                 "document_title": (sub.title if sub else "") or "",
                 "university": university,
                 "repository_name": repo_name,
@@ -310,6 +400,221 @@ def list_document_features(
         "page_size": page_size,
         "total_pages": max((total + page_size - 1) // page_size, 1),
         "items": items,
+    }
+
+
+@router.post("/documents/bulk-delete")
+def bulk_delete_documents(
+    payload: BulkDeleteDocumentsRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Permanently delete selected documents (or ALL documents matching active cleaning filters
+    such as <100 KB, <500 words, fee structures/tenders, or post-2020/undated) from the database
+    and disk so low-quality/junk records never contaminate AI scanning or thesis analytics."""
+    if payload.delete_all_matching:
+        q = _query_downloaded_documents(
+            db,
+            repository_id=payload.repository_id,
+            campaign_id=payload.campaign_id,
+            included_only=payload.included_only,
+            extracted_only=payload.extracted_only,
+            min_internal_ai_pct=payload.min_internal_ai_pct,
+            search=payload.search,
+            min_size_kb=payload.min_size_kb,
+            max_size_kb=payload.max_size_kb,
+            min_words=payload.min_words,
+            max_words=payload.max_words,
+            min_year=payload.min_year,
+            max_year=payload.max_year,
+            missing_or_post_cutoff_date=payload.missing_or_post_cutoff_date,
+            non_academic_only=payload.non_academic_only,
+            university=payload.university,
+        )
+        target_docs = q.all()
+    else:
+        ids = [int(x) for x in (payload.document_ids or []) if x]
+        if not ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide document_ids or set delete_all_matching=true.",
+            )
+        target_docs = db.query(DocumentFile).filter(DocumentFile.id.in_(ids)).all()
+
+    if not target_docs:
+        return {"deleted_documents": 0, "deleted_submissions": 0, "deleted_disk_files": 0, "freed_bytes": 0}
+
+    settings = get_settings()
+    data_root = settings.data_dir.resolve()
+    doc_ids = [d.id for d in target_docs]
+    sub_ids = sorted({d.submission_id for d in target_docs if d.submission_id})
+
+    # Collect local paths to unlink safely after DB commit
+    paths_to_unlink: List[Path] = []
+    if payload.delete_disk_files:
+        for d in target_docs:
+            for raw_p in (d.local_path, d.view_a_path, d.extracted_text_path):
+                if not raw_p:
+                    continue
+                try:
+                    p = Path(raw_p).resolve()
+                    p.relative_to(data_root)
+                    if p.is_file():
+                        paths_to_unlink.append(p)
+                except Exception:
+                    continue
+
+    # Delete dependent rows in strict FK order so SQLite & PostgreSQL never fail
+    excerpt_ids = [
+        row[0]
+        for row in db.query(ExtractedExcerpt.id)
+        .filter(ExtractedExcerpt.document_file_id.in_(doc_ids))
+        .all()
+    ]
+    if excerpt_ids:
+        db.query(DetectorResult).filter(DetectorResult.excerpt_id.in_(excerpt_ids)).delete(synchronize_session=False)
+        db.query(ExcerptRevision).filter(ExcerptRevision.excerpt_id.in_(excerpt_ids)).delete(synchronize_session=False)
+        db.query(DatasetMembership).filter(DatasetMembership.excerpt_id.in_(excerpt_ids)).delete(synchronize_session=False)
+        db.query(ExtractedExcerpt).filter(ExtractedExcerpt.id.in_(excerpt_ids)).delete(synchronize_session=False)
+
+    db.query(DatasetMembership).filter(DatasetMembership.document_file_id.in_(doc_ids)).delete(synchronize_session=False)
+    db.query(DocumentSection).filter(DocumentSection.document_file_id.in_(doc_ids)).delete(synchronize_session=False)
+    db.query(DownloadAttempt).filter(DownloadAttempt.document_file_id.in_(doc_ids)).delete(synchronize_session=False)
+    db.query(ProvenanceAudit).filter(ProvenanceAudit.document_file_id.in_(doc_ids)).delete(synchronize_session=False)
+    db.query(DocumentFile).filter(DocumentFile.id.in_(doc_ids)).delete(synchronize_session=False)
+    db.flush()
+
+    # Clean up orphaned AcademicSubmissions that have zero remaining DocumentFiles
+    deleted_subs = 0
+    for sid in sub_ids:
+        rem = db.query(func.count(DocumentFile.id)).filter(DocumentFile.submission_id == sid).scalar() or 0
+        if rem == 0:
+            db.query(ProvenanceAudit).filter(ProvenanceAudit.submission_id == sid).delete(synchronize_session=False)
+            db.query(DatasetMembership).filter(DatasetMembership.submission_id == sid).delete(synchronize_session=False)
+            sub_obj = db.get(AcademicSubmission, sid)
+            if sub_obj is not None:
+                db.delete(sub_obj)
+                deleted_subs += 1
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.documents_bulk_deleted",
+        resource_type="document_file",
+        request=request,
+        details={
+            "deleted_documents": len(doc_ids),
+            "deleted_submissions": deleted_subs,
+            "delete_all_matching": payload.delete_all_matching,
+            "max_size_kb": payload.max_size_kb,
+            "max_words": payload.max_words,
+        },
+    )
+    db.commit()
+
+    freed_bytes = 0
+    deleted_files = 0
+    for p in set(paths_to_unlink):
+        try:
+            sz = p.stat().st_size if p.is_file() else 0
+            p.unlink(missing_ok=True)
+            freed_bytes += sz
+            deleted_files += 1
+        except Exception:
+            continue
+
+    return {
+        "deleted_documents": len(doc_ids),
+        "deleted_submissions": deleted_subs,
+        "deleted_disk_files": deleted_files,
+        "freed_bytes": freed_bytes,
+    }
+
+
+@router.patch("/documents/{doc_id}/metadata")
+def update_document_metadata(
+    doc_id: int,
+    payload: UpdateDocumentMetadataRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Edit document metadata (title, filename, university, publication date/year, discipline,
+    degree level, or eligibility) directly from the Thesis Feature Extractor page."""
+    doc = db.get(DocumentFile, doc_id)
+    if not doc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    sub = doc.submission
+
+    if payload.original_filename is not None and payload.original_filename.strip():
+        doc.original_filename = payload.original_filename.strip()[:255]
+    if payload.eligibility_status is not None and payload.eligibility_status.strip():
+        doc.eligibility_status = payload.eligibility_status.strip().upper()[:32]
+
+    if sub is not None:
+        if payload.document_title is not None and payload.document_title.strip():
+            sub.title = payload.document_title.strip()[:512]
+        if payload.discipline is not None:
+            sub.discipline_stratum = payload.discipline.strip() or None
+            sub.academic_discipline = payload.discipline.strip() or sub.academic_discipline
+        if payload.doc_type is not None:
+            sub.doc_type_normalized = payload.doc_type.strip() or None
+            sub.document_type = payload.doc_type.strip() or sub.document_type
+        if payload.date_published is not None:
+            raw_d = payload.date_published.strip()
+            m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", raw_d)
+            yr_val = int(m_yr.group(1)) if m_yr else None
+            sub.year_verified = yr_val
+            if yr_val is not None:
+                sub.repo_year = yr_val
+                sub.provenance_status = "VERIFIED_PRE_CUTOFF" if yr_val <= 2020 else "POST_CUTOFF_YEAR"
+            pub_dm = next((d for d in (sub.dates or []) if d.date_role == "publication"), None)
+            if raw_d:
+                if pub_dm:
+                    pub_dm.raw_value = raw_d
+                    pub_dm.normalized_iso = raw_d
+                    pub_dm.year = yr_val
+                    pub_dm.source_field = "manual_editor"
+                else:
+                    db.add(
+                        DateMetadata(
+                            submission_id=sub.id,
+                            date_role="publication",
+                            raw_value=raw_d,
+                            normalized_iso=raw_d,
+                            year=yr_val,
+                            precision="day" if len(raw_d) >= 10 else "year",
+                            source_field="manual_editor",
+                        )
+                    )
+        if payload.university is not None and payload.university.strip() and sub.repository:
+            sub.repository.institution_canonical = payload.university.strip()[:255]
+
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.document_metadata_updated",
+        resource_type="document_file",
+        resource_id=str(doc.id),
+        request=request,
+        details=payload.model_dump(exclude_none=True),
+    )
+    db.commit()
+    db.refresh(doc)
+    univ, repo_name = _resolve_university(doc, doc.submission, db)
+    date_pub, yr_pub, _ = _resolve_publication_date(doc.submission)
+    return {
+        "document_file_id": doc.id,
+        "file_name": doc.original_filename,
+        "document_title": doc.submission.title if doc.submission else "",
+        "university": univ,
+        "repository_name": repo_name,
+        "date_published": date_pub,
+        "year_published": yr_pub,
+        "discipline": (doc.submission.discipline_stratum or "") if doc.submission else "",
+        "doc_type": (doc.submission.doc_type_normalized or "") if doc.submission else "",
+        "eligibility_status": doc.eligibility_status,
     }
 
 

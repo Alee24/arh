@@ -609,6 +609,10 @@ def execute_thesis_campaign(
         failed_downloads = 0
         screening_log: List[Dict[str, Any]] = []
 
+        # Preserve any community/collection selections configured on the campaign
+        selected_scopes_by_repo: Dict[str, Any] = dict(
+            ((campaign.progress_snapshot or {}).get("selected_scopes_by_repo")) or {}
+        )
         # Polite rate limit (1.5–3s delay between requests -> 0.33–0.66 rps)
         rps = max(0.33, min(1.0 / max(polite_delay_seconds, 0.5), 2.0))
         scan_cap_per_repo = max_scan_per_repo or max(target_total * 2, 120)
@@ -644,11 +648,27 @@ def execute_thesis_campaign(
                     except Exception as h_exc:
                         logger.warning("Hierarchy discovery skipped for %s: %s", repo.name, h_exc)
 
+                    # Resolve researcher's chosen communities/collections for this repository (never blind-scan when scoped!)
+                    repo_scope = selected_scopes_by_repo.get(str(repo.id)) or {}
+                    extra_cfg = repo.extra_config if isinstance(repo.extra_config, dict) else {}
+                    sel_comm_ids: List[str] = list(
+                        repo_scope.get("community_external_ids")
+                        or extra_cfg.get("selected_community_external_ids")
+                        or []
+                    )
+                    sel_coll_ids: List[str] = list(
+                        repo_scope.get("collection_external_ids")
+                        or extra_cfg.get("selected_collection_external_ids")
+                        or []
+                    )
+
                     # Try primary adapter; fall back gracefully to OAI-PMH if primary yields 0 items
                     def _iter_repo_items():
                         yielded_any = False
                         try:
                             for item in adapter.iter_submissions(
+                                community_external_ids=sel_comm_ids or None,
+                                collection_external_ids=sel_coll_ids or None,
                                 min_year=min_year,
                                 max_year=max_year,
                                 max_items=scan_cap_per_repo,
@@ -671,6 +691,8 @@ def execute_thesis_campaign(
                             )
                             oai_adapter = OaiPmhAdapter(client, oai_det)
                             for item in oai_adapter.iter_submissions(
+                                community_external_ids=sel_comm_ids or None,
+                                collection_external_ids=sel_coll_ids or None,
                                 min_year=min_year,
                                 max_year=max_year,
                                 max_items=scan_cap_per_repo,
@@ -805,6 +827,7 @@ def execute_thesis_campaign(
                             admitted_by_cell=admitted_by_cell,
                         )
                         campaign.progress_snapshot = {
+                            "selected_scopes_by_repo": selected_scopes_by_repo,
                             "discovered_total": discovered_total,
                             "admitted_total": admitted_total,
                             "target_total_docs": target_total,
