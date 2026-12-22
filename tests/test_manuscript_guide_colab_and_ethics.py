@@ -299,7 +299,8 @@ def test_stop_ai_scan_and_persistent_snapshots(isolated_env):
     # 1. Stop AI Scan endpoint succeeds cleanly
     r_stop = client.post("/api/features/ai-scan/stop?job_id=test_job_123", headers=headers)
     assert r_stop.status_code == 200, r_stop.text
-    assert r_stop.json()["cancel_requested"] is True
+    assert r_stop.json()["status"] == "stopping"
+    assert r_stop.json()["job_id"] == "test_job_123"
 
     # 2. Save Snapshot Now creates a durable 289-column CSV
     r_save = client.post("/api/features/ai-scan/snapshots/save-now?label=unit_test", headers=headers)
