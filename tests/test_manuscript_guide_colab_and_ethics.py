@@ -94,6 +94,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         repository_id=r1.id,
         download_url="https://erepository.uonbi.ac.ke/bitstream/1/sample.pdf",
         original_filename="sample_thesis.pdf",
+        detected_format="pdf",
+        mime_type="application/pdf",
         local_path=str(pdf_p),
         file_size_bytes=204800,
         download_status="completed",
