@@ -332,15 +332,15 @@ def test_commercial_architectural_replications_and_csv_sync():
     assert t_short["status"] == "INCONCLUSIVE_UNDER_300W"
     assert t_short["flag"] == 0
 
-    # 2. Turnitin-Style: >=300 words, 12% flagged => SUPPRESSED_UNDER_20_ASTERISK (Turnitin's * rule)
-    long_sents = [f"Sentence number {i} discusses Kenyan county public finance management and academic methodology in detail." for i in range(40)]
+    # 2. Turnitin-Style: >=1200 words, only first window (125 exclusive words = ~9.6%) flagged => SUPPRESSED_UNDER_20_ASTERISK
+    long_sents = [f"Sentence number {i} discusses Kenyan county public finance management and academic methodology in detail." for i in range(100)]
     long_text = " ".join(long_sents)
     t_sup = compute_turnitin_style_replication(
         long_text,
         score_windows_fn=lambda wins: [0.85 if i == 0 else 0.10 for i in range(len(wins))],
     )
-    assert t_sup["windows_evaluated"] >= 2
-    assert t_sup["status"] in {"SUPPRESSED_UNDER_20_ASTERISK", "HUMAN_CLEAR"}
+    assert t_sup["windows_evaluated"] >= 4
+    assert t_sup["status"] == "SUPPRESSED_UNDER_20_ASTERISK"
     assert t_sup["flag"] == 0
 
     # 3. Turnitin-Style: >=300 words, all windows >=0.90 => FLAGGED with highlighted sentences
