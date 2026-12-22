@@ -47,17 +47,17 @@ DETECTOR_CATALOG: List[Dict[str, Any]] = [
     {"key": "copyleaks", "label": "Copyleaks (Commercial)", "category": "commercial", "default_threshold": 20.0},
 ]
 
-# Conceptual Feature Families matching Table 3.3 (F1-F17) for Objective 2, Grouped SHAP, and LOGO Ablation
+# Conceptual Feature Families matching Table 3.3 (F1-F17) with exact flattened keys from stylometrics_service.py
 THESIS_FEATURE_FAMILIES: Dict[str, List[str]] = {
     "Lexical Diversity (F1-F3)": [
-        "stylo_ttr",
-        "stylo_rttr",
-        "stylo_cttr",
+        "stylo_type_token_ratio",
+        "stylo_guiraud_r",
+        "stylo_carroll_cttr",
         "stylo_mtld",
         "stylo_mattr",
-        "stylo_hdd",
         "stylo_yules_k",
         "stylo_simpsons_d",
+        "stylo_honores_r",
     ],
     "Perplexity & LM Signals (F4)": [
         "internal_neural_perplexity",
@@ -67,68 +67,72 @@ THESIS_FEATURE_FAMILIES: Dict[str, List[str]] = {
         "internal_detect_lrr_score",
         "internal_gltr_top10_pct",
         "ai_local_perplexity_proxy",
+        "ai_shannon_token_entropy",
     ],
     "Sentence Length & Burstiness (F5-F7)": [
         "stylo_avg_sentence_length",
-        "stylo_sentence_length_sd",
+        "stylo_sentence_length_std",
+        "stylo_sentence_length_iqr",
         "ling_burstiness_cv",
         "ling_burstiness_fano_factor",
-        "ling_burstiness_index_bl",
-        "ling_sentence_length_iqr",
+        "ling_burstiness_index",
+        "ling_sentence_length_gini",
     ],
     "Punctuation Entropy (F8)": [
-        "stylo_punctuation_entropy",
-        "stylo_comma_per_1k",
-        "stylo_semicolon_per_1k",
-        "stylo_colon_per_1k",
-        "stylo_dash_per_1k",
-        "stylo_parentheses_per_1k",
+        "ling_punctuation_entropy",
+        "ling_punctuation_per_100_words",
+        "ling_comma_per_100_words",
+        "ling_semicolon_per_100_words",
+        "ling_colon_per_100_words",
+        "ling_dash_per_100_words",
+        "ling_parenthesis_per_100_words",
     ],
     "Syntax & Dependencies (F9-F10)": [
         "ling_mean_dependency_distance",
         "ling_mean_parse_tree_depth",
-        "ling_subordinate_clause_ratio",
-        "ling_avg_clauses_per_sentence",
-        "ling_coord_clause_ratio",
+        "ling_subordinators_per_sentence",
+        "ling_clauses_per_sentence_est",
+        "ling_relative_clause_per_sentence",
     ],
     "POS & Register Formality (F11)": [
         "stylo_heylighen_formality_f",
         "ling_passive_voice_ratio",
         "stylo_lexical_density",
-        "pos_noun_ratio",
-        "pos_verb_ratio",
-        "pos_adj_ratio",
-        "pos_adv_ratio",
+        "stylo_nominalization_ratio",
+        "ling_pos_noun_ratio",
+        "ling_pos_verb_ratio",
+        "ling_pos_adj_ratio",
+        "ling_pos_adv_ratio",
     ],
     "Readability (F12)": [
         "ling_flesch_kincaid_grade",
         "ling_gunning_fog",
         "ling_flesch_reading_ease",
         "ling_smog_index",
-        "ling_coleman_liau",
+        "ling_coleman_liau_index",
     ],
     "Lexical Repetition (F13)": [
         "stylo_hapax_ratio",
         "stylo_dis_legomena_ratio",
-        "stylo_bigram_repetition_rate",
-        "stylo_trigram_repetition_rate",
-        "stylo_adjacent_sent_jaccard",
+        "ai_ngram_repetition_rate",
+        "ai_trigram_repetition_rate",
+        "ke_lexical_repetition_window_ratio",
     ],
     "Function Words & Core Lexicon (F14-F15)": [
         "ai_common_word_coverage_ratio",
-        "ai_function_word_ratio",
+        "stylo_function_word_ratio",
+        "stylo_academic_word_list_ratio",
         "stylo_avg_word_length",
         "stylo_long_word_ratio",
-        "ai_stopword_ratio",
     ],
     "Cohesion & Kenyan L2 Register (F16-F17)": [
         "ke_formulaic_thesis_phrases_per_1k",
         "ke_discourse_connective_total_per_1k",
         "ke_british_spelling_per_1k",
-        "ke_kenyan_institutional_terms_per_1k",
-        "ke_adjacent_sentence_cohesion",
-        "ke_hedge_density_per_1k",
-        "ke_booster_density_per_1k",
+        "ke_discourse_starter_ratio",
+        "ling_adjacent_sent_lexical_overlap",
+        "ling_hedging_per_1k",
+        "ling_booster_per_1k",
     ],
 }
 
@@ -192,7 +196,7 @@ def benjamini_hochberg_fdr(p_values: Sequence[float]) -> List[float]:
 
 def cliffs_delta(x: Sequence[float], y: Sequence[float]) -> float:
     """Non-parametric Cliff's delta effect size in [-1, 1]: P(X > Y) - P(X < Y)."""
-    if not x or not y:
+    if len(x) == 0 or len(y) == 0:
         return 0.0
     xa = np.asarray(x, dtype=float)
     ya = np.asarray(y, dtype=float)
