@@ -323,7 +323,7 @@ def test_stop_ai_scan_and_persistent_snapshots(isolated_env):
     r_dl = client.get(snaps[0]["download_url"])
     assert r_dl.status_code == 200
     assert "internal_ai_score_pct" in r_dl.text
-    assert "sample_thesis.pdf" in r_dl.text
+    assert "Empirical Study of Formal Prose in Kenyan Theses" in r_dl.text
 
 
 def test_chapters_defense_guide_and_colab_generators(isolated_env):
