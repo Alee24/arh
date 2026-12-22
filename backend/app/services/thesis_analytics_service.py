@@ -149,6 +149,23 @@ def _safe_float(v: Any) -> Optional[float]:
     return None
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively convert NaN/Inf floats to None and NumPy scalars to native Python types
+    so PostgreSQL strict JSON columns never reject a payload."""
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    if isinstance(obj, (np.floating, float)):
+        fv = float(obj)
+        return fv if math.isfinite(fv) else None
+    return obj
+
+
 def wilson_ci(k: int, n: int, z: float = 1.959963984540054) -> Tuple[float, float]:
     """95% Wilson score confidence interval for binomial proportion k/n (returns percentages 0-100)."""
     if n <= 0:
@@ -610,10 +627,16 @@ def compute_objective2(
             continue
 
         all_vals = fp_vals + tn_vals
-        # Shapiro-Wilk normality check (capped at 5000 per SciPy spec)
+        # Shapiro-Wilk normality check (capped at 5000 per SciPy spec; guard constant arrays -> NaN)
         try:
-            sw_stat, sw_p = sp_stats.shapiro(all_vals[:5000])
-            normal_flag = bool(sw_p >= 0.05)
+            if float(np.std(all_vals)) <= 1e-12:
+                sw_stat, sw_p, normal_flag = 1.0, 1.0, False
+            else:
+                sw_stat, sw_p = sp_stats.shapiro(all_vals[:5000])
+                if not math.isfinite(float(sw_stat)) or not math.isfinite(float(sw_p)):
+                    sw_stat, sw_p, normal_flag = 1.0, 0.0, False
+                else:
+                    normal_flag = bool(sw_p >= 0.05)
         except Exception:
             sw_stat, sw_p, normal_flag = 0.0, 0.0, False
 
@@ -2137,8 +2160,10 @@ def run_chapter_4_5_thesis_analytics(
     summary_md = build_ch4_5_markdown_report(obj1, obj2, obj3_full, run_code=run_code)
     bundle_zip = build_ch4_5_publication_bundle(run_code, rows, obj1, obj2, obj3_full, summary_md)
 
-    # Strip full per-doc SHAP array before storing JSON in thesis_analytics_runs (already persisted on DocumentFile!)
-    obj3_clean = {k: v for k, v in obj3_full.items() if k != "_all_local_shap_records"}
+    # Strip full per-doc SHAP array & sanitize NaN/Inf before storing JSON in PostgreSQL
+    obj1_clean = _sanitize_json(obj1)
+    obj2_clean = _sanitize_json(obj2)
+    obj3_clean = _sanitize_json({k: v for k, v in obj3_full.items() if k != "_all_local_shap_records"})
 
     run_rec = ThesisAnalyticsRun(
         run_code=run_code,
@@ -2150,13 +2175,13 @@ def run_chapter_4_5_thesis_analytics(
         random_seed=int(random_seed),
         sample_size_n=int(obj2.get("n_valid") or obj1.get("total_human_corpus_n") or 0),
         fp_events_k=int(obj2.get("n_fp") or 0),
-        scope_json={
+        scope_json=_sanitize_json({
             "repository_id": repository_id,
             "campaign_id": campaign_id,
             "included_only": included_only,
-        },
-        objective1_json=obj1,
-        objective2_json=obj2,
+        }),
+        objective1_json=obj1_clean,
+        objective2_json=obj2_clean,
         objective3_json=obj3_clean,
         summary_markdown=summary_md,
         bundle_zip_path=str(bundle_zip),
