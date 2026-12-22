@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import jwt
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -38,6 +38,9 @@ from backend.app.services.ai_scanner_service import (
     INTERNAL_AI_CSV_COLUMNS,
     enrich_scan_with_live_explainability,
     get_ai_scan_job_progress,
+    list_saved_scan_snapshots,
+    request_cancel_ai_scan,
+    save_scan_snapshot_csv,
     scan_document_internal_ai,
 )
 from backend.app.services.document_feature_service import (
@@ -787,6 +790,90 @@ def get_internal_ai_scan_status(
 ) -> Dict[str, Any]:
     prog = get_ai_scan_job_progress(job_id)
     return prog or {"status": "idle", "total": 0, "processed": 0}
+
+
+@router.post("/ai-scan/stop")
+def stop_internal_ai_scan(
+    request: Request,
+    job_id: Optional[str] = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Cleanly stop an active bulk Internal AI Scan after the current document finishes,
+    saving all already-scanned documents and persisting a CSV snapshot."""
+    res = request_cancel_ai_scan(job_id)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.internal_ai_scan_stopped",
+        resource_type="ai_scan_job",
+        resource_id=str(res.get("job_id") or "latest"),
+        request=request,
+        details=res,
+    )
+    db.commit()
+    return res
+
+
+@router.get("/ai-scan/snapshots")
+def list_scan_snapshots(
+    user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    """List durable timestamped 289-column CSV scan snapshots saved on server storage."""
+    snaps = list_saved_scan_snapshots(limit=30)
+    tok = _create_features_dl_token(user)
+    for s in snaps:
+        s["download_url"] = f"/api/features/ai-scan/snapshots/{s['filename']}/download?dl_token={tok}"
+    return {"snapshots": snaps}
+
+
+@router.post("/ai-scan/snapshots/save-now")
+def save_scan_snapshot_now(
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    included_only: bool = False,
+    label: Optional[str] = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Manually save a durable timestamped 289-column Master CSV snapshot to server storage."""
+    meta = save_scan_snapshot_csv(
+        db,
+        repository_id=repository_id,
+        campaign_id=campaign_id,
+        included_only=included_only,
+        label=label or "manual_snapshot",
+    )
+    tok = _create_features_dl_token(user)
+    meta["download_url"] = f"/api/features/ai-scan/snapshots/{meta['filename']}/download?dl_token={tok}"
+    return meta
+
+
+@router.get("/ai-scan/snapshots/{filename}/download")
+def download_scan_snapshot(
+    filename: str,
+    request: Request,
+    dl_token: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    _authorize_features_dl(request, dl_token, db)
+    safe_name = Path(filename).name
+    if not safe_name.endswith(".csv"):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid snapshot filename.")
+    snap_path = (get_settings().data_dir / "saved_scans" / safe_name).resolve()
+    snap_root = (get_settings().data_dir / "saved_scans").resolve()
+    try:
+        snap_path.relative_to(snap_root)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid path.")
+    if not snap_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Saved scan snapshot not found.")
+    return FileResponse(
+        path=str(snap_path),
+        media_type="text/csv; charset=utf-8",
+        filename=safe_name,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/upload-document")

@@ -15,6 +15,7 @@ import { DatasetBuilderPage } from './pages/DatasetBuilderPage';
 import { ThesisCampaignPage } from './pages/ThesisCampaignPage';
 import { FeatureExtractorPage } from './pages/FeatureExtractorPage';
 import { ThesisAnalyticsPage } from './pages/ThesisAnalyticsPage';
+import { EthicsApprovalsPage } from './pages/EthicsApprovalsPage';
 import { SettingsLogsPage } from './pages/SettingsLogsPage';
 
 export const App: React.FC = () => {
@@ -88,6 +89,7 @@ export const App: React.FC = () => {
           <Route path="/campaigns" element={<ThesisCampaignPage />} />
           <Route path="/features" element={<FeatureExtractorPage />} />
           <Route path="/analytics" element={<ThesisAnalyticsPage />} />
+          <Route path="/ethics" element={<EthicsApprovalsPage />} />
           <Route path="/repositories/add" element={<AddRepositoryPage />} />
           <Route path="/local" element={<LocalProcessingPage />} />
           <Route path="/explorer" element={<ExplorerPage />} />

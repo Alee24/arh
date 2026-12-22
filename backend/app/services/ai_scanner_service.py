@@ -161,6 +161,142 @@ _MAX_RESIDENT_MODELS = 2
 _MODEL_LRU: "OrderedDict[str, Tuple[Any, Any, Dict[str, Any]]]" = OrderedDict()
 
 _LOCAL_SCAN_PROGRESS: Dict[str, Dict[str, Any]] = {}
+_LOCAL_SCAN_CANCEL: set[str] = set()
+
+
+def _is_scan_cancelled(job_id: str) -> bool:
+    if job_id in _LOCAL_SCAN_CANCEL or "__ALL__" in _LOCAL_SCAN_CANCEL:
+        return True
+    r = _get_redis()
+    if r is not None:
+        try:
+            if r.get(f"arh:ai_scan_cancel:{job_id}") or r.get("arh:ai_scan_cancel:__ALL__"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _clear_scan_cancel(job_id: str) -> None:
+    _LOCAL_SCAN_CANCEL.discard(job_id)
+    _LOCAL_SCAN_CANCEL.discard("__ALL__")
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.delete(f"arh:ai_scan_cancel:{job_id}", "arh:ai_scan_cancel:__ALL__")
+        except Exception:
+            pass
+
+
+def request_cancel_ai_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
+    """Signal any active Internal AI Scanner job to stop cleanly after the current document
+    while preserving all documents already scanned and saved to PostgreSQL."""
+    latest = get_ai_scan_job_progress(job_id)
+    target_id = job_id or (latest.get("job_id") if latest else None)
+    _LOCAL_SCAN_CANCEL.add("__ALL__")
+    if target_id:
+        _LOCAL_SCAN_CANCEL.add(target_id)
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.setex("arh:ai_scan_cancel:__ALL__", 600, "1")
+            if target_id:
+                r.setex(f"arh:ai_scan_cancel:{target_id}", 600, "1")
+        except Exception:
+            pass
+    if latest and latest.get("status") in {"running", "queued"}:
+        latest["status"] = "stopping"
+        latest["current_file"] = "Stopping cleanly after current document (completed docs preserved)..."
+        latest["updated_at"] = datetime.now(timezone.utc).isoformat()
+        if target_id:
+            _save_scan_progress(target_id, latest)
+    return {
+        "status": "stopping",
+        "job_id": target_id,
+        "processed_so_far": (latest or {}).get("processed", 0),
+        "scanned_so_far": (latest or {}).get("scanned", 0),
+    }
+
+
+def save_scan_snapshot_csv(
+    db: Session,
+    *,
+    job_id: Optional[str] = None,
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    included_only: bool = False,
+    label: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Persist a complete 289-column Master CSV snapshot to /app/datasets/saved_scans/
+    so completed or partially stopped scans are durably stored on disk and downloadable anytime."""
+    from backend.app.services.document_feature_service import iter_thesis_features_csv
+
+    settings = get_settings()
+    snap_dir = settings.data_dir / "saved_scans"
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    tag = re.sub(r"[^A-Za-z0-9_-]+", "_", (label or job_id or "corpus_snapshot").strip())[:48]
+    fname = f"thesis_ai_scan_{ts}_{tag}.csv"
+    out_path = snap_dir / fname
+
+    row_count = 0
+    with out_path.open("wb") as fh:
+        for idx, chunk in enumerate(
+            iter_thesis_features_csv(
+                db,
+                repository_id=repository_id,
+                campaign_id=campaign_id,
+                included_only=included_only,
+                include_internal_ai=True,
+            )
+        ):
+            fh.write(chunk)
+            if idx > 0:
+                row_count += 1
+
+    size_bytes = out_path.stat().st_size if out_path.is_file() else 0
+    meta = {
+        "filename": fname,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "job_id": job_id,
+        "row_count": row_count,
+        "size_bytes": size_bytes,
+        "repository_id": repository_id,
+        "campaign_id": campaign_id,
+        "included_only": included_only,
+    }
+    try:
+        (snap_dir / f"{fname}.meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+    return meta
+
+
+def list_saved_scan_snapshots(limit: int = 30) -> List[Dict[str, Any]]:
+    settings = get_settings()
+    snap_dir = settings.data_dir / "saved_scans"
+    if not snap_dir.exists():
+        return []
+    out: List[Dict[str, Any]] = []
+    for p in sorted(snap_dir.glob("*.csv"), key=lambda x: x.stat().st_mtime, reverse=True)[:limit]:
+        meta_path = snap_dir / f"{p.name}.meta.json"
+        meta: Dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+        st = p.stat()
+        out.append(
+            {
+                "filename": p.name,
+                "size_bytes": st.st_size,
+                "row_count": meta.get("row_count"),
+                "job_id": meta.get("job_id"),
+                "created_at": meta.get("created_at") or datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+            }
+        )
+    return out
 
 
 def _get_redis():
@@ -2067,6 +2203,7 @@ def run_bulk_internal_ai_scan(
     """Background Celery worker job to scan all matching downloaded documents with the
     6-model Open-Source Neural Ensemble AI Scanner and bidirectional feature attribution."""
     jid = job_id or f"aiscan_{uuid.uuid4().hex[:12]}"
+    _clear_scan_cancel(jid)
     t0 = time.monotonic()
     started_iso = datetime.now(timezone.utc).isoformat()
 
@@ -2100,12 +2237,17 @@ def run_bulk_internal_ai_scan(
         }
         _save_scan_progress(jid, state)
 
+        was_cancelled = False
         for idx, doc_id in enumerate(doc_ids, start=1):
+            if _is_scan_cancelled(jid):
+                was_cancelled = True
+                break
             doc = db.get(DocumentFile, doc_id)
             if not doc:
                 continue
             fname = Path(doc.local_path).name if doc.local_path else doc.original_filename
             state["current_file"] = fname
+            _save_scan_progress(jid, state)
             try:
                 ok, code, res = scan_document_internal_ai(
                     db,
@@ -2119,6 +2261,8 @@ def run_bulk_internal_ai_scan(
                         state["cached"] += 1
                     else:
                         state["scanned"] += 1
+                        # Commit every freshly scanned document immediately so Stop or restart loses zero work
+                        db.commit()
                     state["scanner_engine"] = res.get("scanner_engine", state["scanner_engine"])
                     band = res.get("internal_ai_band")
                     if band == "high_fp_risk":
@@ -2131,6 +2275,7 @@ def run_bulk_internal_ai_scan(
                     state["failed"] += 1
             except Exception as exc:
                 logger.warning("Internal AI scan failed on doc %s: %s", doc_id, exc)
+                db.rollback()
                 state["failed"] += 1
 
             state["processed"] = idx
@@ -2149,8 +2294,25 @@ def run_bulk_internal_ai_scan(
         except Exception:
             db.rollback()
 
-        state["status"] = "completed"
+        # Automatically save a durable 289-column Master CSV snapshot on completion or partial stop
+        snapshot_meta = None
+        if state["scanned"] > 0 or state["cached"] > 0:
+            try:
+                snapshot_meta = save_scan_snapshot_csv(
+                    db,
+                    job_id=jid,
+                    repository_id=repository_id,
+                    campaign_id=campaign_id,
+                    included_only=included_only,
+                    label="stopped_partial" if was_cancelled else "completed",
+                )
+            except Exception as snap_exc:
+                logger.warning("Could not write scan CSV snapshot: %s", snap_exc)
+
+        _clear_scan_cancel(jid)
+        state["status"] = "stopped" if was_cancelled else "completed"
         state["current_file"] = ""
+        state["saved_snapshot"] = snapshot_meta
         state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
         state["completed_at"] = datetime.now(timezone.utc).isoformat()
         state["updated_at"] = state["completed_at"]

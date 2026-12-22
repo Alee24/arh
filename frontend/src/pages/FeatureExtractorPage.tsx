@@ -19,6 +19,7 @@ import {
   Search,
   ShieldAlert,
   SlidersHorizontal,
+  Square,
   Trash2,
   Upload,
   X,
@@ -113,6 +114,10 @@ export const FeatureExtractorPage: React.FC = () => {
   const [aiScanProgress, setAiScanProgress] = useState<any | null>(null);
   const [startingExtract, setStartingExtract] = useState(false);
   const [startingAiScan, setStartingAiScan] = useState(false);
+  const [stoppingAiScan, setStoppingAiScan] = useState(false);
+  const [savedSnapshots, setSavedSnapshots] = useState<any[]>([]);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
+  const [showSnapshots, setShowSnapshots] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [exportingHighAi, setExportingHighAi] = useState<'csv' | 'pdfs' | null>(null);
   const [importingCsv, setImportingCsv] = useState(false);
@@ -334,20 +339,82 @@ export const FeatureExtractorPage: React.FC = () => {
     }
   };
 
+  const loadSavedSnapshots = async () => {
+    try {
+      const res = await apiRequest<any>('/api/features/ai-scan/snapshots');
+      setSavedSnapshots(res.snapshots || []);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleStopAiScan = async () => {
+    setError(null);
+    setStoppingAiScan(true);
+    try {
+      const qs = aiScanProgress?.job_id ? `?job_id=${encodeURIComponent(aiScanProgress.job_id)}` : '';
+      const res = await apiRequest<any>(`/api/features/ai-scan/stop${qs}`, {
+        method: 'POST',
+      });
+      setStatusBanner(res.message || 'Stop signal sent. Saving completed documents and CSV snapshot...');
+      pollAiScanStatus(aiScanProgress?.job_id);
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setStoppingAiScan(false);
+    }
+  };
+
+  const handleSaveSnapshotNow = async () => {
+    setError(null);
+    setSavingSnapshot(true);
+    try {
+      const qs = new URLSearchParams();
+      if (repoFilter) qs.set('repository_id', repoFilter);
+      if (campaignFilter) qs.set('campaign_id', campaignFilter);
+      if (includedOnly) qs.set('included_only', 'true');
+      qs.set('label', 'manual_backup');
+      const res = await apiRequest<any>(`/api/features/ai-scan/snapshots/save-now?${qs.toString()}`, {
+        method: 'POST',
+      });
+      setStatusBanner(
+        `Saved persistent 289-column CSV backup (${res.filename}, ${res.row_count ?? 0} rows, ${formatBytes(res.size_bytes)}) to server storage.`
+      );
+      setShowSnapshots(true);
+      await loadSavedSnapshots();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setSavingSnapshot(false);
+    }
+  };
+
+  const handleDownloadSnapshot = (snap: any) => {
+    if (!snap?.download_url) return;
+    triggerBrowserDownload(`${API_BASE}${snap.download_url}`);
+  };
+
   const pollAiScanStatus = async (jid?: string) => {
     try {
       const qs = jid ? `?job_id=${encodeURIComponent(jid)}` : '';
       const st = await apiRequest<any>(`/api/features/ai-scan/status${qs}`);
       if (st && st.status && st.status !== 'idle') {
         setAiScanProgress(st);
-        if (st.status === 'running') {
+        if (st.status === 'running' || st.status === 'stopping') {
           if (aiPollTimerRef.current) window.clearTimeout(aiPollTimerRef.current);
           aiPollTimerRef.current = window.setTimeout(() => pollAiScanStatus(st.job_id), 2500);
         } else if (st.status === 'completed') {
+          const snapNote = st.snapshot_filename ? ` Auto-saved CSV snapshot: ${st.snapshot_filename}.` : '';
           setStatusBanner(
-            `Internal AI Scanner completed in ${st.elapsed_seconds}s: ${st.scanned} scanned, ${st.skipped_cached} cached (${st.high_fp_count} High FP Risk >=50%, ${st.moderate_fp_count} Moderate 20-49%, ${st.low_count} Human-Like <20%).`
+            `Internal AI Scanner completed in ${st.elapsed_seconds}s: ${st.scanned} scanned, ${st.skipped_cached} cached (${st.high_fp_count} High FP Risk >=50%, ${st.moderate_fp_count} Moderate 20-49%, ${st.low_count} Human-Like <20%).${snapNote}`
           );
-          await loadData();
+          await Promise.all([loadData(), loadSavedSnapshots()]);
+        } else if (st.status === 'stopped') {
+          const snapNote = st.snapshot_filename ? ` Saved partial CSV backup: ${st.snapshot_filename}.` : '';
+          setStatusBanner(
+            `Internal AI Scanner stopped safely after ${st.processed}/${st.total} documents (${st.scanned} newly scanned and committed to DB).${snapNote}`
+          );
+          await Promise.all([loadData(), loadSavedSnapshots()]);
         }
       }
     } catch {
@@ -357,6 +424,7 @@ export const FeatureExtractorPage: React.FC = () => {
 
   useEffect(() => {
     loadMetadataSources();
+    loadSavedSnapshots();
     pollJobStatus();
     pollAiScanStatus();
     return () => {
@@ -832,16 +900,30 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
-      {/* Live Internal AI Scanner Progress */}
-      {aiScanProgress && aiScanProgress.status === 'running' && (
+      {/* Live Internal AI Scanner Progress (with Stop Button) */}
+      {aiScanProgress && (aiScanProgress.status === 'running' || aiScanProgress.status === 'stopping') && (
         <div className="card border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-semibold text-rose-900 dark:text-rose-200">
               <Loader2 className="h-4 w-4 animate-spin text-rose-600" />
-              Internal Neural AI Scanner Running: {aiScanProgress.processed} / {aiScanProgress.total} ({aiPctProgress}%)
+              {aiScanProgress.status === 'stopping'
+                ? `Stopping AI Scanner & Saving Completed Results (${aiScanProgress.processed} / ${aiScanProgress.total})...`
+                : `Internal Neural AI Scanner Running: ${aiScanProgress.processed} / ${aiScanProgress.total} (${aiPctProgress}%)`}
             </div>
-            <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
-              High FP (&ge;50%): <b className="text-red-600">{aiScanProgress.high_fp_count}</b> · Mod: {aiScanProgress.moderate_fp_count} · Low: {aiScanProgress.low_count} · {aiScanProgress.elapsed_seconds}s
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                High FP (&ge;50%): <b className="text-red-600">{aiScanProgress.high_fp_count}</b> · Mod: {aiScanProgress.moderate_fp_count} · Low: {aiScanProgress.low_count} · {aiScanProgress.elapsed_seconds}s
+              </div>
+              <button
+                type="button"
+                disabled={stoppingAiScan || aiScanProgress.status === 'stopping'}
+                onClick={handleStopAiScan}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-red-700 disabled:opacity-60"
+                title="Stop scanning gracefully after the current document finishes; all already-scanned documents remain saved in PostgreSQL and an automatic CSV snapshot is created."
+              >
+                {stoppingAiScan ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5 fill-current" />}
+                {aiScanProgress.status === 'stopping' ? 'Stopping...' : 'Stop AI Scan'}
+              </button>
             </div>
           </div>
           <div className="h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
@@ -854,6 +936,71 @@ export const FeatureExtractorPage: React.FC = () => {
           )}
         </div>
       )}
+
+      {/* Persistent Auto-Saved Scan Snapshots (CSV Backups) */}
+      <div className="card p-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs">
+            <Save className="h-4 w-4 text-emerald-600" />
+            <span className="font-semibold text-slate-800 dark:text-slate-200">
+              Persistent Scan CSV Backups ({savedSnapshots.length})
+            </span>
+            <span className="hidden text-slate-500 sm:inline">
+              — Auto-saved on disk whenever an AI scan completes or stops so your data survives restarts.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={savingSnapshot}
+              onClick={handleSaveSnapshotNow}
+              className="btn-secondary px-2.5 py-1 text-xs"
+            >
+              {savingSnapshot ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              Save Snapshot Now
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSnapshots((v) => !v)}
+              className="btn-secondary px-2.5 py-1 text-xs"
+            >
+              {showSnapshots ? 'Hide Backups' : `View Backups (${savedSnapshots.length})`}
+            </button>
+          </div>
+        </div>
+        {showSnapshots && (
+          <div className="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+            {savedSnapshots.length === 0 ? (
+              <div className="text-xs text-slate-500">
+                No CSV snapshots saved yet. Click <strong>Save Snapshot Now</strong> or complete/stop an AI scan to automatically archive a 289-column backup on persistent storage.
+              </div>
+            ) : (
+              <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 text-xs dark:divide-slate-800">
+                {savedSnapshots.map((snap) => (
+                  <div key={snap.filename} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                    <div className="min-w-0">
+                      <div className="truncate font-mono font-semibold text-slate-800 dark:text-slate-200">{snap.filename}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {formatBytes(snap.size_bytes)}
+                        {snap.row_count !== null && snap.row_count !== undefined ? ` · ${snap.row_count} docs` : ''} · Saved{' '}
+                        {new Date(snap.created_at || Date.now()).toLocaleString()}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDownloadSnapshot(snap)}
+                      className="btn-secondary px-2.5 py-1 text-xs"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download CSV
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* Live Feature Extraction Progress */}
       {jobProgress && jobProgress.status === 'running' && (

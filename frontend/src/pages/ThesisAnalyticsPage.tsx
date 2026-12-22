@@ -2,19 +2,37 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
+  BookOpen,
   CheckCircle2,
+  Code2,
   Copy,
   Download,
   FileText,
+  GraduationCap,
   Layers,
   Loader2,
   Play,
   Scale,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+
+const fmtNum = (v: any, digits = 2, fallback = '—'): string => {
+  if (v === null || v === undefined || v === '') return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return n.toFixed(digits);
+};
+
+const fmtSigned = (v: any, digits = 3, fallback = '—'): string => {
+  if (v === null || v === undefined || v === '') return fallback;
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return n >= 0 ? `+${n.toFixed(digits)}` : n.toFixed(digits);
+};
 
 const HYPOTHESIS_BADGE = (decision?: string) => {
   if (!decision) return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
@@ -40,6 +58,14 @@ export const ThesisAnalyticsPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
+  const [generatingArtifact, setGeneratingArtifact] = useState<string | null>(null);
+  const [previewModal, setPreviewModal] = useState<{
+    title: string;
+    markdown: string;
+    downloadUrl?: string;
+    filename?: string;
+  } | null>(null);
+  const [copiedPreview, setCopiedPreview] = useState(false);
   const [copiedMd, setCopiedMd] = useState(false);
   const [subgroupDim, setSubgroupDim] = useState<'university' | 'discipline' | 'doc_type' | 'year_published' | 'text_length_bucket'>('university');
   const [ablationFilter, setAblationFilter] = useState<'all' | 'leave_one_group_out' | 'single_group_only'>('all');
@@ -129,6 +155,92 @@ export const ThesisAnalyticsPage: React.FC = () => {
       setError(err.message);
     } finally {
       setDownloadingZip(false);
+    }
+  };
+
+  const triggerArtifactDownload = (downloadPath: string, filename: string) => {
+    const url = `${API_BASE}${downloadPath}`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
+  const handleGenerateChapters = async () => {
+    if (!activeRun?.run_code) return;
+    setError(null);
+    setGeneratingArtifact('chapters');
+    try {
+      const res = await apiRequest<any>(`/api/analytics/runs/${encodeURIComponent(activeRun.run_code)}/generate-chapters`, {
+        method: 'POST',
+      });
+      triggerArtifactDownload(res.download_url, res.filename);
+      setPreviewModal({
+        title: `Full Chapter 4 & Chapter 5 Manuscript (${res.filename})`,
+        markdown: res.markdown || '',
+        downloadUrl: res.download_url,
+        filename: res.filename,
+      });
+      setStatusBanner(
+        `Generated complete APA 7th Chapter 4 & 5 Word manuscript (${res.filename}, ${(res.size_bytes / 1024).toFixed(1)} KB) from live run ${activeRun.run_code}.`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setGeneratingArtifact(null);
+    }
+  };
+
+  const handleGenerateDefenseGuide = async () => {
+    if (!activeRun?.run_code) return;
+    setError(null);
+    setGeneratingArtifact('guide');
+    try {
+      const res = await apiRequest<any>(`/api/analytics/runs/${encodeURIComponent(activeRun.run_code)}/defense-guide`, {
+        method: 'POST',
+      });
+      triggerArtifactDownload(res.download_url, res.filename);
+      setPreviewModal({
+        title: `Supervisor's Viva Defense & Chapter 4/5 Guide (${res.filename})`,
+        markdown: res.markdown || '',
+        downloadUrl: res.download_url,
+        filename: res.filename,
+      });
+      setStatusBanner(
+        `Generated Supervisor's Viva Defense & Interpretation Guide (${res.filename}, ${(res.size_bytes / 1024).toFixed(1)} KB) with 25-term glossary, table-by-table walkthrough & 20 viva Q&A.`
+      );
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setGeneratingArtifact(null);
+    }
+  };
+
+  const handleGenerateColab = async (target: 'ipynb' | 'docx') => {
+    if (!activeRun?.run_code) return;
+    setError(null);
+    setGeneratingArtifact(target === 'ipynb' ? 'colab_ipynb' : 'colab_docx');
+    try {
+      const res = await apiRequest<any>(`/api/analytics/runs/${encodeURIComponent(activeRun.run_code)}/colab-package`, {
+        method: 'POST',
+      });
+      if (target === 'ipynb') {
+        triggerArtifactDownload(res.ipynb_download_url, res.ipynb_filename);
+        setStatusBanner(
+          `Downloading Google Colab Notebook (${res.ipynb_filename}, ${(res.ipynb_size_bytes / 1024).toFixed(1)} KB). Upload it to colab.research.google.com along with your Master CSV!`
+        );
+      } else {
+        triggerArtifactDownload(res.guide_docx_download_url, res.guide_docx_filename);
+        setStatusBanner(
+          `Downloading Printable Google Colab Step-by-Step Guide (${res.guide_docx_filename}, ${(res.guide_docx_size_bytes / 1024).toFixed(1)} KB).`
+        );
+      }
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setGeneratingArtifact(null);
     }
   };
 
@@ -316,6 +428,74 @@ export const ThesisAnalyticsPage: React.FC = () => {
         </div>
       ) : (
         <>
+          {/* Thesis Deliverables: Full Ch.4&5 Manuscript, Supervisor Viva Guide & Google Colab */}
+          <div className="card border-indigo-200 bg-gradient-to-r from-indigo-50/70 via-white to-emerald-50/50 p-4 dark:border-indigo-900/60 dark:from-indigo-950/30 dark:via-slate-900 dark:to-emerald-950/20">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Thesis Manuscript, Viva Defense Guide &amp; Google Colab Replication
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-400">
+                  Generated dynamically from this run&apos;s live data ({activeRun.run_code}, N={activeRun.sample_size_n}). Click again anytime after updating your corpus or detector scores to regenerate.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={generatingArtifact !== null}
+                  onClick={handleGenerateChapters}
+                  className="btn-primary bg-indigo-600 hover:bg-indigo-700 text-xs"
+                >
+                  {generatingArtifact === 'chapters' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <BookOpen className="h-4 w-4" />
+                  )}
+                  Generate Full Chapter 4 &amp; 5 (.docx)
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingArtifact !== null}
+                  onClick={handleGenerateDefenseGuide}
+                  className="btn-primary bg-amber-600 hover:bg-amber-700 text-xs"
+                >
+                  {generatingArtifact === 'guide' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <GraduationCap className="h-4 w-4" />
+                  )}
+                  Supervisor&apos;s Defense Guide (.docx)
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingArtifact !== null}
+                  onClick={() => handleGenerateColab('ipynb')}
+                  className="btn-secondary text-xs"
+                >
+                  {generatingArtifact === 'colab_ipynb' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Code2 className="h-4 w-4" />
+                  )}
+                  Google Colab Notebook (.ipynb)
+                </button>
+                <button
+                  type="button"
+                  disabled={generatingArtifact !== null}
+                  onClick={() => handleGenerateColab('docx')}
+                  className="btn-secondary text-xs"
+                >
+                  {generatingArtifact === 'colab_docx' ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <FileText className="h-4 w-4" />
+                  )}
+                  Colab Walkthrough (.docx)
+                </button>
+              </div>
+            </div>
+          </div>
+
           {/* Three Formal Thesis Hypothesis Verdicts (H01, H02, H03) */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             {[
@@ -400,19 +580,25 @@ export const ThesisAnalyticsPage: React.FC = () => {
                           <td className="px-3 py-2 text-right">{d.n_valid}</td>
                           <td className="px-3 py-2 text-right">{d.fp_count}</td>
                           <td className="px-3 py-2 text-right font-bold text-rose-700 dark:text-rose-300">
-                            {d.fpr_pct !== null ? `${d.fpr_pct.toFixed(2)}%` : '—'}
+                            {d.fpr_pct !== null && d.fpr_pct !== undefined ? `${fmtNum(d.fpr_pct, 2)}%` : '—'}
                           </td>
                           <td className="px-3 py-2 text-slate-600 dark:text-slate-300">
-                            {d.wilson_ci_low !== null ? `[${d.wilson_ci_low.toFixed(1)}%, ${d.wilson_ci_high.toFixed(1)}%]` : 'No data yet'}
+                            {d.wilson_ci_low !== null && d.wilson_ci_low !== undefined
+                              ? `[${fmtNum(d.wilson_ci_low, 1)}%, ${fmtNum(d.wilson_ci_high, 1)}%]`
+                              : 'No data yet'}
                           </td>
                           <td className="px-3 py-2 text-right text-emerald-700 dark:text-emerald-300">
-                            {d.specificity_pct !== null ? `${d.specificity_pct.toFixed(2)}%` : '—'}
+                            {d.specificity_pct !== null && d.specificity_pct !== undefined ? `${fmtNum(d.specificity_pct, 2)}%` : '—'}
                           </td>
                           <td className="px-3 py-2 text-right">
-                            {d.mean_score_pct !== null ? `${d.mean_score_pct.toFixed(1)} ± ${d.sd_score_pct.toFixed(1)}` : '—'}
+                            {d.mean_score_pct !== null && d.mean_score_pct !== undefined
+                              ? `${fmtNum(d.mean_score_pct, 1)} ± ${fmtNum(d.sd_score_pct, 1)}`
+                              : '—'}
                           </td>
                           <td className="px-3 py-2 text-right">
-                            {d.median_score_pct !== null ? `${d.median_score_pct.toFixed(1)} (${d.iqr_score_pct.toFixed(1)})` : '—'}
+                            {d.median_score_pct !== null && d.median_score_pct !== undefined
+                              ? `${fmtNum(d.median_score_pct, 1)} (${fmtNum(d.iqr_score_pct, 1)})`
+                              : '—'}
                           </td>
                         </tr>
                       ))}
@@ -663,18 +849,18 @@ export const ThesisAnalyticsPage: React.FC = () => {
                             <div className="font-semibold text-slate-900 dark:text-white">{u.label}</div>
                             <div className="text-[10px] text-slate-400">{u.family}</div>
                           </td>
-                          <td className="px-2 py-2 text-right">{u.fp_mean.toFixed(3)} ± {u.fp_sd.toFixed(2)}</td>
-                          <td className="px-2 py-2 text-right">{u.tn_mean.toFixed(3)} ± {u.tn_sd.toFixed(2)}</td>
+                          <td className="px-2 py-2 text-right">{fmtNum(u.fp_mean, 3)} ± {fmtNum(u.fp_sd, 2)}</td>
+                          <td className="px-2 py-2 text-right">{fmtNum(u.tn_mean, 3)} ± {fmtNum(u.tn_sd, 2)}</td>
                           <td className="px-2 py-2 text-right font-semibold">
-                            {u.cliffs_delta >= 0 ? `+${u.cliffs_delta.toFixed(3)}` : u.cliffs_delta.toFixed(3)}{' '}
+                            {fmtSigned(u.cliffs_delta, 3)}{' '}
                             <span className="text-[10px] font-normal text-slate-400">
-                              [{u.cliffs_ci_low.toFixed(2)}, {u.cliffs_ci_high.toFixed(2)}]
+                              [{fmtNum(u.cliffs_ci_low, 2)}, {fmtNum(u.cliffs_ci_high, 2)}]
                             </span>
                           </td>
-                          <td className="px-2 py-2 text-right">{u.hedges_g >= 0 ? `+${u.hedges_g.toFixed(3)}` : u.hedges_g.toFixed(3)}</td>
-                          <td className="px-2 py-2 text-right">{u.mann_whitney_p.toFixed(4)}</td>
+                          <td className="px-2 py-2 text-right">{fmtSigned(u.hedges_g, 3)}</td>
+                          <td className="px-2 py-2 text-right">{fmtNum(u.mann_whitney_p, 4)}</td>
                           <td className={`px-2 py-2 text-right font-bold ${u.significant_fdr_005 ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500'}`}>
-                            {u.primary_q_fdr.toFixed(4)}
+                            {fmtNum(u.primary_q_fdr, 4)}
                           </td>
                           <td className="px-3 py-2 font-sans text-[11px]">{u.direction}</td>
                         </tr>
@@ -724,11 +910,11 @@ export const ThesisAnalyticsPage: React.FC = () => {
                                   </span>
                                 )}
                               </td>
-                              <td className="px-2 py-2 text-right">{p.beta >= 0 ? `+${p.beta.toFixed(3)}` : p.beta.toFixed(3)}</td>
-                              <td className="px-2 py-2 text-right font-bold">{p.odds_ratio.toFixed(3)}</td>
-                              <td className="px-2 py-2 text-slate-500">[{p.or_ci_low.toFixed(2)}, {p.or_ci_high.toFixed(2)}]</td>
+                              <td className="px-2 py-2 text-right">{fmtSigned(p.beta, 3)}</td>
+                              <td className="px-2 py-2 text-right font-bold">{fmtNum(p.odds_ratio, 3)}</td>
+                              <td className="px-2 py-2 text-slate-500">[{fmtNum(p.or_ci_low, 2)}, {fmtNum(p.or_ci_high, 2)}]</td>
                               <td className={`px-2 py-2 text-right font-bold ${p.significant_005 ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500'}`}>
-                                {p.p_value.toFixed(4)}
+                                {fmtNum(p.p_value, 4)}
                               </td>
                             </tr>
                           ))
@@ -754,17 +940,20 @@ export const ThesisAnalyticsPage: React.FC = () => {
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100 font-mono dark:divide-slate-800">
-                        {(obj2.vif_table || []).map((v: any) => (
-                          <tr key={v.feature}>
-                            <td className="px-3 py-2 font-sans font-medium">{v.label}</td>
-                            <td className="px-2 py-2 text-right font-bold">{v.vif.toFixed(2)}</td>
-                            <td className={`px-3 py-2 font-sans text-[11px] font-semibold ${
-                              v.vif > 10 ? 'text-red-600' : v.vif > 5 ? 'text-amber-600' : 'text-emerald-600'
-                            }`}>
-                              {v.status}
-                            </td>
-                          </tr>
-                        ))}
+                        {(obj2.vif_table || []).map((v: any) => {
+                          const vifNum = typeof v.vif === 'number' && Number.isFinite(v.vif) ? v.vif : null;
+                          return (
+                            <tr key={v.feature}>
+                              <td className="px-3 py-2 font-sans font-medium">{v.label}</td>
+                              <td className="px-2 py-2 text-right font-bold">{vifNum !== null ? vifNum.toFixed(2) : 'Inf (>100)'}</td>
+                              <td className={`px-3 py-2 font-sans text-[11px] font-semibold ${
+                                vifNum === null || vifNum > 10 ? 'text-red-600' : vifNum > 5 ? 'text-amber-600' : 'text-emerald-600'
+                              }`}>
+                                {v.status || (vifNum === null ? 'Severe Collinearity' : 'OK')}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -819,13 +1008,13 @@ export const ThesisAnalyticsPage: React.FC = () => {
                                 )}
                               </td>
                               <td className="px-2 py-2 text-right">{m.n_features}</td>
-                              <td className="px-2 py-2 text-right font-bold text-brand-700 dark:text-brand-300">{m.roc_auc.toFixed(4)}</td>
-                              <td className="px-2 py-2 text-right font-bold">{m.pr_auc.toFixed(4)}</td>
-                              <td className="px-2 py-2 text-right">{m.f1.toFixed(4)}</td>
-                              <td className="px-2 py-2 text-right">{m.balanced_accuracy.toFixed(4)}</td>
-                              <td className="px-2 py-2 text-right">{m.precision.toFixed(4)}</td>
-                              <td className="px-2 py-2 text-right">{m.recall.toFixed(4)}</td>
-                              <td className="px-2 py-2 text-right">{m.brier_score.toFixed(4)}</td>
+                              <td className="px-2 py-2 text-right font-bold text-brand-700 dark:text-brand-300">{fmtNum(m.roc_auc, 4)}</td>
+                              <td className="px-2 py-2 text-right font-bold">{fmtNum(m.pr_auc, 4)}</td>
+                              <td className="px-2 py-2 text-right">{fmtNum(m.f1, 4)}</td>
+                              <td className="px-2 py-2 text-right">{fmtNum(m.balanced_accuracy, 4)}</td>
+                              <td className="px-2 py-2 text-right">{fmtNum(m.precision, 4)}</td>
+                              <td className="px-2 py-2 text-right">{fmtNum(m.recall, 4)}</td>
+                              <td className="px-2 py-2 text-right">{fmtNum(m.brier_score, 4)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -852,7 +1041,7 @@ export const ThesisAnalyticsPage: React.FC = () => {
                                   {idx + 1}. {s.label}
                                 </span>
                                 <span className="shrink-0 font-mono text-[11px] font-bold">
-                                  |SHAP|={s.mean_abs_shap.toFixed(4)} · Perm={s.perm_auc_drop >= 0 ? `+${s.perm_auc_drop.toFixed(3)}` : s.perm_auc_drop.toFixed(3)}
+                                  |SHAP|={fmtNum(s.mean_abs_shap, 4)} · Perm={fmtSigned(s.perm_auc_drop, 3)}
                                 </span>
                               </div>
                               <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
@@ -883,7 +1072,7 @@ export const ThesisAnalyticsPage: React.FC = () => {
                             <div className="flex items-center justify-between">
                               <span className="font-semibold text-slate-800 dark:text-slate-200">{f.family}</span>
                               <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
-                                {f.share_pct.toFixed(1)}% ({f.feature_count} feats)
+                                {fmtNum(f.share_pct, 1)}% ({f.feature_count} feats)
                               </span>
                             </div>
                             <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
@@ -938,18 +1127,18 @@ export const ThesisAnalyticsPage: React.FC = () => {
                               <tr key={idx} className={a.config_type === 'baseline' ? 'bg-slate-50 font-semibold dark:bg-slate-950' : ''}>
                                 <td className="px-4 py-2 font-sans font-medium text-slate-900 dark:text-white">{a.config_name}</td>
                                 <td className="px-2 py-2 text-right">{a.n_features}</td>
-                                <td className="px-2 py-2 text-right font-bold">{a.roc_auc.toFixed(4)}</td>
+                                <td className="px-2 py-2 text-right font-bold">{fmtNum(a.roc_auc, 4)}</td>
                                 <td className={`px-2 py-2 text-right font-bold ${
-                                  a.delta_roc_auc < -0.01 ? 'text-rose-700 dark:text-rose-300' : a.delta_roc_auc > 0.01 ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500'
+                                  (a.delta_roc_auc ?? 0) < -0.01 ? 'text-rose-700 dark:text-rose-300' : (a.delta_roc_auc ?? 0) > 0.01 ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-500'
                                 }`}>
-                                  {a.delta_roc_auc >= 0 ? `+${a.delta_roc_auc.toFixed(4)}` : a.delta_roc_auc.toFixed(4)}{' '}
+                                  {fmtSigned(a.delta_roc_auc, 4)}{' '}
                                   <span className="text-[10px] font-normal text-slate-400">
-                                    [{(a.delta_roc_ci_low ?? 0).toFixed(3)}, {(a.delta_roc_ci_high ?? 0).toFixed(3)}]
+                                    [{fmtNum(a.delta_roc_ci_low ?? 0, 3)}, {fmtNum(a.delta_roc_ci_high ?? 0, 3)}]
                                   </span>
                                 </td>
-                                <td className="px-2 py-2 text-right">{a.pr_auc.toFixed(4)}</td>
-                                <td className="px-2 py-2 text-right">{a.f1.toFixed(4)}</td>
-                                <td className="px-2 py-2 text-right">{(a.mcnemar_p_holm ?? 1).toFixed(4)}</td>
+                                <td className="px-2 py-2 text-right">{fmtNum(a.pr_auc, 4)}</td>
+                                <td className="px-2 py-2 text-right">{fmtNum(a.f1, 4)}</td>
+                                <td className="px-2 py-2 text-right">{fmtNum(a.mcnemar_p_holm ?? 1, 4)}</td>
                               </tr>
                             ))}
                         </tbody>
@@ -979,6 +1168,55 @@ export const ThesisAnalyticsPage: React.FC = () => {
             </div>
           )}
         </>
+      )}
+
+      {/* On-Screen Preview Modal for Generated Manuscript or Defense Guide */}
+      {previewModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
+          <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5 dark:border-slate-800">
+              <h3 className="truncate text-sm font-bold text-slate-900 dark:text-white">{previewModal.title}</h3>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(previewModal.markdown);
+                      setCopiedPreview(true);
+                      window.setTimeout(() => setCopiedPreview(false), 2000);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="btn-secondary px-2.5 py-1 text-xs"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  {copiedPreview ? 'Copied!' : 'Copy Text'}
+                </button>
+                {previewModal.downloadUrl && previewModal.filename && (
+                  <button
+                    type="button"
+                    onClick={() => triggerArtifactDownload(previewModal.downloadUrl!, previewModal.filename!)}
+                    className="btn-primary px-3 py-1 text-xs"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download .docx Again
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewModal(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+            <pre className="flex-1 overflow-auto whitespace-pre-wrap p-5 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200">
+              {previewModal.markdown}
+            </pre>
+          </div>
+        </div>
       )}
     </div>
   );

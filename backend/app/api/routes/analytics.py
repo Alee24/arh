@@ -15,12 +15,18 @@ from backend.app.core.config import get_settings
 from backend.app.core.security import SecurityError, decode_access_token
 from backend.app.db.session import get_db
 from backend.app.models.models import ThesisAnalyticsRun, User
+from backend.app.services.ethics_templates_service import get_researcher_profile
 from backend.app.services.thesis_analytics_service import (
     DETECTOR_CATALOG,
     THESIS_FEATURE_FAMILIES,
     _collect_analytics_rows,
     compute_pilot_concordance,
     run_chapter_4_5_thesis_analytics,
+)
+from backend.app.services.thesis_manuscript_service import (
+    generate_chapter_4_5_manuscript,
+    generate_google_colab_package,
+    generate_supervisor_defense_guide,
 )
 
 router = APIRouter(prefix="/api/analytics", tags=["thesis-analytics"])
@@ -242,5 +248,176 @@ def download_analytics_bundle(
         path=str(p),
         media_type="application/zip",
         filename=p.name,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.post("/runs/{run_code}/generate-chapters")
+def generate_chapters_artifact(
+    run_code: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Generate (or regenerate) a complete APA 7th Word (.docx) Chapter 4 & Chapter 5
+    thesis manuscript directly from the empirical data of this run."""
+    run = db.query(ThesisAnalyticsRun).filter(ThesisAnalyticsRun.run_code == run_code).first()
+    if not run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analytics run not found.")
+    profile = get_researcher_profile(db)
+    res = generate_chapter_4_5_manuscript(
+        db,
+        run,
+        researcher_name=profile.get("researcher_name") or user.full_name or "MSc Candidate",
+        thesis_title=profile.get("thesis_title") or "A Linguistic and Stylometric Analysis of False Positives in AI-Generated Text Detection Within Kenyan Academic Writing",
+        institution=profile.get("institution") or "Riara University",
+    )
+    tok = _create_analytics_dl_token(user, run_code)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="analytics.chapters_generated",
+        resource_type="thesis_analytics_run",
+        resource_id=run_code,
+        request=request,
+        details={"filename": res["filename"], "size_bytes": res["size_bytes"]},
+    )
+    db.commit()
+    return {
+        "run_code": run_code,
+        "filename": res["filename"],
+        "size_bytes": res["size_bytes"],
+        "markdown": res["markdown"],
+        "download_url": f"/api/analytics/runs/{run_code}/artifact/chapters_docx?dl_token={tok}",
+    }
+
+
+@router.post("/runs/{run_code}/defense-guide")
+def generate_defense_guide_artifact(
+    run_code: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Generate the Supervisor's Complete Viva Defense & Chapter 4/5 Interpretation Guide (.docx + .md)."""
+    run = db.query(ThesisAnalyticsRun).filter(ThesisAnalyticsRun.run_code == run_code).first()
+    if not run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analytics run not found.")
+    res = generate_supervisor_defense_guide(db, run)
+    tok = _create_analytics_dl_token(user, run_code)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="analytics.defense_guide_generated",
+        resource_type="thesis_analytics_run",
+        resource_id=run_code,
+        request=request,
+        details={"filename": res["filename"], "size_bytes": res["size_bytes"]},
+    )
+    db.commit()
+    return {
+        "run_code": run_code,
+        "filename": res["filename"],
+        "size_bytes": res["size_bytes"],
+        "markdown": res["markdown"],
+        "download_url": f"/api/analytics/runs/{run_code}/artifact/defense_guide_docx?dl_token={tok}",
+    }
+
+
+@router.post("/runs/{run_code}/colab-package")
+def generate_colab_artifact(
+    run_code: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Generate the Step-by-Step Google Colab Notebook (.ipynb) AND Companion Printable Walkthrough (.docx)."""
+    run = db.query(ThesisAnalyticsRun).filter(ThesisAnalyticsRun.run_code == run_code).first()
+    if not run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analytics run not found.")
+    res = generate_google_colab_package(run)
+    tok = _create_analytics_dl_token(user, run_code)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="analytics.colab_package_generated",
+        resource_type="thesis_analytics_run",
+        resource_id=run_code,
+        request=request,
+        details={"ipynb_filename": res["ipynb_filename"], "guide_docx_filename": res["guide_docx_filename"]},
+    )
+    db.commit()
+    return {
+        "run_code": run_code,
+        "ipynb_filename": res["ipynb_filename"],
+        "ipynb_size_bytes": res["ipynb_size_bytes"],
+        "ipynb_download_url": f"/api/analytics/runs/{run_code}/artifact/colab_ipynb?dl_token={tok}",
+        "guide_docx_filename": res["guide_docx_filename"],
+        "guide_docx_size_bytes": res["guide_docx_size_bytes"],
+        "guide_docx_download_url": f"/api/analytics/runs/{run_code}/artifact/colab_guide_docx?dl_token={tok}",
+    }
+
+
+@router.get("/runs/{run_code}/artifact/{kind}")
+def download_analytics_artifact(
+    run_code: str,
+    kind: str,
+    request: Request,
+    dl_token: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    _authorize_analytics_dl(request, run_code, dl_token, db)
+    run = db.query(ThesisAnalyticsRun).filter(ThesisAnalyticsRun.run_code == run_code).first()
+    if not run:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Analytics run not found.")
+
+    settings = get_settings()
+    out_dir = settings.data_dir / "thesis_analytics_bundles" / run.run_code
+
+    artifact_map = {
+        "chapters_docx": (
+            out_dir / f"Chapter_4_5_Thesis_Manuscript_{run.run_code}.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        "defense_guide_docx": (
+            out_dir / f"Supervisor_Viva_Defense_Guide_{run.run_code}.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        "colab_ipynb": (
+            out_dir / f"ARH_Chapter4_Google_Colab_{run.run_code}.ipynb",
+            "application/x-ipynb+json",
+        ),
+        "colab_guide_docx": (
+            out_dir / f"Google_Colab_StepByStep_Guide_{run.run_code}.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+    }
+    if kind not in artifact_map:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown artifact kind '{kind}'.")
+
+    path, media_type = artifact_map[kind]
+    if not path.is_file():
+        # Auto-generate on demand if missing
+        if kind == "chapters_docx":
+            profile = get_researcher_profile(db)
+            generate_chapter_4_5_manuscript(
+                db,
+                run,
+                researcher_name=profile.get("researcher_name") or "MSc Candidate",
+                thesis_title=profile.get("thesis_title") or "A Linguistic and Stylometric Analysis of False Positives in AI-Generated Text Detection Within Kenyan Academic Writing",
+                institution=profile.get("institution") or "Riara University",
+            )
+        elif kind == "defense_guide_docx":
+            generate_supervisor_defense_guide(db, run)
+        else:
+            generate_google_colab_package(run)
+
+    if not path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Requested artifact could not be generated.")
+
+    return FileResponse(
+        path=str(path),
+        media_type=media_type,
+        filename=path.name,
         headers={"Cache-Control": "no-store"},
     )
