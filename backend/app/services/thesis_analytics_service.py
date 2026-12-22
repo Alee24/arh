@@ -195,15 +195,15 @@ def benjamini_hochberg_fdr(p_values: Sequence[float]) -> List[float]:
 
 
 def cliffs_delta(x: Sequence[float], y: Sequence[float]) -> float:
-    """Non-parametric Cliff's delta effect size in [-1, 1]: P(X > Y) - P(X < Y)."""
-    if len(x) == 0 or len(y) == 0:
+    """Exact O(N log N) non-parametric Cliff's delta in [-1, 1] via Mann-Whitney rank identity:
+    delta = 2*U / (n1*n2) - 1 (handles ties identically to P(X > Y) - P(X < Y))."""
+    n1, n2 = len(x), len(y)
+    if n1 == 0 or n2 == 0:
         return 0.0
-    xa = np.asarray(x, dtype=float)
-    ya = np.asarray(y, dtype=float)
-    diff = xa[:, None] - ya[None, :]
-    gt = float(np.sum(diff > 0))
-    lt = float(np.sum(diff < 0))
-    return round((gt - lt) / float(len(xa) * len(ya)), 4)
+    combined = np.concatenate([np.asarray(x, dtype=float), np.asarray(y, dtype=float)])
+    ranks = sp_stats.rankdata(combined)
+    u1 = float(np.sum(ranks[:n1])) - (n1 * (n1 + 1.0)) / 2.0
+    return round((2.0 * u1) / float(n1 * n2) - 1.0, 4)
 
 
 def hedges_g(x: Sequence[float], y: Sequence[float]) -> float:
@@ -1219,12 +1219,12 @@ def compute_objective3(
             lambda: Pipeline([
                 ("imp", SimpleImputer(strategy="median")),
                 ("clf", RandomForestClassifier(
-                    n_estimators=160,
+                    n_estimators=80,
                     max_depth=6,
                     min_samples_leaf=2,
                     class_weight="balanced_subsample",
                     random_state=random_seed,
-                    n_jobs=1,
+                    n_jobs=2,
                 )),
             ]),
         ),
@@ -1235,7 +1235,7 @@ def compute_objective3(
             lambda: Pipeline([
                 ("imp", SimpleImputer(strategy="median")),
                 ("clf", HistGradientBoostingClassifier(
-                    max_iter=120,
+                    max_iter=80,
                     max_depth=4,
                     learning_rate=0.06,
                     min_samples_leaf=max(2, min(10, n_total // 15)),
@@ -1312,19 +1312,25 @@ def compute_objective3(
             oof_shap[te_idx] = (X_te_s - X_tr_s.mean(axis=0)) * w
         shap_method = "Analytical LinearSHAP (out-of-fold, training-fold background)"
 
-    # Held-out permutation importance (ROC-AUC drop when permuting each feature on test folds)
+    # Held-out permutation importance (precompute base AUC per fold once; evaluate top-25 SHAP features)
     rng_perm = np.random.default_rng(random_seed + 101)
     perm_drops = np.zeros(len(feature_keys), dtype=float)
     from sklearn.metrics import roc_auc_score
 
-    for j_feat in range(len(feature_keys)):
+    mean_abs_arr = np.mean(np.abs(oof_shap), axis=0)
+    top_perm_idxs = np.argsort(mean_abs_arr)[::-1][:25].tolist()
+    fold_base_cache = []
+    for pipe, _tr_idx, te_idx in pipes_store[best_key]:
+        y_te = y[te_idx]
+        if len(np.unique(y_te)) < 2:
+            continue
+        X_te_base = X_full[te_idx].copy()
+        base_auc = float(roc_auc_score(y_te, pipe.predict_proba(X_te_base)[:, 1]))
+        fold_base_cache.append((pipe, X_te_base, y_te, base_auc))
+
+    for j_feat in top_perm_idxs:
         fold_drops = []
-        for pipe, _tr_idx, te_idx in pipes_store[best_key]:
-            y_te = y[te_idx]
-            if len(np.unique(y_te)) < 2:
-                continue
-            X_te_base = X_full[te_idx].copy()
-            base_auc = float(roc_auc_score(y_te, pipe.predict_proba(X_te_base)[:, 1]))
+        for pipe, X_te_base, y_te, base_auc in fold_base_cache:
             X_te_perm = X_te_base.copy()
             rng_perm.shuffle(X_te_perm[:, j_feat])
             perm_auc = float(roc_auc_score(y_te, pipe.predict_proba(X_te_perm)[:, 1]))
@@ -1373,8 +1379,13 @@ def compute_objective3(
         for fam, val in sorted(fam_totals.items(), key=lambda kv: -kv[1])
     ]
 
-    # Persist per-document out-of-fold local SHAP values into DocumentFile.local_shap_json!
+    # Persist per-document out-of-fold local SHAP values in one batch query!
     local_shap_records: List[Dict[str, Any]] = []
+    df_by_id: Dict[int, DocumentFile] = {}
+    if persist_local_shap and usable:
+        all_ids = [r["document_file_id"] for r in usable]
+        df_by_id = {d.id: d for d in db.query(DocumentFile).filter(DocumentFile.id.in_(all_ids)).all()}
+    now_shap_iso = datetime.now(timezone.utc).isoformat()
     for i_row, row_meta in enumerate(usable):
         f_shap_map = {feature_keys[j]: round(float(oof_shap[i_row, j]), 5) for j in range(len(feature_keys))}
         top_pos = sorted(f_shap_map.items(), key=lambda kv: kv[1], reverse=True)[:5]
@@ -1393,7 +1404,7 @@ def compute_objective3(
             }
         )
         if persist_local_shap:
-            df_obj = db.get(DocumentFile, row_meta["document_file_id"])
+            df_obj = df_by_id.get(row_meta["document_file_id"])
             if df_obj is not None:
                 df_obj.local_shap_json = {
                     "target_detector": target_detector,
@@ -1402,7 +1413,7 @@ def compute_objective3(
                     "shap_method": shap_method,
                     "oof_pred_prob": round(float(best_oof[i_row]), 4),
                     "feature_shap": f_shap_map,
-                    "computed_at": datetime.now(timezone.utc).isoformat(),
+                    "computed_at": now_shap_iso,
                 }
     if persist_local_shap:
         try:
@@ -1442,7 +1453,7 @@ def compute_objective3(
     # 2. Length-only baseline paired comparison
     len_oof = oof_store["length_only_baseline"]
     len_m = next(m for m in model_results if m["key"] == "length_only_baseline")
-    len_ci = _clustered_bootstrap_diff_ci(y, best_oof, len_oof, groups, n_boot=150, seed=random_seed)
+    len_ci = _clustered_bootstrap_diff_ci(y, best_oof, len_oof, groups, n_boot=80, seed=random_seed)
     ablation_rows.append(
         {
             "config_type": "length_only",
@@ -1469,7 +1480,7 @@ def compute_objective3(
             continue
         oof_logo, _ = _run_cv_model(X_full[:, keep_idx], best_factory)
         m_logo = _eval_oof_metrics(y, oof_logo)
-        ci_logo = _clustered_bootstrap_diff_ci(y, best_oof, oof_logo, groups, n_boot=150, seed=random_seed)
+        ci_logo = _clustered_bootstrap_diff_ci(y, best_oof, oof_logo, groups, n_boot=80, seed=random_seed)
         ablation_rows.append(
             {
                 "config_type": "leave_one_group_out",
@@ -1496,7 +1507,7 @@ def compute_objective3(
             continue
         oof_s, _ = _run_cv_model(X_full[:, only_idx], best_factory)
         m_s = _eval_oof_metrics(y, oof_s)
-        ci_s = _clustered_bootstrap_diff_ci(y, best_oof, oof_s, groups, n_boot=120, seed=random_seed)
+        ci_s = _clustered_bootstrap_diff_ci(y, best_oof, oof_s, groups, n_boot=80, seed=random_seed)
         ablation_rows.append(
             {
                 "config_type": "single_group_only",
@@ -1534,7 +1545,7 @@ def compute_objective3(
             p_ab.fit(X_full[tr_idx][:, keep_f], y[tr_idx])
             oof_top5_drop[te_idx] = p_ab.predict_proba(X_full[te_idx][:, keep_f])[:, 1]
         m_t5 = _eval_oof_metrics(y, oof_top5_drop)
-        ci_t5 = _clustered_bootstrap_diff_ci(y, best_oof, oof_top5_drop, groups, n_boot=150, seed=random_seed)
+        ci_t5 = _clustered_bootstrap_diff_ci(y, best_oof, oof_top5_drop, groups, n_boot=80, seed=random_seed)
         ablation_rows.append(
             {
                 "config_type": "top_k_individual_removal",
