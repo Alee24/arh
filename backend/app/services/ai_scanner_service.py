@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
@@ -9,6 +10,7 @@ import statistics
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -30,33 +32,73 @@ from backend.app.services.stylometrics_service import (
 
 logger = logging.getLogger(__name__)
 
-AI_SCANNER_VERSION = "1.1"
-ROBERTA_MODEL_ID = "fakespot-ai/roberta-base-ai-text-detection-v1"
-CAUSAL_LM_MODEL_ID = "distilbert/distilgpt2"
+AI_SCANNER_VERSION = "2.0"
 
+# 6-Detector Open-Source Local Suite (all native safetensors, ungated, exact FP32 on CPU)
+ROBERTA_AI_V1_MODEL_ID = "fakespot-ai/roberta-base-ai-text-detection-v1"
+ROBERTA_OPENAI_MODEL_ID = "roberta-base-openai-detector"
+ROBERTA_ACADEMIC_MODEL_ID = "andreas122001/roberta-academic-detector"
+PERFORMER_LM_MODEL_ID = "distilbert/distilgpt2"
+OBSERVER_LM_MODEL_ID = "gpt2"
+
+# Backwards-compatible aliases
+ROBERTA_MODEL_ID = ROBERTA_AI_V1_MODEL_ID
+CAUSAL_LM_MODEL_ID = PERFORMER_LM_MODEL_ID
+
+# Every open-source detector AND explainability summary gets its own CSV column(s)
 INTERNAL_AI_CSV_COLUMNS: List[str] = [
+    # Ensemble summary
     "internal_ai_score_pct",
     "internal_ai_band",
     "internal_ai_fp_flag",
+    # Detector 1: Supervised Modern LLM Classifier (fakespot-ai/roberta-base-ai-text-detection-v1)
     "internal_roberta_ai_pct",
     "internal_roberta_max_chunk_pct",
     "internal_roberta_flagged_chunks_pct",
+    "internal_roberta_ai_flag",
+    # Detector 2: Supervised OpenAI Baseline (roberta-base-openai-detector)
+    "internal_roberta_openai_pct",
+    "internal_roberta_openai_flag",
+    # Detector 3: Supervised Academic-Domain Classifier (andreas122001/roberta-academic-detector)
+    "internal_roberta_academic_pct",
+    "internal_roberta_academic_flag",
+    # Detector 4: Zero-Shot Fast-DetectGPT (Bao et al., ICLR 2024 on DistilGPT2)
     "internal_fast_detectgpt_ai_pct",
     "internal_fast_detectgpt_curvature",
+    "internal_fast_detectgpt_flag",
+    # Detector 5: Zero-Shot Binoculars-Lite (Hans et al., ICML 2024 on GPT-2 / DistilGPT2)
+    "internal_binoculars_ai_pct",
+    "internal_binoculars_ratio",
+    "internal_binoculars_flag",
+    # Detector 6: Zero-Shot DetectLRR (Su et al., EMNLP 2023) + GLTR + Neural Perplexity
+    "internal_detect_lrr_ai_pct",
+    "internal_detect_lrr_score",
+    "internal_detect_lrr_flag",
     "internal_neural_perplexity",
+    "internal_perplexity_burstiness_cv",
     "internal_gltr_top10_pct",
+    "internal_gltr_top100_pct",
+    "internal_gltr_top1000_pct",
+    "internal_gltr_gt1000_pct",
+    # Detector 7: Transparent Stylometric Baseline
+    "internal_stylometric_ai_pct",
+    "internal_stylometric_flag",
+    # Qualitative per-document feature levels & bidirectional explainability summaries
+    "explain_perplexity_level",
+    "explain_burstiness_level",
+    "explain_lexical_diversity_level",
+    "explain_formality_level",
+    "explain_syntactic_complexity_level",
+    "explain_kenyan_framing_level",
+    "explain_top_ai_pushing_features",
+    "explain_top_human_pulling_features",
     "internal_scanner_engine",
 ]
 
-# Lazy singleton neural model bundle (INT8 quantized on CPU for <400 MB total RAM)
+# Memory-guarded LRU model cache (max 2 transformer models resident in RAM at once -> keeps peak RAM < 800 MB)
 _MODEL_LOCK = threading.Lock()
-_MODELS_LOADED = False
-_ROBERTA_TOK: Any = None
-_ROBERTA_MODEL: Any = None
-_ROBERTA_AI_IDX: int = 1
-_GPT2_TOK: Any = None
-_GPT2_MODEL: Any = None
-_NEURAL_STATUS: str = "uninitialized"
+_MAX_RESIDENT_MODELS = 2
+_MODEL_LRU: "OrderedDict[str, Tuple[Any, Any, Dict[str, Any]]]" = OrderedDict()
 
 _LOCAL_SCAN_PROGRESS: Dict[str, Dict[str, Any]] = {}
 
@@ -65,7 +107,12 @@ def _get_redis():
     try:
         import redis
 
-        r = redis.Redis.from_url(get_settings().redis_url, socket_connect_timeout=1, socket_timeout=2, decode_responses=True)
+        r = redis.Redis.from_url(
+            get_settings().redis_url,
+            socket_connect_timeout=1,
+            socket_timeout=2,
+            decode_responses=True,
+        )
         r.ping()
         return r
     except Exception:
@@ -116,23 +163,34 @@ def classify_internal_ai_band(score_pct: float) -> str:
     return "low_human_like"
 
 
-def _ensure_neural_models_loaded() -> bool:
-    """Lazily download (into persistent /app/datasets/hf_models_cache) and load
-    fakespot-ai/roberta-base-ai-text-detection-v1 (safetensors) and distilbert/distilgpt2
-    in exact FP32 on CPU (preserving uncorrupted LM log-probabilities)."""
-    global _MODELS_LOADED, _ROBERTA_TOK, _ROBERTA_MODEL, _ROBERTA_AI_IDX
-    global _GPT2_TOK, _GPT2_MODEL, _NEURAL_STATUS
+def _is_offline_mode() -> bool:
+    return os.getenv("ARH_AI_SCANNER_OFFLINE_FALLBACK", "").lower() in {"1", "true", "yes"}
 
-    if os.getenv("ARH_AI_SCANNER_OFFLINE_FALLBACK", "").lower() in {"1", "true", "yes"}:
-        _NEURAL_STATUS = "offline_fallback"
-        return False
 
-    if _MODELS_LOADED:
-        return (_ROBERTA_MODEL is not None) or (_GPT2_MODEL is not None)
+def _evict_lru_if_needed(keep_keys: Sequence[str] = ()) -> None:
+    """Evict least-recently-used models so at most _MAX_RESIDENT_MODELS stay in RAM."""
+    while len(_MODEL_LRU) >= _MAX_RESIDENT_MODELS:
+        evict_key = None
+        for k in _MODEL_LRU.keys():
+            if k not in keep_keys:
+                evict_key = k
+                break
+        if evict_key is None:
+            break
+        old = _MODEL_LRU.pop(evict_key, None)
+        del old
+        gc.collect()
+
+
+def _load_model_guarded(model_id: str, kind: str, *, keep_keys: Sequence[str] = ()) -> Optional[Tuple[Any, Any, Dict[str, Any]]]:
+    """Thread-safe, memory-guarded loader for safetensors HF models in exact FP32 on CPU."""
+    if _is_offline_mode():
+        return None
 
     with _MODEL_LOCK:
-        if _MODELS_LOADED:
-            return (_ROBERTA_MODEL is not None) or (_GPT2_MODEL is not None)
+        if model_id in _MODEL_LRU:
+            _MODEL_LRU.move_to_end(model_id)
+            return _MODEL_LRU[model_id]
 
         cache_dir = str((get_settings().data_dir / "hf_models_cache").resolve())
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
@@ -147,69 +205,48 @@ def _ensure_neural_models_loaded() -> bool:
                 AutoTokenizer,
             )
 
-            # Cap CPU threads so web requests & sibling apps stay responsive
             torch.set_num_threads(min(2, os.cpu_count() or 2))
+            _evict_lru_if_needed(keep_keys=keep_keys)
 
-            # 1. Supervised Modern RoBERTa AI Text Detector (native safetensors, exact FP32)
-            try:
-                logger.info("Loading neural AI detector model %s (cache=%s)...", ROBERTA_MODEL_ID, cache_dir)
-                r_tok = AutoTokenizer.from_pretrained(ROBERTA_MODEL_ID, cache_dir=cache_dir)
-                r_mod = AutoModelForSequenceClassification.from_pretrained(
-                    ROBERTA_MODEL_ID,
+            logger.info("Loading HF model %s (%s, cache=%s)...", model_id, kind, cache_dir)
+            tok = AutoTokenizer.from_pretrained(model_id, cache_dir=cache_dir)
+            meta: Dict[str, Any] = {"model_id": model_id, "kind": kind}
+
+            if kind == "seq_cls":
+                mdl = AutoModelForSequenceClassification.from_pretrained(
+                    model_id,
                     cache_dir=cache_dir,
                     use_safetensors=True,
                 )
-                r_mod.eval()
-                # Identify AI class index dynamically from model config
-                id2lbl = {int(k): str(v).lower() for k, v in (getattr(r_mod.config, "id2label", None) or {}).items()}
+                mdl.eval()
+                id2lbl = {int(k): str(v).lower() for k, v in (getattr(mdl.config, "id2label", None) or {}).items()}
                 ai_idx = 1
                 for k, lbl in id2lbl.items():
                     if any(w in lbl for w in ("chatgpt", "fake", "ai", "generated", "machine")):
                         ai_idx = k
                         break
-                _ROBERTA_TOK = r_tok
-                _ROBERTA_MODEL = r_mod
-                _ROBERTA_AI_IDX = ai_idx
-                logger.info("Loaded %s (ai_label_idx=%s, id2label=%s)", ROBERTA_MODEL_ID, ai_idx, id2lbl)
-            except Exception as r_exc:
-                logger.warning("Could not load %s: %s", ROBERTA_MODEL_ID, r_exc)
-
-            # 2. Zero-Shot Causal LM (DistilGPT2, exact FP32 — never INT8 quantize lm_head!)
-            try:
-                logger.info("Loading causal LM %s for Fast-DetectGPT + GLTR + Perplexity...", CAUSAL_LM_MODEL_ID)
-                g_tok = AutoTokenizer.from_pretrained(CAUSAL_LM_MODEL_ID, cache_dir=cache_dir)
-                g_mod = AutoModelForCausalLM.from_pretrained(
-                    CAUSAL_LM_MODEL_ID,
+                meta["ai_idx"] = ai_idx
+                meta["id2label"] = id2lbl
+            else:
+                mdl = AutoModelForCausalLM.from_pretrained(
+                    model_id,
                     cache_dir=cache_dir,
                     use_safetensors=True,
                 )
-                g_mod.eval()
-                _GPT2_TOK = g_tok
-                _GPT2_MODEL = g_mod
-                logger.info("Loaded %s successfully", CAUSAL_LM_MODEL_ID)
-            except Exception as g_exc:
-                logger.warning("Could not load %s: %s", CAUSAL_LM_MODEL_ID, g_exc)
+                mdl.eval()
 
-            if _ROBERTA_MODEL is not None and _GPT2_MODEL is not None:
-                _NEURAL_STATUS = "arh_neural_ensemble_v1"
-            elif _ROBERTA_MODEL is not None:
-                _NEURAL_STATUS = "arh_roberta_only_v1"
-            elif _GPT2_MODEL is not None:
-                _NEURAL_STATUS = "arh_fast_detectgpt_only_v1"
-            else:
-                _NEURAL_STATUS = "arh_statistical_fallback_v1"
+            entry = (tok, mdl, meta)
+            _MODEL_LRU[model_id] = entry
+            _MODEL_LRU.move_to_end(model_id)
+            return entry
         except Exception as exc:
-            logger.warning("PyTorch/Transformers unavailable (%s); using statistical fallback.", exc)
-            _NEURAL_STATUS = "arh_statistical_fallback_v1"
-        finally:
-            _MODELS_LOADED = True
-
-        return (_ROBERTA_MODEL is not None) or (_GPT2_MODEL is not None)
+            logger.warning("Could not load HF model %s (%s): %s", model_id, kind, exc)
+            return None
 
 
 def _split_stratified_passages(text: str, *, target_words: int = 260, max_chunks: int = 6) -> List[Tuple[int, str]]:
     """Split clean body prose into evenly distributed ~260-word passages spanning the entire
-    document (start, middle, and late chapters) without breaking sentences mid-way."""
+    document (early, middle, and late chapters)."""
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
         return []
@@ -218,10 +255,8 @@ def _split_stratified_passages(text: str, *, target_words: int = 260, max_chunks
     if n <= target_words + 60:
         return [(0, clean)]
 
-    # Build contiguous non-overlapping ~target_words blocks
     all_blocks: List[Tuple[int, str]] = []
-    step = target_words
-    for start in range(0, n, step):
+    for start in range(0, n, target_words):
         seg = words[start : start + target_words]
         if len(seg) >= 60 or not all_blocks:
             all_blocks.append((start, " ".join(seg)))
@@ -229,34 +264,37 @@ def _split_stratified_passages(text: str, *, target_words: int = 260, max_chunks
     if len(all_blocks) <= max_chunks:
         return all_blocks
 
-    # Stratified sample across document positions (skipping very first 10% if plenty of blocks to stay in body prose)
     lo = 1 if len(all_blocks) >= max_chunks + 2 else 0
     hi = len(all_blocks) - 1
     chosen_idxs = sorted({int(round(lo + i * (hi - lo) / max(max_chunks - 1, 1))) for i in range(max_chunks)})
     return [all_blocks[i] for i in chosen_idxs]
 
 
-def _score_chunks_roberta(passages: Sequence[Tuple[int, str]]) -> Dict[str, Any]:
+def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
+    loaded = _load_model_guarded(model_id, "seq_cls")
+    if loaded is None:
+        return None
+    tok, mdl, meta = loaded
+    ai_idx = int(meta.get("ai_idx", 1))
     import torch
 
     chunk_probs: List[float] = []
     for _offset, txt in passages:
-        enc = _ROBERTA_TOK(
-            txt,
-            truncation=True,
-            max_length=512,
-            return_tensors="pt",
-        )
+        enc = tok(txt, truncation=True, max_length=512, return_tensors="pt")
         with torch.no_grad():
-            logits = _ROBERTA_MODEL(**enc).logits
+            logits = mdl(**enc).logits
             probs = torch.softmax(logits, dim=-1)[0]
-            p_ai = float(probs[_ROBERTA_AI_IDX].item())
+            p_ai = float(probs[ai_idx].item())
         chunk_probs.append(round(p_ai * 100.0, 2))
 
-    mean_pct = round(statistics.fmean(chunk_probs), 2) if chunk_probs else 0.0
-    max_pct = round(max(chunk_probs), 2) if chunk_probs else 0.0
-    flagged_pct = round((sum(1 for p in chunk_probs if p >= 50.0) / len(chunk_probs)) * 100.0, 2) if chunk_probs else 0.0
+    if not chunk_probs:
+        return None
+
+    mean_pct = round(statistics.fmean(chunk_probs), 2)
+    max_pct = round(max(chunk_probs), 2)
+    flagged_pct = round((sum(1 for p in chunk_probs if p >= 50.0) / len(chunk_probs)) * 100.0, 2)
     return {
+        "model_id": model_id,
         "mean_ai_pct": mean_pct,
         "max_chunk_pct": max_pct,
         "flagged_chunks_pct": flagged_pct,
@@ -264,9 +302,21 @@ def _score_chunks_roberta(passages: Sequence[Tuple[int, str]]) -> Dict[str, Any]
     }
 
 
-def _score_chunks_fast_detectgpt_gltr(passages: Sequence[Tuple[int, str]]) -> Dict[str, Any]:
-    """Compute exact analytical Fast-DetectGPT conditional probability curvature (Bao et al. ICLR 2024),
-    true neural perplexity, and GLTR (Gehrmann et al. ACL 2019) token rank fractions using DistilGPT2."""
+def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
+    """Run exact FP32 DistilGPT2 + GPT-2 cross-model analysis in a single paired pass:
+      1. Fast-DetectGPT conditional probability curvature (Bao et al., ICLR 2024)
+      2. Binoculars-Lite cross-perplexity ratio: obs_NLL(gpt2) / X-CE(distilgpt2 || gpt2) (Hans et al., ICML 2024)
+      3. DetectLRR: -mean(log_p) / mean(log(rank)) (Su et al., EMNLP 2023)
+      4. GLTR exact token rank distribution (Gehrmann et al., ACL 2019) + Neural Perplexity & Burstiness CV
+    Both models share the exact GPT-2 BPE vocabulary (50,257 tokens) and together fit within ~650 MB RAM."""
+    perf_loaded = _load_model_guarded(PERFORMER_LM_MODEL_ID, "causal_lm", keep_keys=(OBSERVER_LM_MODEL_ID,))
+    if perf_loaded is None:
+        return None
+    perf_tok, perf_mdl, _ = perf_loaded
+
+    obs_loaded = _load_model_guarded(OBSERVER_LM_MODEL_ID, "causal_lm", keep_keys=(PERFORMER_LM_MODEL_ID,))
+    obs_mdl = obs_loaded[1] if obs_loaded is not None else None
+
     import torch
 
     curvatures: List[float] = []
@@ -275,47 +325,48 @@ def _score_chunks_fast_detectgpt_gltr(passages: Sequence[Tuple[int, str]]) -> Di
     top100_fracs: List[float] = []
     top1000_fracs: List[float] = []
     gt1000_fracs: List[float] = []
-    chunk_ai_pcts: List[float] = []
+    fd_chunk_ai_pcts: List[float] = []
+
+    bino_ratios: List[float] = []
+    bino_chunk_ai_pcts: List[float] = []
+
+    lrr_scores: List[float] = []
+    lrr_chunk_ai_pcts: List[float] = []
 
     for _offset, txt in passages:
-        enc = _GPT2_TOK(txt, truncation=True, max_length=512, return_tensors="pt")
+        enc = perf_tok(txt, truncation=True, max_length=384, return_tensors="pt")
         input_ids = enc["input_ids"]
         if input_ids.shape[1] < 16:
             continue
         with torch.no_grad():
-            logits = _GPT2_MODEL(input_ids=input_ids).logits[:, :-1, :]  # [1, T-1, V]
-            labels = input_ids[:, 1:]  # [1, T-1]
+            perf_logits = perf_mdl(input_ids=input_ids).logits[:, :-1, :].float()
+            labels = input_ids[:, 1:]
 
-            lprobs = torch.log_softmax(logits, dim=-1)
-            probs = torch.exp(lprobs)
+            perf_lprobs = torch.log_softmax(perf_logits, dim=-1)
+            perf_probs = torch.exp(perf_lprobs)
 
-            # Observed token log-likelihoods
-            ll = lprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)  # [1, T-1]
-            # Exact analytical mean & variance of log-likelihood under model distribution (Fast-DetectGPT!)
-            mu_tilde = (probs * lprobs).sum(dim=-1)
-            var_tilde = (probs * (lprobs ** 2)).sum(dim=-1) - (mu_tilde ** 2)
-            var_tilde = torch.clamp(var_tilde, min=1e-8)
-
+            # Fast-DetectGPT analytical conditional probability curvature on DistilGPT2
+            ll = perf_lprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+            mu_tilde = (perf_probs * perf_lprobs).sum(dim=-1)
+            var_tilde = torch.clamp((perf_probs * (perf_lprobs ** 2)).sum(dim=-1) - (mu_tilde ** 2), min=1e-8)
             curv = float(((ll.sum() - mu_tilde.sum()) / torch.sqrt(var_tilde.sum())).item())
             mean_nll = float((-ll.mean()).item())
             ppl = min(5000.0, math.exp(min(mean_nll, 10.0)))
 
-            # Exact GLTR token ranks
-            target_logits = logits.gather(-1, labels.unsqueeze(-1))  # [1, T-1, 1]
-            ranks = (logits > target_logits).sum(dim=-1).squeeze(0)  # [T-1]
-            t_len = max(int(ranks.numel()), 1)
-            t10 = float((ranks < 10).sum().item()) / t_len
-            t100 = float((ranks < 100).sum().item()) / t_len
-            t1000 = float((ranks < 1000).sum().item()) / t_len
-            gt1000 = float((ranks >= 1000).sum().item()) / t_len
+            # Exact GLTR token ranks on DistilGPT2
+            tgt_perf_logits = perf_logits.gather(-1, labels.unsqueeze(-1))
+            perf_ranks = (perf_logits > tgt_perf_logits).sum(dim=-1).squeeze(0)
+            t_len = max(int(perf_ranks.numel()), 1)
+            t10 = float((perf_ranks < 10).sum().item()) / t_len
+            t100 = float((perf_ranks < 100).sum().item()) / t_len
+            t1000 = float((perf_ranks < 1000).sum().item()) / t_len
+            gt1000 = float((perf_ranks >= 1000).sum().item()) / t_len
 
-            # Calibrated zero-shot AI probability for exact FP32 DistilGPT2 on academic prose:
-            # Human academic prose: curv ~ -2.8..-1.2, ppl ~ 45..110, top10 ~ 0.58..0.68
-            # Predictable / AI-like academic prose: curv ~ -0.8..+2.0+, ppl ~ 16..42, top10 ~ 0.68..0.85
+            # Calibrated Fast-DetectGPT probability for FP32 DistilGPT2 academic prose
             z_curv = (curv + 0.75) * 1.10
             z_ppl = (42.0 - ppl) / 14.0
             z_gltr = (t10 - 0.68) * 12.0
-            p_zero_shot = _sigmoid(0.50 * z_curv + 0.30 * z_ppl + 0.20 * z_gltr) * 100.0
+            p_fd = _sigmoid(0.50 * z_curv + 0.30 * z_ppl + 0.20 * z_gltr) * 100.0
 
             curvatures.append(curv)
             ppls.append(ppl)
@@ -323,36 +374,740 @@ def _score_chunks_fast_detectgpt_gltr(passages: Sequence[Tuple[int, str]]) -> Di
             top100_fracs.append(t100 * 100.0)
             top1000_fracs.append(t1000 * 100.0)
             gt1000_fracs.append(gt1000 * 100.0)
-            chunk_ai_pcts.append(round(p_zero_shot, 2))
+            fd_chunk_ai_pcts.append(round(p_fd, 2))
+
+            # Binoculars-Lite (gpt2 observer / distilgpt2 performer) + DetectLRR on gpt2
+            if obs_mdl is not None:
+                obs_logits = obs_mdl(input_ids=input_ids).logits[:, :-1, :].float()
+                obs_lprobs = torch.log_softmax(obs_logits, dim=-1)
+                obs_nll = float((-obs_lprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)).mean().item())
+                x_ce = float((-(perf_probs * obs_lprobs).sum(dim=-1)).mean().item())
+                bino_ratio = obs_nll / max(x_ce, 1e-6)
+                # Lower Binoculars ratio => more AI-like (empirical academic crossover around 0.85)
+                p_bino = _sigmoid((0.85 - bino_ratio) * 6.5) * 100.0
+                bino_ratios.append(bino_ratio)
+                bino_chunk_ai_pcts.append(round(p_bino, 2))
+
+                tgt_obs_logits = obs_logits.gather(-1, labels.unsqueeze(-1))
+                obs_ranks = (obs_logits > tgt_obs_logits).sum(dim=-1).float() + 1.0
+                mean_log_rank = float(torch.log(obs_ranks).mean().item())
+                lrr = obs_nll / max(mean_log_rank, 1e-6)
+            else:
+                mean_log_rank = float(torch.log(perf_ranks.float() + 1.0).mean().item())
+                lrr = mean_nll / max(mean_log_rank, 1e-6)
+
+            # Higher DetectLRR => more AI-like (empirical crossover around 1.85 on GPT-2)
+            p_lrr = _sigmoid((lrr - 1.85) * 5.0) * 100.0
+            lrr_scores.append(lrr)
+            lrr_chunk_ai_pcts.append(round(p_lrr, 2))
 
     if not curvatures:
-        return {
-            "fast_detectgpt_ai_pct": 0.0,
-            "fast_detectgpt_curvature": 0.0,
-            "neural_perplexity": 0.0,
-            "perplexity_burstiness_cv": 0.0,
-            "gltr_top10_pct": 0.0,
-            "gltr_top100_pct": 0.0,
-            "gltr_top1000_pct": 0.0,
-            "gltr_gt1000_pct": 0.0,
-            "chunk_ai_pcts": [],
-            "chunk_ppls": [],
-        }
+        return None
 
     mean_ppl = statistics.fmean(ppls)
     ppl_cv = (math.sqrt(statistics.pvariance(ppls)) / mean_ppl) if len(ppls) >= 2 and mean_ppl > 1e-6 else 0.0
     return {
-        "fast_detectgpt_ai_pct": round(statistics.fmean(chunk_ai_pcts), 2),
+        "fast_detectgpt_ai_pct": round(statistics.fmean(fd_chunk_ai_pcts), 2),
         "fast_detectgpt_curvature": round(statistics.fmean(curvatures), 4),
+        "binoculars_ai_pct": round(statistics.fmean(bino_chunk_ai_pcts), 2) if bino_chunk_ai_pcts else None,
+        "binoculars_ratio": round(statistics.fmean(bino_ratios), 4) if bino_ratios else None,
+        "detect_lrr_ai_pct": round(statistics.fmean(lrr_chunk_ai_pcts), 2) if lrr_chunk_ai_pcts else None,
+        "detect_lrr_score": round(statistics.fmean(lrr_scores), 4) if lrr_scores else None,
         "neural_perplexity": round(mean_ppl, 2),
         "perplexity_burstiness_cv": round(ppl_cv, 4),
         "gltr_top10_pct": round(statistics.fmean(top10_fracs), 2),
         "gltr_top100_pct": round(statistics.fmean(top100_fracs), 2),
         "gltr_top1000_pct": round(statistics.fmean(top1000_fracs), 2),
         "gltr_gt1000_pct": round(statistics.fmean(gt1000_fracs), 2),
-        "chunk_ai_pcts": chunk_ai_pcts,
+        "chunk_fd_pcts": fd_chunk_ai_pcts,
+        "chunk_bino_pcts": bino_chunk_ai_pcts,
+        "chunk_lrr_pcts": lrr_chunk_ai_pcts,
         "chunk_ppls": [round(x, 2) for x in ppls],
     }
+
+
+# ---------------------------------------------------------------------------
+# Bidirectional Per-Document Feature Attribution Catalog (All 17 Thesis Families)
+# ai_direction: +1 means HIGHER feature value pushes AI score UP;
+#               -1 means LOWER feature value pushes AI score UP (higher pulls toward Human).
+# fallback_mean / fallback_sd are empirical academic prose priors used only when corpus N < 5.
+# ---------------------------------------------------------------------------
+EXPLAINABLE_FEATURE_SPECS: List[Dict[str, Any]] = [
+    {
+        "key": "internal_neural_perplexity",
+        "label": "Neural Perplexity (DistilGPT2)",
+        "family": "F4: Perplexity & Rank",
+        "ai_direction": -1,
+        "weight": 1.35,
+        "fallback_mean": 62.0,
+        "fallback_sd": 22.0,
+        "unit": "",
+        "high_desc": "High perplexity indicates less predictable, idiosyncratic human wording that lowers AI-detection risk.",
+        "low_desc": "Low perplexity indicates highly predictable token continuations typical of LLM prose, pushing AI scores UP.",
+    },
+    {
+        "key": "internal_perplexity_burstiness_cv",
+        "label": "Neural Perplexity Burstiness (CV)",
+        "family": "F4: Perplexity & Rank",
+        "ai_direction": -1,
+        "weight": 0.95,
+        "fallback_mean": 0.28,
+        "fallback_sd": 0.14,
+        "unit": "",
+        "high_desc": "Wide perplexity swings across chapters reflect natural human register shifts (anchors Human classification).",
+        "low_desc": "Flat perplexity across passages mirrors smooth LLM generation cadence, nudging detectors toward AI.",
+    },
+    {
+        "key": "internal_fast_detectgpt_curvature",
+        "label": "Fast-DetectGPT Probability Curvature",
+        "family": "F4: Perplexity & Rank",
+        "ai_direction": +1,
+        "weight": 1.25,
+        "fallback_mean": -2.2,
+        "fallback_sd": 1.4,
+        "unit": "",
+        "high_desc": "Elevated curvature means tokens sit near peak LM probabilities — a core zero-shot AI signal.",
+        "low_desc": "Strongly negative curvature indicates word choices deviate substantially from LM probability peaks (Human signal).",
+    },
+    {
+        "key": "internal_binoculars_ratio",
+        "label": "Binoculars Cross-Perplexity Ratio",
+        "family": "F4: Perplexity & Rank",
+        "ai_direction": -1,
+        "weight": 1.15,
+        "fallback_mean": 0.86,
+        "fallback_sd": 0.14,
+        "unit": "",
+        "high_desc": "Higher observer-to-performer cross-perplexity ratio matches authentic human prose (lowers AI score).",
+        "low_desc": "Compressed cross-perplexity ratio (< 0.85) triggers Binoculars AI classification.",
+    },
+    {
+        "key": "internal_detect_lrr_score",
+        "label": "DetectLRR Log-Likelihood/Log-Rank Ratio",
+        "family": "F4: Perplexity & Rank",
+        "ai_direction": +1,
+        "weight": 0.95,
+        "fallback_mean": 1.78,
+        "fallback_sd": 0.14,
+        "unit": "",
+        "high_desc": "Elevated log-likelihood to log-rank ratio signals overly probable token selection (AI-like).",
+        "low_desc": "Lower DetectLRR reflects diverse human lexical rank choices (anchors Human classification).",
+    },
+    {
+        "key": "internal_gltr_top10_pct",
+        "label": "GLTR Top-10 Token Predictability",
+        "family": "F4: Perplexity & Rank",
+        "ai_direction": +1,
+        "weight": 1.10,
+        "fallback_mean": 60.0,
+        "fallback_sd": 7.5,
+        "unit": "%",
+        "high_desc": "A high share of tokens fall inside the LM's top-10 predictions (GLTR Green zone), increasing AI suspicion.",
+        "low_desc": "Lower GLTR Top-10 share shows less predictable, more original human phrasing (pulls AI score DOWN).",
+    },
+    {
+        "key": "ling_burstiness_cv",
+        "label": "Sentence-Length Burstiness (CV)",
+        "family": "F5-F7: Sentence Length & Burstiness",
+        "ai_direction": -1,
+        "weight": 1.30,
+        "fallback_mean": 0.58,
+        "fallback_sd": 0.16,
+        "unit": "",
+        "high_desc": "High sentence-length variation (strong burstiness) strongly signals human authorship and pulls AI scores DOWN.",
+        "low_desc": "Uniform sentence lengths (low burstiness CV) closely mimic LLM pacing and push AI scores UP.",
+    },
+    {
+        "key": "ling_burstiness_index_bl",
+        "label": "Goh-Barabasi Burstiness Index (B_L)",
+        "family": "F5-F7: Sentence Length & Burstiness",
+        "ai_direction": -1,
+        "weight": 1.05,
+        "fallback_mean": -0.27,
+        "fallback_sd": 0.12,
+        "unit": "",
+        "high_desc": "Higher B_L burstiness index reflects irregular, human-like cadence across paragraphs.",
+        "low_desc": "Lower B_L burstiness index reflects rhythmically regular sentences favored by generative models.",
+    },
+    {
+        "key": "ling_avg_sentence_length",
+        "label": "Mean Sentence Length (Words)",
+        "family": "F5-F7: Sentence Length & Burstiness",
+        "ai_direction": +1,
+        "weight": 0.65,
+        "fallback_mean": 21.5,
+        "fallback_sd": 5.5,
+        "unit": "w",
+        "high_desc": "Longer formal academic sentences can overlap with LLM scholarly summaries and raise detector suspicion.",
+        "low_desc": "Shorter, punchier sentence structures diverge from verbose LLM academic prose.",
+    },
+    {
+        "key": "stylo_mtld",
+        "label": "MTLD Lexical Diversity",
+        "family": "F1-F3: Lexical Diversity",
+        "ai_direction": -1,
+        "weight": 1.15,
+        "fallback_mean": 72.0,
+        "fallback_sd": 22.0,
+        "unit": "",
+        "high_desc": "Rich vocabulary diversity (high MTLD) resists repetitive LLM phrasing and pulls AI scores DOWN.",
+        "low_desc": "Compressed lexical diversity (low MTLD, common in domain-heavy L2 theses) correlates with higher false positives.",
+    },
+    {
+        "key": "stylo_hdd",
+        "label": "HD-D Hypergeometric Diversity",
+        "family": "F1-F3: Lexical Diversity",
+        "ai_direction": -1,
+        "weight": 0.90,
+        "fallback_mean": 0.81,
+        "fallback_sd": 0.06,
+        "unit": "",
+        "high_desc": "High HD-D indicates strong length-independent vocabulary richness (Human anchor).",
+        "low_desc": "Lower HD-D signals narrower vocabulary spread, raising predictability to AI detectors.",
+    },
+    {
+        "key": "stylo_hapax_ratio",
+        "label": "Hapax Legomena Ratio (V1/V)",
+        "family": "F13: Lexical Repetition",
+        "ai_direction": -1,
+        "weight": 0.85,
+        "fallback_mean": 0.48,
+        "fallback_sd": 0.09,
+        "unit": "",
+        "high_desc": "High proportion of once-occurring unique words reflects authentic human specificity (pulls AI score DOWN).",
+        "low_desc": "Low hapax ratio indicates heavy term reuse, increasing statistical predictability.",
+    },
+    {
+        "key": "stylo_bigram_repetition_rate",
+        "label": "Content Bigram Repetition Rate",
+        "family": "F13: Lexical Repetition",
+        "ai_direction": +1,
+        "weight": 0.85,
+        "fallback_mean": 0.22,
+        "fallback_sd": 0.10,
+        "unit": "",
+        "high_desc": "Repeated two-word phrases lower surprisal and can trigger detector false positives.",
+        "low_desc": "Low bigram repetition reflects fresher phrase variation (Human anchor).",
+    },
+    {
+        "key": "stylo_punctuation_entropy",
+        "label": "Punctuation Shannon Entropy",
+        "family": "F8: Punctuation Entropy",
+        "ai_direction": -1,
+        "weight": 1.00,
+        "fallback_mean": 1.85,
+        "fallback_sd": 0.42,
+        "unit": "bits",
+        "high_desc": "Diverse punctuation usage (high entropy) reflects authentic human editorial rhythm (lowers AI score).",
+        "low_desc": "Narrow, repetitive punctuation patterns (low entropy) resemble regularized LLM punctuation.",
+    },
+    {
+        "key": "ling_mean_dependency_distance",
+        "label": "Mean Dependency Distance (Syntax)",
+        "family": "F9-F10: Syntactic & Dependency",
+        "ai_direction": -1,
+        "weight": 0.85,
+        "fallback_mean": 3.05,
+        "fallback_sd": 0.55,
+        "unit": "",
+        "high_desc": "Longer syntactic dependency spans reflect complex human clause structures (pulls AI score DOWN).",
+        "low_desc": "Shorter, flatter syntactic dependencies simplify parse structure and overlap with AI output.",
+    },
+    {
+        "key": "ling_mean_parse_tree_depth",
+        "label": "Syntactic Parse Tree Depth",
+        "family": "F9-F10: Syntactic & Dependency",
+        "ai_direction": -1,
+        "weight": 0.75,
+        "fallback_mean": 6.2,
+        "fallback_sd": 1.4,
+        "unit": "",
+        "high_desc": "Deeper nested syntax indicates organic human academic elaboration.",
+        "low_desc": "Shallower parse trees exhibit simpler clause structures often flagged by detectors.",
+    },
+    {
+        "key": "stylo_heylighen_formality_f",
+        "label": "Heylighen Register Formality (F-Score)",
+        "family": "F11: POS & Register",
+        "ai_direction": +1,
+        "weight": 1.25,
+        "fallback_mean": 68.0,
+        "fallback_sd": 6.5,
+        "unit": "",
+        "high_desc": "Impersonal, nominalized formal thesis register closely overlaps with LLM academic prose (strong FP driver).",
+        "low_desc": "More active, contextual, less stiff register diverges from generic LLM formality (pulls AI score DOWN).",
+    },
+    {
+        "key": "ling_passive_voice_ratio",
+        "label": "Passive Voice Density",
+        "family": "F11: POS & Register",
+        "ai_direction": +1,
+        "weight": 0.90,
+        "fallback_mean": 0.28,
+        "fallback_sd": 0.12,
+        "unit": "",
+        "high_desc": "Heavy academic passive voice standardizes clause openings and increases false-positive risk.",
+        "low_desc": "Lower passive density introduces varied active agency typical of human writing.",
+    },
+    {
+        "key": "ling_flesch_kincaid_grade",
+        "label": "Flesch-Kincaid Readability Grade",
+        "family": "F12: Readability",
+        "ai_direction": +1,
+        "weight": 0.70,
+        "fallback_mean": 13.8,
+        "fallback_sd": 2.4,
+        "unit": "",
+        "high_desc": "Dense multisyllabic academic register can elevate supervised classifier AI probability.",
+        "low_desc": "More accessible sentence/syllable complexity lowers overlap with high-register LLM output.",
+    },
+    {
+        "key": "ai_common_word_coverage_ratio",
+        "label": "Common-Core Vocabulary Coverage",
+        "family": "F14-F15: Function Words & Core Lexicon",
+        "ai_direction": +1,
+        "weight": 1.00,
+        "fallback_mean": 0.54,
+        "fallback_sd": 0.08,
+        "unit": "",
+        "high_desc": "Heavy reliance on high-frequency core English words lowers surprisal (Liang et al. 2023 L2 bias mechanism).",
+        "low_desc": "Lower common-core ratio indicates specialized domain vocabulary that raises human authenticity.",
+    },
+    {
+        "key": "ke_formulaic_thesis_phrases_per_1k",
+        "label": "Kenyan Institutional Thesis Framing",
+        "family": "F16-F17: Cohesion & Kenyan L2 Register",
+        "ai_direction": +1,
+        "weight": 1.30,
+        "fallback_mean": 0.75,
+        "fallback_sd": 0.95,
+        "unit": "/1k",
+        "high_desc": "Canonical Kenyan university templates ('the study sought to', 'the findings revealed that') trigger AI classifiers.",
+        "low_desc": "Minimal formulaic thesis boilerplate keeps phrasing distinctive and lowers false-positive risk.",
+    },
+    {
+        "key": "ke_discourse_connective_total_per_1k",
+        "label": "Discourse Connective Density",
+        "family": "F16-F17: Cohesion & Kenyan L2 Register",
+        "ai_direction": +1,
+        "weight": 1.05,
+        "fallback_mean": 6.5,
+        "fallback_sd": 3.5,
+        "unit": "/1k",
+        "high_desc": "Dense formal transitions ('furthermore', 'moreover', 'consequently') strongly resemble LLM discourse transitions.",
+        "low_desc": "Restrained transition-marker density avoids LLM-style rhetorical signposting (pulls AI score DOWN).",
+    },
+    {
+        "key": "ke_adjacent_sentence_cohesion",
+        "label": "Adjacent Sentence Lexical Cohesion",
+        "family": "F16-F17: Cohesion & Kenyan L2 Register",
+        "ai_direction": +1,
+        "weight": 0.80,
+        "fallback_mean": 0.16,
+        "fallback_sd": 0.07,
+        "unit": "",
+        "high_desc": "High sentence-to-sentence lexical overlap increases topical smoothness and predictability.",
+        "low_desc": "Lower adjacent overlap reflects wider human topical shifts across sentences.",
+    },
+]
+
+
+def _get_corpus_feature_baselines(db: Optional[Session]) -> Dict[str, Dict[str, Any]]:
+    """Compute live corpus mean, SD, and sorted distribution for all explainable features
+    so every document gets exact corpus percentiles and z-scores."""
+    if db is None:
+        return {}
+    try:
+        rows = (
+            db.query(DocumentFile.stylometric_features, DocumentFile.internal_ai_scan_json)
+            .filter(DocumentFile.download_status == "completed")
+            .limit(1200)
+            .all()
+        )
+        buckets: Dict[str, List[float]] = {s["key"]: [] for s in EXPLAINABLE_FEATURE_SPECS}
+        for sf, scan in rows:
+            flat = flatten_stylometric_and_ai_columns(sf) if isinstance(sf, dict) else {}
+            sc = scan if isinstance(scan, dict) else {}
+            merged = dict(flat)
+            merged["internal_neural_perplexity"] = sc.get("neural_perplexity")
+            merged["internal_perplexity_burstiness_cv"] = sc.get("perplexity_burstiness_cv")
+            merged["internal_fast_detectgpt_curvature"] = sc.get("fast_detectgpt_curvature")
+            merged["internal_binoculars_ratio"] = sc.get("binoculars_ratio")
+            merged["internal_detect_lrr_score"] = sc.get("detect_lrr_score")
+            merged["internal_gltr_top10_pct"] = sc.get("gltr_top10_pct")
+            for k in buckets:
+                v = merged.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    buckets[k].append(float(v))
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for k, vals in buckets.items():
+            if len(vals) >= 5:
+                vals.sort()
+                mu = statistics.fmean(vals)
+                sd = statistics.stdev(vals) if len(vals) >= 2 else 1.0
+                out[k] = {"mean": mu, "sd": max(sd, 1e-6), "sorted": vals, "n": len(vals)}
+        return out
+    except Exception:
+        return {}
+
+
+def _percentile_rank(sorted_vals: Sequence[float], val: float) -> float:
+    if not sorted_vals:
+        return 50.0
+    below = sum(1 for x in sorted_vals if x < val)
+    equal = sum(1 for x in sorted_vals if x == val)
+    return round(((below + 0.5 * equal) / len(sorted_vals)) * 100.0, 1)
+
+
+def _level_label_from_z(z: float, pct: Optional[float] = None) -> str:
+    if pct is not None:
+        if pct >= 85.0:
+            return "Very High"
+        if pct >= 65.0:
+            return "High"
+        if pct <= 15.0:
+            return "Very Low"
+        if pct <= 35.0:
+            return "Low"
+        return "Moderate"
+    if z >= 1.25:
+        return "Very High"
+    if z >= 0.45:
+        return "High"
+    if z <= -1.25:
+        return "Very Low"
+    if z <= -0.45:
+        return "Low"
+    return "Moderate"
+
+
+def build_bidirectional_feature_explanations(
+    flat_feats: Dict[str, Any],
+    *,
+    scan_metrics: Optional[Dict[str, Any]] = None,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+    local_shap_map: Optional[Dict[str, float]] = None,
+    ensemble_score_pct: float = 0.0,
+) -> Dict[str, Any]:
+    """Build a complete, transparent, bidirectional list of ALL thesis features explaining
+    both what pushed this document's AI score UP (+) and what pulled it DOWN (-),
+    integrating exact out-of-fold SHAP values when available."""
+    sc = scan_metrics or {}
+    baselines = corpus_baselines or {}
+    shap_map = local_shap_map or {}
+
+    merged = dict(flat_feats or {})
+    merged["internal_neural_perplexity"] = sc.get("neural_perplexity")
+    merged["internal_perplexity_burstiness_cv"] = sc.get("perplexity_burstiness_cv")
+    merged["internal_fast_detectgpt_curvature"] = sc.get("fast_detectgpt_curvature")
+    merged["internal_binoculars_ratio"] = sc.get("binoculars_ratio")
+    merged["internal_detect_lrr_score"] = sc.get("detect_lrr_score")
+    merged["internal_gltr_top10_pct"] = sc.get("gltr_top10_pct")
+
+    all_items: List[Dict[str, Any]] = []
+    for spec in EXPLAINABLE_FEATURE_SPECS:
+        k = spec["key"]
+        raw_v = merged.get(k)
+        if not isinstance(raw_v, (int, float)) or isinstance(raw_v, bool) or not math.isfinite(raw_v):
+            continue
+        val = float(raw_v)
+        base = baselines.get(k)
+        if base:
+            mu = float(base["mean"])
+            sd = max(float(base["sd"]), 1e-6)
+            pct = _percentile_rank(base["sorted"], val)
+            baseline_src = f"corpus_n={base['n']}"
+        else:
+            mu = float(spec["fallback_mean"])
+            sd = max(float(spec["fallback_sd"]), 1e-6)
+            # Approximate Gaussian CDF percentile from z
+            z_tmp = (val - mu) / sd
+            pct = round(0.5 * (1.0 + math.erf(z_tmp / math.sqrt(2.0))) * 100.0, 1)
+            baseline_src = "academic_prior"
+
+        z = max(-3.5, min(3.5, (val - mu) / sd))
+        level = _level_label_from_z(z, pct if base else None)
+        ai_dir = int(spec["ai_direction"])
+        std_signed = round(z * ai_dir * float(spec["weight"]), 4)
+
+        # If exact out-of-fold SHAP exists for this feature, attach it and use it for ranking!
+        shap_val = shap_map.get(k)
+        if isinstance(shap_val, (int, float)) and math.isfinite(shap_val):
+            signed_contribution = round(float(shap_val), 4)
+            attribution_source = "out_of_fold_shap"
+            # Direction from SHAP when magnitude is meaningful
+            if signed_contribution >= 0.015:
+                direction = "pushes_ai_up"
+            elif signed_contribution <= -0.015:
+                direction = "pulls_human_down"
+            else:
+                direction = "neutral"
+        else:
+            signed_contribution = std_signed
+            attribution_source = "standardized_stylometric_z"
+            if std_signed >= 0.35:
+                direction = "pushes_ai_up"
+            elif std_signed <= -0.35:
+                direction = "pulls_human_down"
+            else:
+                direction = "neutral"
+
+        is_high_side = z >= 0
+        reason = spec["high_desc"] if is_high_side else spec["low_desc"]
+        unit = spec["unit"]
+        if unit == "%":
+            fmt_val = f"{val:.1f}%"
+        elif unit == "/1k":
+            fmt_val = f"{val:.2f}/1k"
+        elif unit == "bits":
+            fmt_val = f"{val:.2f} bits"
+        elif unit == "w":
+            fmt_val = f"{val:.1f} words"
+        else:
+            fmt_val = f"{val:.3f}" if abs(val) < 10 else f"{val:.2f}"
+
+        all_items.append(
+            {
+                "feature": k,
+                "label": spec["label"],
+                "family": spec["family"],
+                "value": round(val, 4),
+                "formatted_value": fmt_val,
+                "corpus_mean": round(mu, 4),
+                "corpus_percentile": pct,
+                "z_score": round(z, 3),
+                "level": level,
+                "ai_direction_rule": "higher_increases_ai" if ai_dir > 0 else "lower_increases_ai",
+                "direction": direction,
+                "signed_contribution": signed_contribution,
+                "shap_value": round(float(shap_val), 5) if isinstance(shap_val, (int, float)) else None,
+                "attribution_source": attribution_source,
+                "baseline_source": baseline_src,
+                "explanation": reason,
+            }
+        )
+
+    # Sort descending by absolute contribution so strongest drivers (positive OR negative) rise to the top
+    all_items.sort(key=lambda x: abs(float(x["signed_contribution"])), reverse=True)
+
+    pushing_up = [x for x in all_items if x["direction"] == "pushes_ai_up"]
+    pushing_up.sort(key=lambda x: float(x["signed_contribution"]), reverse=True)
+
+    pulling_down = [x for x in all_items if x["direction"] == "pulls_human_down"]
+    pulling_down.sort(key=lambda x: float(x["signed_contribution"]))  # most negative first
+
+    # Build plain-English document-specific verdict explaining WHY the score is high or low
+    band = classify_internal_ai_band(ensemble_score_pct)
+    top_up_str = ", ".join(f"{x['label']} ({x['level']}: {x['formatted_value']})" for x in pushing_up[:3])
+    top_down_str = ", ".join(f"{x['label']} ({x['level']}: {x['formatted_value']})" for x in pulling_down[:3])
+
+    if band == "high_fp_risk":
+        verdict = (
+            f"High false-positive risk ({ensemble_score_pct:.1f}% AI). "
+            + (f"Primary features pushing AI score UP: {top_up_str}. " if top_up_str else "")
+            + (f"Offsetting human-like features pulling score DOWN: {top_down_str}." if top_down_str else "")
+        )
+    elif band == "moderate_fp_risk":
+        verdict = (
+            f"Moderate false-positive risk ({ensemble_score_pct:.1f}% AI) with mixed signals. "
+            + (f"Features pushing score UP: {top_up_str}. " if top_up_str else "")
+            + (f"Features pulling score DOWN toward human: {top_down_str}." if top_down_str else "")
+        )
+    else:
+        verdict = (
+            f"Low AI score ({ensemble_score_pct:.1f}% — classified Human-like). "
+            + (f"Key features keeping this score LOW: {top_down_str}. " if top_down_str else "")
+            + (f"Minor features slightly nudging AI risk: {top_up_str}." if top_up_str else "")
+        )
+
+    # Key level lookups for CSV
+    by_key = {x["feature"]: x for x in all_items}
+
+    def _lvl(key: str) -> str:
+        it = by_key.get(key)
+        return f"{it['level']} ({it['formatted_value']}, P{int(round(it['corpus_percentile']))})" if it else ""
+
+    csv_explain = {
+        "explain_perplexity_level": _lvl("internal_neural_perplexity"),
+        "explain_burstiness_level": _lvl("ling_burstiness_cv"),
+        "explain_lexical_diversity_level": _lvl("stylo_mtld"),
+        "explain_formality_level": _lvl("stylo_heylighen_formality_f"),
+        "explain_syntactic_complexity_level": _lvl("ling_mean_dependency_distance"),
+        "explain_kenyan_framing_level": _lvl("ke_formulaic_thesis_phrases_per_1k"),
+        "explain_top_ai_pushing_features": "; ".join(
+            f"{x['label']}={x['formatted_value']} ({x['level']}, +{abs(x['signed_contribution']):.2f})"
+            for x in pushing_up[:5]
+        ),
+        "explain_top_human_pulling_features": "; ".join(
+            f"{x['label']}={x['formatted_value']} ({x['level']}, -{abs(x['signed_contribution']):.2f})"
+            for x in pulling_down[:5]
+        ),
+    }
+
+    # Backwards-compatible false_positive_drivers list (top AI-pushing items)
+    legacy_drivers = [
+        {
+            "feature": x["feature"],
+            "label": x["label"],
+            "value": x["formatted_value"],
+            "severity": "high" if abs(x["signed_contribution"]) >= 1.1 else "moderate",
+            "explanation": x["explanation"],
+        }
+        for x in pushing_up[:8]
+    ]
+
+    return {
+        "score_explanation_summary": verdict.strip(),
+        "feature_contributions": all_items,
+        "top_ai_pushing": pushing_up[:8],
+        "top_human_pulling": pulling_down[:8],
+        "false_positive_drivers": legacy_drivers,
+        "csv_explain_columns": csv_explain,
+    }
+
+
+def _build_per_model_explanations(
+    *,
+    rob_v1: Optional[Dict[str, Any]],
+    rob_openai: Optional[Dict[str, Any]],
+    rob_acad: Optional[Dict[str, Any]],
+    lm_res: Optional[Dict[str, Any]],
+    stylo_pct: float,
+    top_up: Sequence[Dict[str, Any]],
+    top_down: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Generate a clear, transparent breakdown explaining WHY each individual AI detector
+    scored high or low on this document."""
+    up_hint = ", ".join(f"{x['label']} ({x['level']})" for x in top_up[:2]) or "formal academic patterns"
+    down_hint = ", ".join(f"{x['label']} ({x['level']})" for x in top_down[:2]) or "natural human variation"
+    out: List[Dict[str, Any]] = []
+
+    if rob_v1:
+        p = rob_v1["mean_ai_pct"]
+        out.append({
+            "key": "roberta_ai_v1",
+            "name": "RoBERTa-AI-v1 (Modern LLM)",
+            "model_id": ROBERTA_AI_V1_MODEL_ID,
+            "paradigm": "Supervised Transformer",
+            "score_pct": p,
+            "flag": 1 if p >= 50.0 else 0,
+            "metric_detail": f"Max chunk: {rob_v1['max_chunk_pct']}% · Flagged chunks: {rob_v1['flagged_chunks_pct']}%",
+            "why": (
+                f"Flagged HIGH ({p:.1f}%): {rob_v1['flagged_chunks_pct']:.0f}% of passages triggered modern ChatGPT/GPT-4 surface patterns, aligning with {up_hint}."
+                if p >= 50.0
+                else f"Scored MODERATE ({p:.1f}%): localized peak passage hit {rob_v1['max_chunk_pct']:.1f}% while other sections stayed human-like ({down_hint})."
+                if p >= 20.0
+                else f"Scored LOW ({p:.1f}%): passages consistently read as human-authored ({down_hint})."
+            ),
+        })
+
+    if rob_openai:
+        p = rob_openai["mean_ai_pct"]
+        out.append({
+            "key": "roberta_openai",
+            "name": "RoBERTa-OpenAI (Classic Baseline)",
+            "model_id": ROBERTA_OPENAI_MODEL_ID,
+            "paradigm": "Supervised Transformer",
+            "score_pct": p,
+            "flag": 1 if p >= 50.0 else 0,
+            "metric_detail": f"Max chunk: {rob_openai['max_chunk_pct']}% · Flagged chunks: {rob_openai['flagged_chunks_pct']}%",
+            "why": (
+                f"Flagged HIGH ({p:.1f}%): classic GPT-2-era classifier reacted to formal repetition / predictable transitions ({up_hint})."
+                if p >= 50.0
+                else f"Scored LOW/MODERATE ({p:.1f}%): prose did not trigger classic GPT-2 supervised artifacts ({down_hint})."
+            ),
+        })
+
+    if rob_acad:
+        p = rob_acad["mean_ai_pct"]
+        out.append({
+            "key": "roberta_academic",
+            "name": "RoBERTa-Academic (Scholarly Domain)",
+            "model_id": ROBERTA_ACADEMIC_MODEL_ID,
+            "paradigm": "Supervised Academic Transformer",
+            "score_pct": p,
+            "flag": 1 if p >= 50.0 else 0,
+            "metric_detail": f"Max chunk: {rob_acad['max_chunk_pct']}% · Flagged chunks: {rob_acad['flagged_chunks_pct']}%",
+            "why": (
+                f"Flagged HIGH ({p:.1f}%): even an academic-domain classifier flagged this document's phrasing ({up_hint})."
+                if p >= 50.0
+                else f"Scored LOW ({p:.1f}%): academic-domain training correctly recognizes scholarly conventions as human prose ({down_hint})."
+            ),
+        })
+
+    if lm_res:
+        p_fd = lm_res["fast_detectgpt_ai_pct"]
+        curv = lm_res["fast_detectgpt_curvature"]
+        ppl = lm_res["neural_perplexity"]
+        gltr10 = lm_res["gltr_top10_pct"]
+        out.append({
+            "key": "fast_detectgpt",
+            "name": "Fast-DetectGPT (DistilGPT2)",
+            "model_id": PERFORMER_LM_MODEL_ID,
+            "paradigm": "Zero-Shot Probability Curvature",
+            "score_pct": p_fd,
+            "flag": 1 if p_fd >= 50.0 else 0,
+            "metric_detail": f"Curvature: {curv:.3f} · PPL: {ppl:.1f} · GLTR Top-10: {gltr10:.1f}%",
+            "why": (
+                f"Scored HIGH ({p_fd:.1f}%): low neural perplexity ({ppl:.1f}) and elevated probability curvature ({curv:.2f}) show high token predictability."
+                if p_fd >= 50.0
+                else f"Scored LOW ({p_fd:.1f}%): high neural perplexity ({ppl:.1f}) and negative curvature ({curv:.2f}) confirm unpredictable human word choices."
+            ),
+        })
+
+        if lm_res.get("binoculars_ai_pct") is not None:
+            p_b = float(lm_res["binoculars_ai_pct"])
+            br = float(lm_res["binoculars_ratio"])
+            out.append({
+                "key": "binoculars",
+                "name": "Binoculars-Lite (GPT-2 / DistilGPT2)",
+                "model_id": f"{OBSERVER_LM_MODEL_ID} / {PERFORMER_LM_MODEL_ID}",
+                "paradigm": "Zero-Shot Cross-Perplexity Ratio",
+                "score_pct": p_b,
+                "flag": 1 if p_b >= 50.0 else 0,
+                "metric_detail": f"Cross-PPL Ratio: {br:.4f} (< 0.85 => AI-like)",
+                "why": (
+                    f"Scored HIGH ({p_b:.1f}%): compressed Binoculars ratio ({br:.3f} < 0.85) means GPT-2 predicts this text almost as easily as the performer LM."
+                    if p_b >= 50.0
+                    else f"Scored LOW ({p_b:.1f}%): elevated Binoculars ratio ({br:.3f}) separates human prose from machine cross-perplexity."
+                ),
+            })
+
+        if lm_res.get("detect_lrr_ai_pct") is not None:
+            p_lrr = float(lm_res["detect_lrr_ai_pct"])
+            lrr = float(lm_res["detect_lrr_score"])
+            out.append({
+                "key": "detect_lrr",
+                "name": "DetectLRR + GLTR (GPT-2)",
+                "model_id": OBSERVER_LM_MODEL_ID,
+                "paradigm": "Zero-Shot Log-Rank Ratio",
+                "score_pct": p_lrr,
+                "flag": 1 if p_lrr >= 50.0 else 0,
+                "metric_detail": f"LRR: {lrr:.3f} · GLTR Top-10: {gltr10:.1f}% · Top-100: {lm_res['gltr_top100_pct']:.1f}%",
+                "why": (
+                    f"Scored HIGH ({p_lrr:.1f}%): elevated log-likelihood/log-rank ratio ({lrr:.3f}) shows consistently top-ranked token selections."
+                    if p_lrr >= 50.0
+                    else f"Scored LOW ({p_lrr:.1f}%): moderate/low LRR ({lrr:.3f}) reflects human lexical rank diversity."
+                ),
+            })
+
+    out.append({
+        "key": "stylometric_baseline",
+        "name": "Stylometric Baseline (Ch. 1-3 Features)",
+        "model_id": "arh_stylometric_v4",
+        "paradigm": "Transparent Feature-Based Classifier",
+        "score_pct": round(stylo_pct, 2),
+        "flag": 1 if stylo_pct >= 50.0 else 0,
+        "metric_detail": "Deterministic burstiness, entropy, formality & Kenyan/L2 composite",
+        "why": (
+            f"Elevated stylometric predictability ({stylo_pct:.1f}%), led by {up_hint}."
+            if stylo_pct >= 50.0
+            else f"Moderate/Low stylometric predictability ({stylo_pct:.1f}%), anchored by {down_hint}."
+        ),
+    })
+
+    return out
 
 
 def explain_false_positive_drivers(
@@ -362,128 +1117,31 @@ def explain_false_positive_drivers(
     curvature: Optional[float] = None,
     gltr_top10: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
-    """Identify the concrete stylometric, Kenyan/L2 academic, and neural LM features in THIS
-    document that push AI detectors toward falsely flagging pre-AI human prose."""
-    drivers: List[Dict[str, Any]] = []
-
-    def _num(key: str) -> Optional[float]:
-        v = flat_feats.get(key)
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-
-    if curvature is not None and curvature >= 1.5:
-        drivers.append({
-            "feature": "internal_fast_detectgpt_curvature",
-            "label": "High Fast-DetectGPT Probability Curvature",
-            "value": round(curvature, 3),
-            "severity": "high" if curvature >= 2.5 else "moderate",
-            "explanation": "Token choices consistently sit near the causal LM's highest-probability peaks, a primary zero-shot AI trigger.",
-        })
-    if neural_ppl is not None and 0 < neural_ppl <= 38.0:
-        drivers.append({
-            "feature": "internal_neural_perplexity",
-            "label": "Low Neural Perplexity (DistilGPT2)",
-            "value": round(neural_ppl, 2),
-            "severity": "high" if neural_ppl <= 26.0 else "moderate",
-            "explanation": "Predictable academic phrasing yields low LM perplexity, mimicking LLM text generation.",
-        })
-    if gltr_top10 is not None and gltr_top10 >= 72.0:
-        drivers.append({
-            "feature": "internal_gltr_top10_pct",
-            "label": "High GLTR Top-10 Token Predictability",
-            "value": f"{round(gltr_top10, 1)}%",
-            "severity": "high" if gltr_top10 >= 78.0 else "moderate",
-            "explanation": "Over 72% of words fall within the LM's top-10 predicted continuations (GLTR Green zone).",
-        })
-
-    b_cv = _num("ling_burstiness_cv")
-    if b_cv is not None and b_cv < 0.55:
-        drivers.append({
-            "feature": "ling_burstiness_cv",
-            "label": "Low Sentence-Length Burstiness (CV)",
-            "value": round(b_cv, 3),
-            "severity": "high" if b_cv < 0.45 else "moderate",
-            "explanation": "Uniform sentence lengths across chapters reduce rhythmic burstiness, strongly triggering GPTZero/Turnitin.",
-        })
-
-    form_f = _num("stylo_heylighen_formality_f")
-    if form_f is not None and form_f >= 68.0:
-        drivers.append({
-            "feature": "stylo_heylighen_formality_f",
-            "label": "Elevated Heylighen Register Formality",
-            "value": round(form_f, 1),
-            "severity": "high" if form_f >= 74.0 else "moderate",
-            "explanation": "Impersonal, nominalized, formal thesis register closely overlaps with LLM academic style.",
-        })
-
-    ke_form = _num("ke_formulaic_thesis_phrases_per_1k")
-    if ke_form is not None and ke_form >= 0.8:
-        drivers.append({
-            "feature": "ke_formulaic_thesis_phrases_per_1k",
-            "label": "Dense Kenyan Institutional Thesis Framing",
-            "value": f"{round(ke_form, 2)}/1k",
-            "severity": "high" if ke_form >= 2.0 else "moderate",
-            "explanation": "Canonical Kenyan university thesis templates ('the study sought to', 'the findings revealed that') lower perplexity.",
-        })
-
-    mtld = _num("stylo_mtld")
-    if mtld is not None and 0 < mtld < 65.0:
-        drivers.append({
-            "feature": "stylo_mtld",
-            "label": "Compressed Lexical Diversity (MTLD)",
-            "value": round(mtld, 1),
-            "severity": "high" if mtld < 50.0 else "moderate",
-            "explanation": "Repeated domain terminology and lower lexical diversity (common in L2 academic theses) correlate with false positives.",
-        })
-
-    common_cov = _num("ai_common_word_coverage_ratio")
-    if common_cov is not None and common_cov >= 0.58:
-        drivers.append({
-            "feature": "ai_common_word_coverage_ratio",
-            "label": "High Common-Core Vocabulary Coverage",
-            "value": f"{round(common_cov * 100.0, 1)}%",
-            "severity": "moderate",
-            "explanation": "Heavy reliance on high-frequency English core words lowers surprisal (Liang et al. 2023 non-native detector bias).",
-        })
-
-    passive = _num("ling_passive_voice_ratio")
-    if passive is not None and passive >= 0.35:
-        drivers.append({
-            "feature": "ling_passive_voice_ratio",
-            "label": "High Passive Voice Density",
-            "value": f"{round(passive * 100.0, 1)}%",
-            "severity": "moderate",
-            "explanation": "Frequent academic passive constructions standardize clause structure and reduce syntactic entropy.",
-        })
-
-    disc_conn = _num("ke_discourse_connective_total_per_1k")
-    if disc_conn is not None and disc_conn >= 8.0:
-        drivers.append({
-            "feature": "ke_discourse_connective_total_per_1k",
-            "label": "Frequent Formal Discourse Transitions",
-            "value": f"{round(disc_conn, 2)}/1k",
-            "severity": "moderate",
-            "explanation": "Dense formal transitions ('furthermore', 'moreover', 'therefore', 'consequently') are heavy LLM classifier triggers.",
-        })
-
-    # Sort high severity first
-    drivers.sort(key=lambda d: (0 if d["severity"] == "high" else 1))
-    return drivers[:8]
+    """Backwards-compatible helper returning top AI-pushing drivers."""
+    res = build_bidirectional_feature_explanations(
+        flat_feats,
+        scan_metrics={
+            "neural_perplexity": neural_ppl,
+            "fast_detectgpt_curvature": curvature,
+            "gltr_top10_pct": gltr_top10,
+        },
+        ensemble_score_pct=50.0,
+    )
+    return res["false_positive_drivers"]
 
 
 def scan_text_internal_ai(
-    clean_text: str,
+    text: str,
     *,
     stylometric_features: Optional[Dict[str, Any]] = None,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+    local_shap_map: Optional[Dict[str, float]] = None,
     use_neural: bool = True,
     max_chunks: int = 6,
 ) -> Dict[str, Any]:
-    """Run the ARH Internal Neural Ensemble AI Scanner on clean academic body prose.
-    Combines:
-      1. Hello-SimpleAI/chatgpt-detector-roberta (supervised HC3 transformer, INT8 CPU)
-      2. distilbert/distilgpt2 (zero-shot Fast-DetectGPT curvature + GLTR + neural perplexity)
-      3. v4.0 stylometric/burstiness predictability index
-    """
-    raw = (clean_text or "").strip()
+    """Run the 6-Model Open-Source Neural Ensemble AI Scanner + Bidirectional Feature Explainability
+    on clean academic prose (View A)."""
+    raw = (text or "").strip()
     if len(raw) < 80:
         return {
             "scanner_version": AI_SCANNER_VERSION,
@@ -494,8 +1152,14 @@ def scan_text_internal_ai(
             "roberta_ai_pct": None,
             "roberta_max_chunk_pct": None,
             "roberta_flagged_chunks_pct": None,
+            "roberta_openai_pct": None,
+            "roberta_academic_pct": None,
             "fast_detectgpt_ai_pct": None,
             "fast_detectgpt_curvature": None,
+            "binoculars_ai_pct": None,
+            "binoculars_ratio": None,
+            "detect_lrr_ai_pct": None,
+            "detect_lrr_score": None,
             "neural_perplexity": None,
             "perplexity_burstiness_cv": None,
             "gltr_top10_pct": None,
@@ -505,7 +1169,13 @@ def scan_text_internal_ai(
             "stylometric_ai_pct": 0.0,
             "chunks_analyzed": 0,
             "top_flagged_passages": [],
+            "model_scores": [],
+            "score_explanation_summary": "Insufficient text length (<80 chars) for AI detection.",
+            "feature_contributions": [],
+            "top_ai_pushing": [],
+            "top_human_pulling": [],
             "false_positive_drivers": [],
+            "csv_explain_columns": {},
         }
 
     feats = stylometric_features if isinstance(stylometric_features, dict) else extract_linguistic_features(raw, use_spacy=False)
@@ -513,121 +1183,333 @@ def scan_text_internal_ai(
     stylo_pct = float(flat.get("ai_predictability_pct") or 0.0)
 
     passages = _split_stratified_passages(raw, target_words=260, max_chunks=max_chunks)
-    neural_ready = _ensure_neural_models_loaded() if use_neural else False
 
-    rob_res: Optional[Dict[str, Any]] = None
-    gpt_res: Optional[Dict[str, Any]] = None
+    rob_v1: Optional[Dict[str, Any]] = None
+    rob_openai: Optional[Dict[str, Any]] = None
+    rob_acad: Optional[Dict[str, Any]] = None
+    lm_res: Optional[Dict[str, Any]] = None
 
-    if neural_ready and passages:
-        if _ROBERTA_MODEL is not None and _ROBERTA_TOK is not None:
-            try:
-                rob_res = _score_chunks_roberta(passages)
-            except Exception as exc:
-                logger.warning("RoBERTa inference failed: %s", exc)
-        if _GPT2_MODEL is not None and _GPT2_TOK is not None:
-            try:
-                gpt_res = _score_chunks_fast_detectgpt_gltr(passages)
-            except Exception as exc:
-                logger.warning("DistilGPT2 Fast-DetectGPT inference failed: %s", exc)
+    if use_neural and not _is_offline_mode() and passages:
+        # Run each model cleanly through our memory-guarded LRU (peak RAM < 800 MB)
+        rob_v1 = _score_seq_classifier(ROBERTA_AI_V1_MODEL_ID, passages)
+        rob_openai = _score_seq_classifier(ROBERTA_OPENAI_MODEL_ID, passages)
+        rob_acad = _score_seq_classifier(ROBERTA_ACADEMIC_MODEL_ID, passages)
+        lm_res = _score_causal_lm_suite(passages)
 
-    # Combine ensemble cleanly based on active neural components
-    if rob_res and gpt_res:
-        combined = 0.70 * rob_res["mean_ai_pct"] + 0.20 * gpt_res["fast_detectgpt_ai_pct"] + 0.10 * stylo_pct
-        engine = "arh_neural_ensemble_v1 (RoBERTa-AI-v1 + DistilGPT2-FastDetectGPT/GLTR)"
-    elif rob_res:
-        combined = 0.85 * rob_res["mean_ai_pct"] + 0.15 * stylo_pct
-        engine = "arh_roberta_ai_v1"
-    elif gpt_res:
-        combined = 0.75 * gpt_res["fast_detectgpt_ai_pct"] + 0.25 * stylo_pct
-        engine = "arh_fast_detectgpt_gltr_v1"
-    else:
-        combined = stylo_pct
-        engine = "arh_statistical_fallback_v1"
+    # Weighted multi-paradigm ensemble combining all active open-source detectors
+    weighted_terms: List[Tuple[float, float]] = []
+    active_names: List[str] = []
+    if rob_v1:
+        weighted_terms.append((0.36, rob_v1["mean_ai_pct"]))
+        active_names.append("RoBERTa-AI-v1")
+    if rob_openai:
+        weighted_terms.append((0.14, rob_openai["mean_ai_pct"]))
+        active_names.append("RoBERTa-OpenAI")
+    if rob_acad:
+        weighted_terms.append((0.14, rob_acad["mean_ai_pct"]))
+        active_names.append("RoBERTa-Academic")
+    if lm_res:
+        weighted_terms.append((0.14, lm_res["fast_detectgpt_ai_pct"]))
+        active_names.append("Fast-DetectGPT")
+        if lm_res.get("binoculars_ai_pct") is not None:
+            weighted_terms.append((0.10, float(lm_res["binoculars_ai_pct"])))
+            active_names.append("Binoculars-Lite")
+        if lm_res.get("detect_lrr_ai_pct") is not None:
+            weighted_terms.append((0.06, float(lm_res["detect_lrr_ai_pct"])))
+            active_names.append("DetectLRR")
+    weighted_terms.append((0.06 if weighted_terms else 1.0, stylo_pct))
 
+    total_w = sum(w for w, _ in weighted_terms) or 1.0
+    combined = sum(w * v for w, v in weighted_terms) / total_w
     combined_pct = round(max(0.0, min(100.0, combined)), 2)
     band = classify_internal_ai_band(combined_pct)
 
-    # Build top highlighted passages sorted by chunk AI score descending
+    if len(active_names) >= 4:
+        engine = f"arh_6model_neural_ensemble_v2 ({' + '.join(active_names)})"
+    elif active_names:
+        engine = f"arh_neural_v2 ({' + '.join(active_names)})"
+    else:
+        engine = "arh_statistical_fallback_v2"
+
+    # Build top highlighted passages with per-model chunk scores
     chunk_rows: List[Dict[str, Any]] = []
     for idx, (word_off, ptxt) in enumerate(passages):
-        r_p = rob_res["chunk_probs_pct"][idx] if (rob_res and idx < len(rob_res["chunk_probs_pct"])) else None
-        g_p = gpt_res["chunk_ai_pcts"][idx] if (gpt_res and idx < len(gpt_res["chunk_ai_pcts"])) else None
-        g_ppl = gpt_res["chunk_ppls"][idx] if (gpt_res and idx < len(gpt_res["chunk_ppls"])) else None
-        if r_p is not None and g_p is not None:
-            c_score = round(0.60 * r_p + 0.40 * g_p, 2)
-        elif r_p is not None:
-            c_score = r_p
-        elif g_p is not None:
-            c_score = g_p
-        else:
-            c_score = combined_pct
+        r1 = rob_v1["chunk_probs_pct"][idx] if (rob_v1 and idx < len(rob_v1["chunk_probs_pct"])) else None
+        r2 = rob_openai["chunk_probs_pct"][idx] if (rob_openai and idx < len(rob_openai["chunk_probs_pct"])) else None
+        r3 = rob_acad["chunk_probs_pct"][idx] if (rob_acad and idx < len(rob_acad["chunk_probs_pct"])) else None
+        fd = lm_res["chunk_fd_pcts"][idx] if (lm_res and idx < len(lm_res["chunk_fd_pcts"])) else None
+        bi = lm_res["chunk_bino_pcts"][idx] if (lm_res and idx < len(lm_res["chunk_bino_pcts"])) else None
+        ppl = lm_res["chunk_ppls"][idx] if (lm_res and idx < len(lm_res["chunk_ppls"])) else None
+
+        c_terms = []
+        if r1 is not None:
+            c_terms.append((0.40, r1))
+        if r2 is not None:
+            c_terms.append((0.15, r2))
+        if r3 is not None:
+            c_terms.append((0.15, r3))
+        if fd is not None:
+            c_terms.append((0.18, fd))
+        if bi is not None:
+            c_terms.append((0.12, bi))
+        c_score = round(sum(w * v for w, v in c_terms) / sum(w for w, _ in c_terms), 2) if c_terms else combined_pct
+
         chunk_rows.append(
             {
                 "chunk_index": idx + 1,
                 "word_offset": word_off,
                 "chunk_ai_pct": c_score,
-                "roberta_pct": r_p,
-                "fast_detectgpt_pct": g_p,
-                "neural_perplexity": g_ppl,
+                "roberta_pct": r1,
+                "roberta_openai_pct": r2,
+                "roberta_academic_pct": r3,
+                "fast_detectgpt_pct": fd,
+                "binoculars_pct": bi,
+                "neural_perplexity": ppl,
                 "excerpt_preview": ptxt[:420] + ("..." if len(ptxt) > 420 else ""),
             }
         )
     chunk_rows.sort(key=lambda x: x["chunk_ai_pct"], reverse=True)
 
-    fp_drivers = explain_false_positive_drivers(
+    # Full bidirectional feature attribution (explains BOTH high AND low scores!)
+    scan_metrics_for_explain = {
+        "neural_perplexity": lm_res["neural_perplexity"] if lm_res else None,
+        "perplexity_burstiness_cv": lm_res["perplexity_burstiness_cv"] if lm_res else None,
+        "fast_detectgpt_curvature": lm_res["fast_detectgpt_curvature"] if lm_res else None,
+        "binoculars_ratio": lm_res.get("binoculars_ratio") if lm_res else None,
+        "detect_lrr_score": lm_res.get("detect_lrr_score") if lm_res else None,
+        "gltr_top10_pct": lm_res["gltr_top10_pct"] if lm_res else None,
+    }
+    bidir = build_bidirectional_feature_explanations(
         flat,
-        neural_ppl=gpt_res["neural_perplexity"] if gpt_res else None,
-        curvature=gpt_res["fast_detectgpt_curvature"] if gpt_res else None,
-        gltr_top10=gpt_res["gltr_top10_pct"] if gpt_res else None,
+        scan_metrics=scan_metrics_for_explain,
+        corpus_baselines=corpus_baselines,
+        local_shap_map=local_shap_map,
+        ensemble_score_pct=combined_pct,
+    )
+
+    model_scores = _build_per_model_explanations(
+        rob_v1=rob_v1,
+        rob_openai=rob_openai,
+        rob_acad=rob_acad,
+        lm_res=lm_res,
+        stylo_pct=stylo_pct,
+        top_up=bidir["top_ai_pushing"],
+        top_down=bidir["top_human_pulling"],
     )
 
     return {
         "scanner_version": AI_SCANNER_VERSION,
         "scanner_engine": engine,
         "models_used": {
-            "supervised_classifier": ROBERTA_MODEL_ID if rob_res else None,
-            "zero_shot_causal_lm": CAUSAL_LM_MODEL_ID if gpt_res else None,
+            "roberta_ai_v1": ROBERTA_AI_V1_MODEL_ID if rob_v1 else None,
+            "roberta_openai": ROBERTA_OPENAI_MODEL_ID if rob_openai else None,
+            "roberta_academic": ROBERTA_ACADEMIC_MODEL_ID if rob_acad else None,
+            "fast_detectgpt_performer": PERFORMER_LM_MODEL_ID if lm_res else None,
+            "binoculars_observer": OBSERVER_LM_MODEL_ID if (lm_res and lm_res.get("binoculars_ai_pct") is not None) else None,
         },
         "internal_ai_score_pct": combined_pct,
         "internal_ai_band": band,
         "internal_ai_fp_flag": 1 if combined_pct >= 50.0 else 0,
-        "roberta_ai_pct": rob_res["mean_ai_pct"] if rob_res else None,
-        "roberta_max_chunk_pct": rob_res["max_chunk_pct"] if rob_res else None,
-        "roberta_flagged_chunks_pct": rob_res["flagged_chunks_pct"] if rob_res else None,
-        "fast_detectgpt_ai_pct": gpt_res["fast_detectgpt_ai_pct"] if gpt_res else None,
-        "fast_detectgpt_curvature": gpt_res["fast_detectgpt_curvature"] if gpt_res else None,
-        "neural_perplexity": gpt_res["neural_perplexity"] if gpt_res else None,
-        "perplexity_burstiness_cv": gpt_res["perplexity_burstiness_cv"] if gpt_res else None,
-        "gltr_top10_pct": gpt_res["gltr_top10_pct"] if gpt_res else None,
-        "gltr_top100_pct": gpt_res["gltr_top100_pct"] if gpt_res else None,
-        "gltr_top1000_pct": gpt_res["gltr_top1000_pct"] if gpt_res else None,
-        "gltr_gt1000_pct": gpt_res["gltr_gt1000_pct"] if gpt_res else None,
+        # Individual detector scores
+        "roberta_ai_pct": rob_v1["mean_ai_pct"] if rob_v1 else None,
+        "roberta_max_chunk_pct": rob_v1["max_chunk_pct"] if rob_v1 else None,
+        "roberta_flagged_chunks_pct": rob_v1["flagged_chunks_pct"] if rob_v1 else None,
+        "roberta_openai_pct": rob_openai["mean_ai_pct"] if rob_openai else None,
+        "roberta_openai_max_chunk_pct": rob_openai["max_chunk_pct"] if rob_openai else None,
+        "roberta_academic_pct": rob_acad["mean_ai_pct"] if rob_acad else None,
+        "roberta_academic_max_chunk_pct": rob_acad["max_chunk_pct"] if rob_acad else None,
+        "fast_detectgpt_ai_pct": lm_res["fast_detectgpt_ai_pct"] if lm_res else None,
+        "fast_detectgpt_curvature": lm_res["fast_detectgpt_curvature"] if lm_res else None,
+        "binoculars_ai_pct": lm_res.get("binoculars_ai_pct") if lm_res else None,
+        "binoculars_ratio": lm_res.get("binoculars_ratio") if lm_res else None,
+        "detect_lrr_ai_pct": lm_res.get("detect_lrr_ai_pct") if lm_res else None,
+        "detect_lrr_score": lm_res.get("detect_lrr_score") if lm_res else None,
+        "neural_perplexity": lm_res["neural_perplexity"] if lm_res else None,
+        "perplexity_burstiness_cv": lm_res["perplexity_burstiness_cv"] if lm_res else None,
+        "gltr_top10_pct": lm_res["gltr_top10_pct"] if lm_res else None,
+        "gltr_top100_pct": lm_res["gltr_top100_pct"] if lm_res else None,
+        "gltr_top1000_pct": lm_res["gltr_top1000_pct"] if lm_res else None,
+        "gltr_gt1000_pct": lm_res["gltr_gt1000_pct"] if lm_res else None,
         "stylometric_ai_pct": round(stylo_pct, 2),
         "chunks_analyzed": len(passages),
         "top_flagged_passages": chunk_rows[:4],
-        "false_positive_drivers": fp_drivers,
+        "model_scores": model_scores,
+        # Full bidirectional explainability
+        "score_explanation_summary": bidir["score_explanation_summary"],
+        "feature_contributions": bidir["feature_contributions"],
+        "top_ai_pushing": bidir["top_ai_pushing"],
+        "top_human_pulling": bidir["top_human_pulling"],
+        "false_positive_drivers": bidir["false_positive_drivers"],
+        "csv_explain_columns": bidir["csv_explain_columns"],
     }
+
+
+def _flag_or_blank(val: Any, threshold: float = 50.0) -> Any:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return 1 if float(val) >= threshold else 0
+    return ""
 
 
 def flatten_internal_ai_columns(doc: DocumentFile) -> Dict[str, Any]:
     scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else {}
     if doc.internal_ai_score_pct is None and not scan:
         return {col: "" for col in INTERNAL_AI_CSV_COLUMNS}
+
     score = doc.internal_ai_score_pct if doc.internal_ai_score_pct is not None else scan.get("internal_ai_score_pct", "")
     band = doc.internal_ai_band or scan.get("internal_ai_band", "")
+
+    # Lazily compute bidirectional explainability columns if missing (e.g. from older v1 scans)
+    csv_exp = scan.get("csv_explain_columns")
+    if not isinstance(csv_exp, dict) or not csv_exp:
+        flat = flatten_stylometric_and_ai_columns(doc.stylometric_features) if isinstance(doc.stylometric_features, dict) else {}
+        local_shap = (doc.local_shap_json or {}).get("feature_shap") if isinstance(doc.local_shap_json, dict) else None
+        bidir = build_bidirectional_feature_explanations(
+            flat,
+            scan_metrics=scan,
+            local_shap_map=local_shap,
+            ensemble_score_pct=float(score) if isinstance(score, (int, float)) else 0.0,
+        )
+        csv_exp = bidir["csv_explain_columns"]
+
+    def _v(key: str) -> Any:
+        val = scan.get(key)
+        return val if val is not None else ""
+
+    rob_v1 = scan.get("roberta_ai_pct")
+    rob_oa = scan.get("roberta_openai_pct")
+    rob_ac = scan.get("roberta_academic_pct")
+    fd = scan.get("fast_detectgpt_ai_pct")
+    bi = scan.get("binoculars_ai_pct")
+    lrr = scan.get("detect_lrr_ai_pct")
+    st = scan.get("stylometric_ai_pct")
+
     return {
         "internal_ai_score_pct": score,
         "internal_ai_band": band,
-        "internal_ai_fp_flag": scan.get("internal_ai_fp_flag", (1 if isinstance(score, (int, float)) and score >= 50.0 else 0)),
-        "internal_roberta_ai_pct": scan.get("roberta_ai_pct", "") if scan.get("roberta_ai_pct") is not None else "",
-        "internal_roberta_max_chunk_pct": scan.get("roberta_max_chunk_pct", "") if scan.get("roberta_max_chunk_pct") is not None else "",
-        "internal_roberta_flagged_chunks_pct": scan.get("roberta_flagged_chunks_pct", "") if scan.get("roberta_flagged_chunks_pct") is not None else "",
-        "internal_fast_detectgpt_ai_pct": scan.get("fast_detectgpt_ai_pct", "") if scan.get("fast_detectgpt_ai_pct") is not None else "",
-        "internal_fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature", "") if scan.get("fast_detectgpt_curvature") is not None else "",
-        "internal_neural_perplexity": scan.get("neural_perplexity", "") if scan.get("neural_perplexity") is not None else "",
-        "internal_gltr_top10_pct": scan.get("gltr_top10_pct", "") if scan.get("gltr_top10_pct") is not None else "",
-        "internal_scanner_engine": scan.get("scanner_engine", ""),
+        "internal_ai_fp_flag": scan.get("internal_ai_fp_flag", _flag_or_blank(score)),
+        "internal_roberta_ai_pct": _v("roberta_ai_pct"),
+        "internal_roberta_max_chunk_pct": _v("roberta_max_chunk_pct"),
+        "internal_roberta_flagged_chunks_pct": _v("roberta_flagged_chunks_pct"),
+        "internal_roberta_ai_flag": _flag_or_blank(rob_v1),
+        "internal_roberta_openai_pct": _v("roberta_openai_pct"),
+        "internal_roberta_openai_flag": _flag_or_blank(rob_oa),
+        "internal_roberta_academic_pct": _v("roberta_academic_pct"),
+        "internal_roberta_academic_flag": _flag_or_blank(rob_ac),
+        "internal_fast_detectgpt_ai_pct": _v("fast_detectgpt_ai_pct"),
+        "internal_fast_detectgpt_curvature": _v("fast_detectgpt_curvature"),
+        "internal_fast_detectgpt_flag": _flag_or_blank(fd),
+        "internal_binoculars_ai_pct": _v("binoculars_ai_pct"),
+        "internal_binoculars_ratio": _v("binoculars_ratio"),
+        "internal_binoculars_flag": _flag_or_blank(bi),
+        "internal_detect_lrr_ai_pct": _v("detect_lrr_ai_pct"),
+        "internal_detect_lrr_score": _v("detect_lrr_score"),
+        "internal_detect_lrr_flag": _flag_or_blank(lrr),
+        "internal_neural_perplexity": _v("neural_perplexity"),
+        "internal_perplexity_burstiness_cv": _v("perplexity_burstiness_cv"),
+        "internal_gltr_top10_pct": _v("gltr_top10_pct"),
+        "internal_gltr_top100_pct": _v("gltr_top100_pct"),
+        "internal_gltr_top1000_pct": _v("gltr_top1000_pct"),
+        "internal_gltr_gt1000_pct": _v("gltr_gt1000_pct"),
+        "internal_stylometric_ai_pct": _v("stylometric_ai_pct"),
+        "internal_stylometric_flag": _flag_or_blank(st),
+        "explain_perplexity_level": csv_exp.get("explain_perplexity_level", ""),
+        "explain_burstiness_level": csv_exp.get("explain_burstiness_level", ""),
+        "explain_lexical_diversity_level": csv_exp.get("explain_lexical_diversity_level", ""),
+        "explain_formality_level": csv_exp.get("explain_formality_level", ""),
+        "explain_syntactic_complexity_level": csv_exp.get("explain_syntactic_complexity_level", ""),
+        "explain_kenyan_framing_level": csv_exp.get("explain_kenyan_framing_level", ""),
+        "explain_top_ai_pushing_features": csv_exp.get("explain_top_ai_pushing_features", ""),
+        "explain_top_human_pulling_features": csv_exp.get("explain_top_human_pulling_features", ""),
+        "internal_scanner_engine": _v("scanner_engine"),
     }
+
+
+def enrich_scan_with_live_explainability(
+    db: Session,
+    doc: DocumentFile,
+    scan: Dict[str, Any],
+    *,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Ensure any cached or fresh AI scan payload includes up-to-date corpus-calibrated
+    bidirectional feature contributions and out-of-fold SHAP values (when available)."""
+    out = dict(scan or {})
+    flat = flatten_stylometric_and_ai_columns(doc.stylometric_features) if isinstance(doc.stylometric_features, dict) else {}
+    local_shap = (doc.local_shap_json or {}).get("feature_shap") if isinstance(doc.local_shap_json, dict) else None
+    baselines = corpus_baselines if corpus_baselines is not None else _get_corpus_feature_baselines(db)
+    score = float(out.get("internal_ai_score_pct") or doc.internal_ai_score_pct or 0.0)
+
+    bidir = build_bidirectional_feature_explanations(
+        flat,
+        scan_metrics=out,
+        corpus_baselines=baselines,
+        local_shap_map=local_shap,
+        ensemble_score_pct=score,
+    )
+    out["score_explanation_summary"] = bidir["score_explanation_summary"]
+    out["feature_contributions"] = bidir["feature_contributions"]
+    out["top_ai_pushing"] = bidir["top_ai_pushing"]
+    out["top_human_pulling"] = bidir["top_human_pulling"]
+    out["false_positive_drivers"] = bidir["false_positive_drivers"]
+    out["csv_explain_columns"] = bidir["csv_explain_columns"]
+    out["has_out_of_fold_shap"] = bool(local_shap)
+    out["shap_model_name"] = (doc.local_shap_json or {}).get("model_name") if isinstance(doc.local_shap_json, dict) else None
+    out["shap_target_detector"] = (doc.local_shap_json or {}).get("target_detector") if isinstance(doc.local_shap_json, dict) else None
+
+    if not out.get("model_scores"):
+        # Synthesize model_scores cleanly for v1 cached scans too
+        rob_v1 = (
+            {
+                "mean_ai_pct": out["roberta_ai_pct"],
+                "max_chunk_pct": out.get("roberta_max_chunk_pct") or out["roberta_ai_pct"],
+                "flagged_chunks_pct": out.get("roberta_flagged_chunks_pct") or 0.0,
+            }
+            if out.get("roberta_ai_pct") is not None
+            else None
+        )
+        rob_oa = (
+            {
+                "mean_ai_pct": out["roberta_openai_pct"],
+                "max_chunk_pct": out.get("roberta_openai_max_chunk_pct") or out["roberta_openai_pct"],
+                "flagged_chunks_pct": 0.0,
+            }
+            if out.get("roberta_openai_pct") is not None
+            else None
+        )
+        rob_ac = (
+            {
+                "mean_ai_pct": out["roberta_academic_pct"],
+                "max_chunk_pct": out.get("roberta_academic_max_chunk_pct") or out["roberta_academic_pct"],
+                "flagged_chunks_pct": 0.0,
+            }
+            if out.get("roberta_academic_pct") is not None
+            else None
+        )
+        lm_res = (
+            {
+                "fast_detectgpt_ai_pct": out.get("fast_detectgpt_ai_pct") or 0.0,
+                "fast_detectgpt_curvature": out.get("fast_detectgpt_curvature") or 0.0,
+                "binoculars_ai_pct": out.get("binoculars_ai_pct"),
+                "binoculars_ratio": out.get("binoculars_ratio"),
+                "detect_lrr_ai_pct": out.get("detect_lrr_ai_pct"),
+                "detect_lrr_score": out.get("detect_lrr_score"),
+                "neural_perplexity": out.get("neural_perplexity") or 0.0,
+                "gltr_top10_pct": out.get("gltr_top10_pct") or 0.0,
+                "gltr_top100_pct": out.get("gltr_top100_pct") or 0.0,
+            }
+            if out.get("fast_detectgpt_ai_pct") is not None
+            else None
+        )
+        out["model_scores"] = _build_per_model_explanations(
+            rob_v1=rob_v1,
+            rob_openai=rob_oa,
+            rob_acad=rob_ac,
+            lm_res=lm_res,
+            stylo_pct=float(out.get("stylometric_ai_pct") or 0.0),
+            top_up=bidir["top_ai_pushing"],
+            top_down=bidir["top_human_pulling"],
+        )
+    return out
 
 
 def scan_document_internal_ai(
@@ -636,43 +1518,57 @@ def scan_document_internal_ai(
     *,
     force_rescan: bool = False,
     use_neural: bool = True,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-    """Ensure clean View A text & v4.0 features exist for `doc`, then run the ARH Internal
-    Neural Ensemble AI Scanner and persist results to DocumentFile."""
+    """Run the 6-Model Internal Open-Source Neural AI Scanner + Bidirectional Feature Explainability
+    on a single DocumentFile and persist results to Postgres."""
     if (
         not force_rescan
         and doc.internal_ai_score_pct is not None
         and isinstance(doc.internal_ai_scan_json, dict)
         and doc.internal_ai_scan_json.get("scanner_version") == AI_SCANNER_VERSION
     ):
-        return True, "cached", doc.internal_ai_scan_json
+        enriched = enrich_scan_with_live_explainability(
+            db,
+            doc,
+            doc.internal_ai_scan_json,
+            corpus_baselines=corpus_baselines,
+        )
+        return True, "cached", enriched
 
-    # Ensure v4.0 features & clean View A text exist first
-    if not is_current_feature_schema(doc.stylometric_features) or not (doc.view_a_path and Path(doc.view_a_path).is_file()):
-        ok_f, code_f = extract_features_for_document(db, doc, force_reextract=False, use_spacy=True)
-        if not ok_f:
-            return False, code_f, None
+    if not is_current_feature_schema(doc.stylometric_features) or not doc.view_a_path or not Path(doc.view_a_path).is_file():
+        ok_feat, feat_code = extract_features_for_document(db, doc, force_reextract=False, use_spacy=True)
+        if not ok_feat and not (doc.view_a_path and Path(doc.view_a_path).is_file()):
+            return False, feat_code, None
 
-    clean_text = ""
+    text = ""
     if doc.view_a_path and Path(doc.view_a_path).is_file():
-        clean_text = Path(doc.view_a_path).read_text(encoding="utf-8", errors="replace").strip()
+        text = Path(doc.view_a_path).read_text(encoding="utf-8", errors="replace").strip()
     elif doc.extracted_text_path and Path(doc.extracted_text_path).is_file():
-        clean_text = Path(doc.extracted_text_path).read_text(encoding="utf-8", errors="replace").strip()
+        text = Path(doc.extracted_text_path).read_text(encoding="utf-8", errors="replace").strip()
 
-    if len(clean_text) < 80:
-        return False, "empty_text", None
+    if len(text) < 80:
+        return False, "insufficient_text", None
 
-    res = scan_text_internal_ai(
-        clean_text,
+    baselines = corpus_baselines if corpus_baselines is not None else _get_corpus_feature_baselines(db)
+    local_shap = (doc.local_shap_json or {}).get("feature_shap") if isinstance(doc.local_shap_json, dict) else None
+
+    result = scan_text_internal_ai(
+        text,
         stylometric_features=doc.stylometric_features,
+        corpus_baselines=baselines,
+        local_shap_map=local_shap,
         use_neural=use_neural,
-        max_chunks=6,
     )
-    doc.internal_ai_score_pct = float(res["internal_ai_score_pct"])
-    doc.internal_ai_band = str(res["internal_ai_band"])
-    doc.internal_ai_scan_json = res
+    result["has_out_of_fold_shap"] = bool(local_shap)
+    result["shap_model_name"] = (doc.local_shap_json or {}).get("model_name") if isinstance(doc.local_shap_json, dict) else None
+    result["shap_target_detector"] = (doc.local_shap_json or {}).get("target_detector") if isinstance(doc.local_shap_json, dict) else None
+
+    doc.internal_ai_score_pct = float(result["internal_ai_score_pct"])
+    doc.internal_ai_band = str(result["internal_ai_band"])
+    doc.internal_ai_scan_json = result
     doc.internal_ai_scanned_at = datetime.now(timezone.utc)
-    return True, "scanned", res
+    return True, "scanned", result
 
 
 def run_bulk_internal_ai_scan(
@@ -685,8 +1581,8 @@ def run_bulk_internal_ai_scan(
     force_rescan: bool = False,
     use_neural: bool = True,
 ) -> Dict[str, Any]:
-    """Run the Internal Neural Ensemble AI Scanner across all matching downloaded documents
-    with live Redis progress tracking and memory-safe single-process execution."""
+    """Background Celery worker job to scan all matching downloaded documents with the
+    6-model Open-Source Neural Ensemble AI Scanner and bidirectional feature attribution."""
     jid = job_id or f"aiscan_{uuid.uuid4().hex[:12]}"
     t0 = time.monotonic()
     started_iso = datetime.now(timezone.utc).isoformat()
@@ -700,66 +1596,75 @@ def run_bulk_internal_ai_scan(
             included_only=included_only,
         )
         doc_ids = [row[0] for row in q.with_entities(DocumentFile.id).order_by(DocumentFile.id.asc()).all()]
+        corpus_baselines = _get_corpus_feature_baselines(db)
 
         state: Dict[str, Any] = {
             "job_id": jid,
             "status": "running",
+            "started_at": started_iso,
+            "updated_at": started_iso,
             "total": len(doc_ids),
             "processed": 0,
             "scanned": 0,
-            "skipped_cached": 0,
+            "cached": 0,
             "failed": 0,
             "high_fp_count": 0,
             "moderate_fp_count": 0,
-            "low_count": 0,
-            "current_file": "Loading neural AI detector models (RoBERTa-HC3 + DistilGPT2)...",
-            "scanner_engine": _NEURAL_STATUS,
-            "started_at": started_iso,
-            "updated_at": started_iso,
-            "completed_at": None,
+            "low_human_count": 0,
+            "current_file": "Initializing 6-model neural ensemble...",
+            "scanner_engine": "initializing",
             "elapsed_seconds": 0.0,
         }
         _save_scan_progress(jid, state)
 
-        if use_neural:
-            _ensure_neural_models_loaded()
-            state["scanner_engine"] = _NEURAL_STATUS
-            _save_scan_progress(jid, state)
-
-        for idx, did in enumerate(doc_ids, start=1):
-            doc = db.get(DocumentFile, did)
+        for idx, doc_id in enumerate(doc_ids, start=1):
+            doc = db.get(DocumentFile, doc_id)
             if not doc:
                 continue
-            state["current_file"] = doc.original_filename or f"DOC_{did:06d}"
-            ok, code, res = scan_document_internal_ai(
-                db,
-                doc,
-                force_rescan=force_rescan,
-                use_neural=use_neural,
-            )
-            if ok and code == "cached":
-                state["skipped_cached"] += 1
-            elif ok:
-                state["scanned"] += 1
-            else:
-                state["failed"] += 1
-
-            if ok and res:
-                band = res.get("internal_ai_band")
-                if band == "high_fp_risk":
-                    state["high_fp_count"] += 1
-                elif band == "moderate_fp_risk":
-                    state["moderate_fp_count"] += 1
+            fname = Path(doc.local_path).name if doc.local_path else doc.original_filename
+            state["current_file"] = fname
+            try:
+                ok, code, res = scan_document_internal_ai(
+                    db,
+                    doc,
+                    force_rescan=force_rescan,
+                    use_neural=use_neural,
+                    corpus_baselines=corpus_baselines,
+                )
+                if ok and res:
+                    if code == "cached":
+                        state["cached"] += 1
+                    else:
+                        state["scanned"] += 1
+                    state["scanner_engine"] = res.get("scanner_engine", state["scanner_engine"])
+                    band = res.get("internal_ai_band")
+                    if band == "high_fp_risk":
+                        state["high_fp_count"] += 1
+                    elif band == "moderate_fp_risk":
+                        state["moderate_fp_count"] += 1
+                    else:
+                        state["low_human_count"] += 1
                 else:
-                    state["low_count"] += 1
+                    state["failed"] += 1
+            except Exception as exc:
+                logger.warning("Internal AI scan failed on doc %s: %s", doc_id, exc)
+                state["failed"] += 1
 
             state["processed"] = idx
             state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
             state["updated_at"] = datetime.now(timezone.utc).isoformat()
 
-            if idx % 5 == 0 or idx == len(doc_ids):
-                db.commit()
+            if idx % 3 == 0 or idx == len(doc_ids):
+                try:
+                    db.commit()
+                except Exception:
+                    db.rollback()
                 _save_scan_progress(jid, state)
+
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
         state["status"] = "completed"
         state["current_file"] = ""

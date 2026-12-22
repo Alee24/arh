@@ -28,6 +28,7 @@ from backend.app.models.models import (
 from backend.app.services.ai_scanner_service import (
     AI_SCANNER_VERSION,
     INTERNAL_AI_CSV_COLUMNS,
+    enrich_scan_with_live_explainability,
     get_ai_scan_job_progress,
     scan_document_internal_ai,
 )
@@ -237,12 +238,17 @@ def list_document_features(
                 "internal_ai_scanned_at": doc.internal_ai_scanned_at.isoformat() if doc.internal_ai_scanned_at else None,
                 "internal_ai_summary": {
                     "roberta_ai_pct": scan.get("roberta_ai_pct") if scan else None,
+                    "roberta_openai_pct": scan.get("roberta_openai_pct") if scan else None,
+                    "roberta_academic_pct": scan.get("roberta_academic_pct") if scan else None,
                     "fast_detectgpt_ai_pct": scan.get("fast_detectgpt_ai_pct") if scan else None,
+                    "binoculars_ai_pct": scan.get("binoculars_ai_pct") if scan else None,
+                    "detect_lrr_ai_pct": scan.get("detect_lrr_ai_pct") if scan else None,
                     "neural_perplexity": scan.get("neural_perplexity") if scan else None,
                     "fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature") if scan else None,
                     "gltr_top10_pct": scan.get("gltr_top10_pct") if scan else None,
                     "scanner_engine": scan.get("scanner_engine") if scan else None,
                 },
+                "is_ai_reference": bool(doc.is_ai_reference),
                 "summary_features": {
                     "word_count": flat.get("stylo_word_count"),
                     "sentence_count": flat.get("stylo_sentence_count"),
@@ -312,8 +318,13 @@ def get_document_features_detail(
         "feature_extraction_error": doc.feature_extraction_error,
         "internal_ai_score_pct": doc.internal_ai_score_pct,
         "internal_ai_band": doc.internal_ai_band,
-        "internal_ai_scan": doc.internal_ai_scan_json,
+        "internal_ai_scan": (
+            enrich_scan_with_live_explainability(db, doc, doc.internal_ai_scan_json)
+            if isinstance(doc.internal_ai_scan_json, dict)
+            else None
+        ),
         "internal_ai_scanned_at": doc.internal_ai_scanned_at.isoformat() if doc.internal_ai_scanned_at else None,
+        "is_ai_reference": bool(doc.is_ai_reference),
         "flat_features": flat,
         "raw_features": feats,
         "detector_scores": det,
@@ -447,6 +458,7 @@ async def upload_document_to_feature_extractor(
     doc_type: Optional[str] = Form(default=None),
     run_ai_scan: bool = Form(default=True),
     use_neural: bool = Form(default=True),
+    is_ai_reference: bool = Form(default=False),
     user: User = Depends(require_roles("admin", "researcher")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
@@ -567,6 +579,7 @@ async def upload_document_to_feature_extractor(
             validation_status="valid",
             downloaded_at=datetime.now(timezone.utc),
             eligibility_status="INCLUDED",
+            is_ai_reference=bool(is_ai_reference),
         )
         db.add(df)
         db.flush()

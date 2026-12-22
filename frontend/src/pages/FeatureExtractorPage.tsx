@@ -104,6 +104,7 @@ export const FeatureExtractorPage: React.FC = () => {
 
   // Single-Document Internal AI Scanner Inspector Modal
   const [aiModalData, setAiModalData] = useState<any | null>(null);
+  const [aiFeatureFilter, setAiFeatureFilter] = useState<'all' | 'up' | 'down'>('all');
   const [scanningDocId, setScanningDocId] = useState<number | null>(null);
 
   // Upload Document Modal
@@ -114,6 +115,7 @@ export const FeatureExtractorPage: React.FC = () => {
   const [uploadDiscipline, setUploadDiscipline] = useState('');
   const [uploadDocType, setUploadDocType] = useState("Master's Thesis");
   const [uploadRunAi, setUploadRunAi] = useState(true);
+  const [uploadIsAiRef, setUploadIsAiRef] = useState(false);
   const [uploadingDocs, setUploadingDocs] = useState(false);
 
   const pollTimerRef = useRef<number | null>(null);
@@ -330,6 +332,7 @@ export const FeatureExtractorPage: React.FC = () => {
       if (uploadDocType) form.append('doc_type', uploadDocType);
       form.append('run_ai_scan', String(uploadRunAi));
       form.append('use_neural', 'true');
+      form.append('is_ai_reference', String(uploadIsAiRef));
 
       const token = getToken();
       const resp = await fetch(`${API_BASE}/api/features/upload-document`, {
@@ -1237,19 +1240,24 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
-      {/* MODAL 1: Internal Neural AI Scanner Inspector Modal */}
+      {/* MODAL 1: 6-Model Internal Neural AI Scanner & Bidirectional Explainability Modal */}
       {aiModalData && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4">
-          <div className="card flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4">
+          <div className="card flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden">
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
               <div className="min-w-0 pr-4">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <h3 className="truncate text-base font-semibold text-slate-900 dark:text-white">
-                    Internal AI Scanner Report: {aiModalData.file_name}
+                    Internal Multi-Model AI Scanner &amp; Explainability: {aiModalData.file_name}
                   </h3>
                   <span className={`rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(aiModalData.internal_ai_score_pct)}`}>
-                    {Number(aiModalData.internal_ai_score_pct || 0).toFixed(1)}% AI
+                    {Number(aiModalData.internal_ai_score_pct || 0).toFixed(1)}% Ensemble AI
                   </span>
+                  {aiModalData.scan?.has_out_of_fold_shap && (
+                    <span className="rounded bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
+                      Out-of-Fold SHAP Active
+                    </span>
+                  )}
                 </div>
                 <p className="truncate text-xs text-slate-500">
                   {aiModalData.university} · Published: {aiModalData.date_published || 'Unknown'} · Engine: {aiModalData.scan?.scanner_engine}
@@ -1261,9 +1269,10 @@ export const FeatureExtractorPage: React.FC = () => {
                   disabled={scanningDocId === aiModalData.document_file_id}
                   onClick={() => handleScanSingleDocAi(aiModalData.document_file_id, true)}
                   className="btn-secondary px-2.5 py-1 text-xs"
+                  title="Re-scan with all 6 open-source neural detectors"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${scanningDocId === aiModalData.document_file_id ? 'animate-spin' : ''}`} />
-                  Re-Scan
+                  Re-Scan (6 Models)
                 </button>
                 <button type="button" onClick={() => setAiModalData(null)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
                   <X className="h-5 w-5" />
@@ -1272,74 +1281,161 @@ export const FeatureExtractorPage: React.FC = () => {
             </div>
 
             <div className="flex-1 space-y-5 overflow-y-auto p-6 text-xs">
-              {/* Ensemble Score Breakdown Cards */}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                  <div className="text-[10px] font-semibold uppercase text-slate-500">Combined Ensemble AI Score</div>
-                  <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
-                    {Number(aiModalData.scan?.internal_ai_score_pct ?? 0).toFixed(1)}%
+              {/* Plain-English Document Verdict Banner (Explains WHY score is HIGH or LOW) */}
+              {aiModalData.scan?.score_explanation_summary && (
+                <div className={`rounded-lg border p-3.5 leading-relaxed ${
+                  Number(aiModalData.internal_ai_score_pct || 0) >= 50
+                    ? 'border-red-200 bg-red-50/70 text-red-950 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-100'
+                    : Number(aiModalData.internal_ai_score_pct || 0) >= 20
+                      ? 'border-amber-200 bg-amber-50/70 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-100'
+                      : 'border-emerald-200 bg-emerald-50/70 text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100'
+                }`}>
+                  <div className="mb-1 text-[10px] font-bold uppercase tracking-wider opacity-80">
+                    Why This Document Received This Score
                   </div>
-                  <div className="text-[11px] text-slate-500">{aiModalData.scan?.chunks_analyzed} stratified passages</div>
+                  <p className="text-xs font-medium">{aiModalData.scan.score_explanation_summary}</p>
                 </div>
-                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                  <div className="text-[10px] font-semibold uppercase text-slate-500">RoBERTa-AI-v1 Classifier</div>
-                  <div className="mt-1 font-mono text-2xl font-bold text-brand-700 dark:text-brand-300">
-                    {aiModalData.scan?.roberta_ai_pct !== null && aiModalData.scan?.roberta_ai_pct !== undefined
-                      ? `${aiModalData.scan.roberta_ai_pct}%`
-                      : 'N/A'}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Max chunk: {aiModalData.scan?.roberta_max_chunk_pct ?? '—'}% · Flagged: {aiModalData.scan?.roberta_flagged_chunks_pct ?? '—'}%
-                  </div>
+              )}
+
+              {/* Per-Model Breakdown Grid (All 6 Open-Source Neural Detectors + Stylometric Baseline) */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-semibold uppercase tracking-wider text-slate-500">
+                    Individual Open-Source AI Detector Scores &amp; Per-Model Explanations
+                  </h4>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {aiModalData.scan?.chunks_analyzed || 0} stratified passages · PPL: {aiModalData.scan?.neural_perplexity ?? '—'} · GLTR Top-10: {aiModalData.scan?.gltr_top10_pct ?? '—'}%
+                  </span>
                 </div>
-                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                  <div className="text-[10px] font-semibold uppercase text-slate-500">Fast-DetectGPT (DistilGPT2)</div>
-                  <div className="mt-1 font-mono text-2xl font-bold text-rose-700 dark:text-rose-300">
-                    {aiModalData.scan?.fast_detectgpt_ai_pct !== null && aiModalData.scan?.fast_detectgpt_ai_pct !== undefined
-                      ? `${aiModalData.scan.fast_detectgpt_ai_pct}%`
-                      : 'N/A'}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    Curvature z: {aiModalData.scan?.fast_detectgpt_curvature ?? '—'}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                  <div className="text-[10px] font-semibold uppercase text-slate-500">Neural Perplexity &amp; GLTR</div>
-                  <div className="mt-1 font-mono text-2xl font-bold text-slate-900 dark:text-white">
-                    {aiModalData.scan?.neural_perplexity ?? '—'}
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    GLTR Top-10: {aiModalData.scan?.gltr_top10_pct ?? '—'}% · Top-100: {aiModalData.scan?.gltr_top100_pct ?? '—'}%
-                  </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {(aiModalData.scan?.model_scores || []).map((m: any) => (
+                    <div key={m.key} className="rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900/60">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="truncate font-semibold text-slate-900 dark:text-white">{m.name}</div>
+                          <div className="text-[10px] text-slate-400">{m.paradigm}</div>
+                        </div>
+                        <span className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(m.score_pct)}`}>
+                          {Number(m.score_pct ?? 0).toFixed(1)}%
+                        </span>
+                      </div>
+                      <div className="mt-1.5 font-mono text-[10px] text-slate-500">{m.metric_detail}</div>
+                      <p className="mt-1.5 text-[11px] leading-snug text-slate-600 dark:text-slate-300">{m.why}</p>
+                    </div>
+                  ))}
                 </div>
               </div>
 
-              {/* Per-Document False-Positive Risk Drivers */}
-              <div className="space-y-2">
-                <h4 className="font-semibold uppercase tracking-wider text-slate-500">
-                  Why This Pre-AI Document Triggered AI Signals (Document-Level Stylometric &amp; Neural Drivers)
-                </h4>
-                {(aiModalData.scan?.false_positive_drivers || []).length === 0 ? (
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200">
-                    No elevated false-positive risk drivers detected — this thesis exhibits strong human-like burstiness, perplexity, and lexical variety.
+              {/* Complete Bidirectional Feature Attribution Table (Explains BOTH + AI-Pushing AND - Human-Pulling Features) */}
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="font-semibold uppercase tracking-wider text-slate-500">
+                      Complete Feature-by-Feature Contribution Breakdown (All 17 Thesis Families)
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      Shows exact document value, corpus percentile (High/Moderate/Low), and whether each feature pushed the AI score UP (+) or pulled it DOWN toward Human (-).
+                    </p>
                   </div>
-                ) : (
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    {aiModalData.scan.false_positive_drivers.map((drv: any) => (
-                      <div key={drv.feature} className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-semibold text-slate-900 dark:text-white">{drv.label}</span>
-                          <span className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                            drv.severity === 'high' ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300' : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
-                          }`}>
-                            {drv.value}
-                          </span>
-                        </div>
-                        <p className="mt-1 text-[11px] text-slate-500">{drv.explanation}</p>
-                      </div>
-                    ))}
+                  <div className="flex items-center gap-1 rounded-lg border border-slate-200 p-0.5 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setAiFeatureFilter('all')}
+                      className={`rounded px-2.5 py-1 text-[11px] font-medium ${aiFeatureFilter === 'all' ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'text-slate-600 dark:text-slate-400'}`}
+                    >
+                      All ({(aiModalData.scan?.feature_contributions || []).length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAiFeatureFilter('up')}
+                      className={`rounded px-2.5 py-1 text-[11px] font-medium ${aiFeatureFilter === 'up' ? 'bg-red-600 text-white' : 'text-red-700 dark:text-red-300'}`}
+                    >
+                      + Pushed AI UP ({(aiModalData.scan?.top_ai_pushing || []).length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAiFeatureFilter('down')}
+                      className={`rounded px-2.5 py-1 text-[11px] font-medium ${aiFeatureFilter === 'down' ? 'bg-emerald-600 text-white' : 'text-emerald-700 dark:text-emerald-300'}`}
+                    >
+                      - Pulled Human DOWN ({(aiModalData.scan?.top_human_pulling || []).length})
+                    </button>
                   </div>
-                )}
+                </div>
+
+                <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+                  <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+                    <thead className="bg-slate-50 text-left text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:bg-slate-950">
+                      <tr>
+                        <th className="px-3 py-2">Feature &amp; Family</th>
+                        <th className="px-3 py-2 text-right">Doc Value</th>
+                        <th className="px-3 py-2">Level (Corpus Pct)</th>
+                        <th className="px-3 py-2">Direction &amp; Contribution</th>
+                        <th className="px-3 py-2">Why It Affected This Score</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                      {(aiModalData.scan?.feature_contributions || [])
+                        .filter((fc: any) =>
+                          aiFeatureFilter === 'all'
+                            ? true
+                            : aiFeatureFilter === 'up'
+                              ? fc.direction === 'pushes_ai_up'
+                              : fc.direction === 'pulls_human_down'
+                        )
+                        .map((fc: any) => {
+                          const isUp = fc.direction === 'pushes_ai_up';
+                          const isDown = fc.direction === 'pulls_human_down';
+                          const mag = Math.min(100, Math.round(Math.abs(Number(fc.signed_contribution || 0)) * (fc.attribution_source === 'out_of_fold_shap' ? 220 : 38)));
+                          return (
+                            <tr key={fc.feature} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40">
+                              <td className="px-3 py-2 align-top">
+                                <div className="font-semibold text-slate-900 dark:text-white">{fc.label}</div>
+                                <div className="text-[10px] text-slate-400">{fc.family}</div>
+                              </td>
+                              <td className="px-3 py-2 text-right align-top font-mono font-semibold text-slate-800 dark:text-slate-200">
+                                {fc.formatted_value}
+                                <div className="text-[10px] font-normal text-slate-400">
+                                  z={fc.z_score >= 0 ? `+${fc.z_score}` : fc.z_score}
+                                </div>
+                              </td>
+                              <td className="px-3 py-2 align-top">
+                                <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  fc.level.includes('High')
+                                    ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200'
+                                    : fc.level.includes('Low')
+                                      ? 'bg-slate-200 text-slate-800 dark:bg-slate-800 dark:text-slate-200'
+                                      : 'bg-slate-100 text-slate-600 dark:bg-slate-900 dark:text-slate-400'
+                                }`}>
+                                  {fc.level} (P{Math.round(fc.corpus_percentile)})
+                                </span>
+                              </td>
+                              <td className="min-w-[160px] px-3 py-2 align-top">
+                                <div className="flex items-center justify-between gap-1 font-mono text-[10px] font-bold">
+                                  <span className={isUp ? 'text-red-700 dark:text-red-300' : isDown ? 'text-emerald-700 dark:text-emerald-300' : 'text-slate-400'}>
+                                    {isUp ? '+ Pushes AI UP' : isDown ? '- Pulls Human' : 'Neutral'}
+                                  </span>
+                                  <span className="text-slate-600 dark:text-slate-300">
+                                    {fc.shap_value !== null && fc.shap_value !== undefined
+                                      ? `SHAP ${fc.shap_value >= 0 ? '+' : ''}${fc.shap_value.toFixed(3)}`
+                                      : `${fc.signed_contribution >= 0 ? '+' : ''}${Number(fc.signed_contribution).toFixed(2)}`}
+                                  </span>
+                                </div>
+                                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                                  <div
+                                    className={`h-full rounded-full ${isUp ? 'bg-red-500' : isDown ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'}`}
+                                    style={{ width: `${Math.max(6, mag)}%` }}
+                                  />
+                                </div>
+                              </td>
+                              <td className="max-w-xs px-3 py-2 align-top text-[11px] leading-snug text-slate-600 dark:text-slate-300">
+                                {fc.explanation}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
               </div>
 
               {/* Highest-Scoring Passages */}
@@ -1350,18 +1446,21 @@ export const FeatureExtractorPage: React.FC = () => {
                   </h4>
                   <div className="space-y-2">
                     {aiModalData.scan.top_flagged_passages.map((ch: any) => (
-                      <div key={ch.chunk_index} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50 space-y-1.5">
+                      <div key={ch.chunk_index} className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
                         <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                           <span className="font-semibold text-slate-700 dark:text-slate-300">
                             Passage #{ch.chunk_index} (word offset {ch.word_offset})
                           </span>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className={`rounded px-2 py-0.5 font-bold ${aiScoreBadgeClasses(ch.chunk_ai_pct)}`}>
                               {ch.chunk_ai_pct}% AI
                             </span>
-                            {ch.roberta_pct !== null && <span className="text-slate-500">RoB:{ch.roberta_pct}%</span>}
-                            {ch.fast_detectgpt_pct !== null && <span className="text-slate-500">FD:{ch.fast_detectgpt_pct}%</span>}
-                            {ch.neural_perplexity !== null && <span className="text-slate-500">PPL:{ch.neural_perplexity}</span>}
+                            {ch.roberta_pct !== null && ch.roberta_pct !== undefined && <span className="text-slate-500">RoB-v1:{ch.roberta_pct}%</span>}
+                            {ch.roberta_openai_pct !== null && ch.roberta_openai_pct !== undefined && <span className="text-slate-500">RoB-OA:{ch.roberta_openai_pct}%</span>}
+                            {ch.roberta_academic_pct !== null && ch.roberta_academic_pct !== undefined && <span className="text-slate-500">RoB-Acad:{ch.roberta_academic_pct}%</span>}
+                            {ch.fast_detectgpt_pct !== null && ch.fast_detectgpt_pct !== undefined && <span className="text-slate-500">FD:{ch.fast_detectgpt_pct}%</span>}
+                            {ch.binoculars_pct !== null && ch.binoculars_pct !== undefined && <span className="text-slate-500">Bino:{ch.binoculars_pct}%</span>}
+                            {ch.neural_perplexity !== null && ch.neural_perplexity !== undefined && <span className="text-slate-500">PPL:{ch.neural_perplexity}</span>}
                           </div>
                         </div>
                         <p className="leading-relaxed text-slate-700 dark:text-slate-300">{ch.excerpt_preview}</p>
@@ -1445,15 +1544,26 @@ export const FeatureExtractorPage: React.FC = () => {
                   </select>
                 </div>
               </div>
-              <label className="inline-flex items-center gap-2 font-medium text-slate-700 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={uploadRunAi}
-                  onChange={(e) => setUploadRunAi(e.target.checked)}
-                  className="rounded border-slate-300 text-rose-600"
-                />
-                Immediately extract all 140 features &amp; run Internal Neural AI Scanner on upload
-              </label>
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 font-medium text-slate-700 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={uploadRunAi}
+                    onChange={(e) => setUploadRunAi(e.target.checked)}
+                    className="rounded border-slate-300 text-rose-600"
+                  />
+                  Immediately extract all 140 features &amp; run 6-Model Internal AI Scanner on upload
+                </label>
+                <label className="flex items-center gap-2 text-slate-600 dark:text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={uploadIsAiRef}
+                    onChange={(e) => setUploadIsAiRef(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  Tag as matched AI-generated reference text (for Chapter 4 Approach A: Human vs. AI experiments)
+                </label>
+              </div>
               <div className="flex justify-end gap-2 border-t border-slate-200 pt-4 dark:border-slate-800">
                 <button type="button" onClick={() => setShowUploadModal(false)} className="btn-secondary text-xs">
                   Cancel

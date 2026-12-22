@@ -272,11 +272,13 @@ class DocumentFile(Base):
     features_extracted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     feature_extraction_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     detector_scores_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
-    # Internal open-source neural ensemble AI scanner results (RoBERTa HC3 + DistilGPT2 Fast-DetectGPT/GLTR)
+    # Internal open-source neural ensemble AI scanner results (6-model suite + bidirectional explainability)
     internal_ai_score_pct: Mapped[Optional[float]] = mapped_column(Float, nullable=True, index=True)
     internal_ai_band: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)
     internal_ai_scan_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
     internal_ai_scanned_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    local_shap_json: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    is_ai_reference: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)
 
@@ -756,3 +758,33 @@ class ProvenanceAudit(Base):
     campaign: Mapped[Optional["HarvestCampaign"]] = relationship("HarvestCampaign", back_populates="provenance_audits")
     submission: Mapped["AcademicSubmission"] = relationship("AcademicSubmission")
     document_file: Mapped[Optional["DocumentFile"]] = relationship("DocumentFile")
+
+
+class ThesisAnalyticsRun(Base):
+    """Persisted Chapter 4 & Chapter 5 MSc Thesis Empirical Analytics Run
+    (Objective 1: Multi-Detector FPR / Wilson CI / Cochran Q / McNemar-Holm;
+     Objective 2: Mann-Whitney / Cliff's delta / Welch / Hedges' g / BH-FDR / VIF / Adjusted Logistic & Penalized Regression;
+     Objective 3: Grouped CV ML / Out-of-fold TreeSHAP & LinearSHAP / Controlled Feature Ablation & Clustered Bootstrap)."""
+
+    __tablename__ = "thesis_analytics_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="Chapter 4 & 5 Empirical Run")
+    target_detector: Mapped[str] = mapped_column(String(64), nullable=False, default="internal_ensemble")
+    fp_threshold_pct: Mapped[float] = mapped_column(Float, nullable=False, default=50.0)
+    approach: Mapped[str] = mapped_column(String(32), nullable=False, default="approach_b")  # approach_b (FP error prediction), approach_a (human vs AI)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="completed", index=True)
+    random_seed: Mapped[int] = mapped_column(Integer, nullable=False, default=42)
+    sample_size_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fp_events_k: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    scope_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    objective1_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    objective2_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    objective3_json: Mapped[Dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    summary_markdown: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    bundle_zip_path: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_by_user_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

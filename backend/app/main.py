@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.api.routes import auth, campaigns, dashboard, datasets, documents, excerpts, features, jobs, repositories, settings as settings_routes
+from backend.app.api.routes import analytics, auth, campaigns, dashboard, datasets, documents, excerpts, features, jobs, repositories, settings as settings_routes
 from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.core.config import get_settings
 from backend.app.core.logging_config import configure_logging
@@ -68,6 +68,7 @@ def create_app() -> FastAPI:
     app.include_router(datasets.router)
     app.include_router(campaigns.router)
     app.include_router(features.router)
+    app.include_router(analytics.router)
     app.include_router(settings_routes.router)
 
     # Optionally serve compiled React frontend when running unified container

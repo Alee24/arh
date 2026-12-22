@@ -24,6 +24,7 @@ from backend.app.models.models import (
     Repository,
     ResearchDataset,
     SubmissionAuthor,
+    ThesisAnalyticsRun,
     User,
 )
 
@@ -54,4 +55,5 @@ __all__ = [
     "DatasetMembership",
     "AuditLog",
     "ApplicationSetting",
+    "ThesisAnalyticsRun",
 ]

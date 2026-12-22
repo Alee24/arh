@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import {
   Activity,
+  BarChart3,
   BookOpen,
   Database,
   FileCheck2,
@@ -32,6 +33,7 @@ const NAV_ITEMS = [
   { to: '/', label: 'Research Dashboard', icon: LayoutDashboard, end: true },
   { to: '/campaigns', label: 'Thesis Campaigns', icon: Target },
   { to: '/features', label: 'Thesis Feature Extractor', icon: FlaskConical },
+  { to: '/analytics', label: 'Chapter 4 & 5 Analytics', icon: BarChart3 },
   { to: '/repositories/add', label: 'Add & Configure', icon: PlusCircle },
   { to: '/local', label: 'Local Processing', icon: FolderUp },
   { to: '/explorer', label: 'Repository Explorer', icon: FolderTree },
