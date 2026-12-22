@@ -1,6 +1,6 @@
 """Additive migration: local SHAP / AI reference columns on document_files + thesis_analytics_runs table.
 
-Revision ID: 0007_multi_detector_and_ch4_analytics
+Revision ID: 0007_ch4_analytics
 Revises: 0006_internal_ai_scanner
 Create Date: 2026-12-22 07:05:00
 """
@@ -9,7 +9,7 @@ from __future__ import annotations
 from alembic import op
 import sqlalchemy as sa
 
-revision = "0007_multi_detector_and_ch4_analytics"
+revision = "0007_ch4_analytics"
 down_revision = "0006_internal_ai_scanner"
 branch_labels = None
 depends_on = None
