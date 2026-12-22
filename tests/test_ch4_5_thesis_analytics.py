@@ -355,6 +355,7 @@ def test_commercial_architectural_replications_and_csv_sync():
 
     # 4. DrillBit-Style 4-Pillar Ensemble
     flat_feats = {
+        "ling_burstiness_cv": 0.42,
         "ling_burstiness_index": -0.25,
         "stylo_avg_sentence_length": 22.0,
         "ling_punctuation_entropy": 1.35,
@@ -365,18 +366,19 @@ def test_commercial_architectural_replications_and_csv_sync():
         "stylo_mtld": 78.0,
         "stylo_mattr": 0.72,
     }
-    rob_v1 = {"mean_ai_pct": 68.0, "chunk_probs": [0.72, 0.65, 0.81, 0.44]}
-    rob_acad = {"mean_ai_pct": 18.0}
     lm_res = {
         "fast_detectgpt_ai_pct": 42.0,
         "binoculars_ai_pct": 35.0,
         "detect_lrr_ai_pct": 48.0,
         "neural_perplexity": 52.0,
         "perplexity_burstiness_cv": 0.18,
-        "chunk_perplexities": [48.0, 51.0, 54.0, 55.0],
+        "gltr_top10_pct": 66.0,
+        "chunk_ppls": [48.0, 51.0, 54.0, 55.0],
+        "chunk_fd_pcts": [70.0, 18.0, 10.0],
+        "chunk_bino_pcts": [65.0, 15.0, 14.0],
     }
     d_rep = compute_drillbit_style_replication(
-        rob_v1=rob_v1, rob_acad=rob_acad, rob_openai={"mean_ai_pct": 55.0}, lm_res=lm_res, flat_feats=flat_feats, stylo_pct=46.0
+        flat_feats, rob_v1_pct=68.0, rob_oa_pct=55.0, lm_res=lm_res, stylo_pct=46.0
     )
     assert 0.0 <= d_rep["ai_pct"] <= 100.0
     assert d_rep["flag"] == (1 if d_rep["ai_pct"] >= 20.0 else 0)
@@ -388,27 +390,38 @@ def test_commercial_architectural_replications_and_csv_sync():
     }
 
     # 5. GPTZero-Style 3-Class Replication
-    g_rep = compute_gptzero_style_replication(rob_v1=rob_v1, rob_acad=rob_acad, lm_res=lm_res, flat_feats=flat_feats)
+    g_rep = compute_gptzero_style_replication(
+        flat_feats, rob_v1_pct=68.0, rob_acad_pct=18.0, lm_res=lm_res, turnitin_res=t_flag, stylo_pct=46.0
+    )
     assert g_rep["classification"] in {"Human", "Mixed", "AI"}
     assert g_rep["ppl_burstiness_sd"] is not None
 
     # 6. QuillBot-Style 3-Way Paragraph Split sums to 100%
     q_rep = compute_quillbot_style_replication(
-        rob_v1=rob_v1,
-        rob_acad=rob_acad,
+        rob_v1_chunks=[85.0, 72.0, 12.0],
         lm_res=lm_res,
-        chunk_details=[
-            {"roberta_pct": 85.0, "fast_detectgpt_pct": 70.0, "binoculars_pct": 65.0},
-            {"roberta_pct": 72.0, "fast_detectgpt_pct": 18.0, "binoculars_pct": 15.0},
-            {"roberta_pct": 12.0, "fast_detectgpt_pct": 10.0, "binoculars_pct": 14.0},
-        ],
+        fallback_pct=52.0,
     )
     assert abs((q_rep["ai_generated_pct"] + q_rep["ai_refined_pct"] + q_rep["human_pct"]) - 100.0) <= 0.25
 
-    # 7. Flatten CSV columns cleanly
+    # 7. Flatten CSV columns cleanly (including ALL per-detector sub-features & 25 attributions!)
     flat_csv = flatten_internal_ai_columns(
         {
             "internal_ai_score_pct": 52.0,
+            "roberta_ai_pct": 68.0,
+            "roberta_openai_pct": 55.0,
+            "roberta_academic_pct": 18.0,
+            "fast_detectgpt_ai_pct": 42.0,
+            "fast_detectgpt_curvature": 0.45,
+            "binoculars_ai_pct": 35.0,
+            "binoculars_ratio": 0.88,
+            "observer_perplexity": 48.2,
+            "detect_lrr_ai_pct": 48.0,
+            "detect_lrr_score": 1.84,
+            "neural_perplexity": 52.0,
+            "perplexity_burstiness_cv": 0.18,
+            "gltr_top10_pct": 66.0,
+            "stylometric_ai_pct": 46.0,
             "commercial_replications": {
                 "turnitin_style": t_flag,
                 "drillbit_style": d_rep,
@@ -418,9 +431,16 @@ def test_commercial_architectural_replications_and_csv_sync():
         }
     )
     assert flat_csv["turnitin_style_flag"] == 1
+    assert flat_csv["turnitin_style_why"] != ""
     assert flat_csv["drillbit_style_ai_pct"] == d_rep["ai_pct"]
+    assert flat_csv["drillbit_style_pillar_transformer_pct"] != ""
     assert flat_csv["gptzero_style_class"] == g_rep["classification"]
+    assert flat_csv["gptzero_style_mean_perplexity"] != ""
     assert flat_csv["quillbot_style_ai_pct"] == q_rep["ai_pct"]
+    assert flat_csv["internal_roberta_ai_why"] != ""
+    assert flat_csv["internal_fast_detectgpt_why"] != ""
+    assert flat_csv["attr_internal_neural_perplexity"] != ""
+    assert flat_csv["explain_top_ai_pushing_features"] != "" or flat_csv["explain_top_human_pulling_features"] != ""
 
 
 def test_pilot_concordance_calibration_metrics():

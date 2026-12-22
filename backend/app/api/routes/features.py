@@ -206,6 +206,13 @@ def list_document_features(
         )
     items_db = q_ord.offset((page - 1) * page_size).limit(page_size).all()
 
+    from backend.app.services.ai_scanner_service import (
+        _get_corpus_feature_baselines,
+        enrich_scan_with_live_explainability,
+    )
+
+    corpus_baselines = _get_corpus_feature_baselines(db)
+
     items: List[Dict[str, Any]] = []
     for doc in items_db:
         sub = doc.submission
@@ -214,8 +221,15 @@ def list_document_features(
         feats = doc.stylometric_features if isinstance(doc.stylometric_features, dict) else None
         flat = flatten_stylometric_and_ai_columns(feats)
         det = _compute_detector_summary(doc.detector_scores_json)
-        scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else None
+        raw_scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else None
+        scan = (
+            enrich_scan_with_live_explainability(db, doc, raw_scan, corpus_baselines=corpus_baselines)
+            if raw_scan
+            else None
+        )
         fname = Path(doc.local_path).name if doc.local_path else (doc.original_filename or f"DOC_{doc.id:06d}.pdf")
+        top_up = (scan.get("top_ai_pushing") or [])[:2] if scan else []
+        top_dn = (scan.get("top_human_pulling") or [])[:1] if scan else []
         items.append(
             {
                 "document_file_id": doc.id,
@@ -243,8 +257,12 @@ def list_document_features(
                     "fast_detectgpt_ai_pct": scan.get("fast_detectgpt_ai_pct") if scan else None,
                     "binoculars_ai_pct": scan.get("binoculars_ai_pct") if scan else None,
                     "detect_lrr_ai_pct": scan.get("detect_lrr_ai_pct") if scan else None,
+                    "stylometric_ai_pct": scan.get("stylometric_ai_pct") if scan else None,
                     "neural_perplexity": scan.get("neural_perplexity") if scan else None,
+                    "perplexity_burstiness_cv": scan.get("perplexity_burstiness_cv") if scan else None,
                     "fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature") if scan else None,
+                    "binoculars_ratio": scan.get("binoculars_ratio") if scan else None,
+                    "detect_lrr_score": scan.get("detect_lrr_score") if scan else None,
                     "gltr_top10_pct": scan.get("gltr_top10_pct") if scan else None,
                     "turnitin_style_coverage_pct": scan.get("turnitin_style_coverage_pct") if scan else None,
                     "turnitin_style_flag": scan.get("turnitin_style_flag") if scan else None,
@@ -254,6 +272,14 @@ def list_document_features(
                     "gptzero_style_class": scan.get("gptzero_style_class") if scan else None,
                     "quillbot_style_ai_pct": scan.get("quillbot_style_ai_pct") if scan else None,
                     "desklib_deberta_ai_pct": scan.get("desklib_deberta_ai_pct") if scan else None,
+                    "top_ai_causes": [
+                        {"label": c["label"], "value": c["formatted_value"], "level": c["level"]}
+                        for c in top_up
+                    ],
+                    "top_human_anchors": [
+                        {"label": c["label"], "value": c["formatted_value"], "level": c["level"]}
+                        for c in top_dn
+                    ],
                     "scanner_engine": scan.get("scanner_engine") if scan else None,
                 },
                 "is_ai_reference": bool(doc.is_ai_reference),

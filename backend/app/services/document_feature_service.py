@@ -43,28 +43,74 @@ from backend.app.services.view_a_processor import (
     save_immutable_view_files,
 )
 
+FEATURE_ATTRIBUTION_CSV_COLUMNS: List[str] = [
+    "attr_internal_neural_perplexity",
+    "attr_internal_perplexity_burstiness_cv",
+    "attr_internal_fast_detectgpt_curvature",
+    "attr_internal_binoculars_ratio",
+    "attr_internal_detect_lrr_score",
+    "attr_internal_gltr_top10_pct",
+    "attr_ling_burstiness_cv",
+    "attr_ling_burstiness_fano_factor",
+    "attr_stylo_avg_sentence_length",
+    "attr_stylo_mtld",
+    "attr_stylo_mattr",
+    "attr_stylo_yules_k",
+    "attr_ling_punctuation_entropy",
+    "attr_stylo_heylighen_formality_f",
+    "attr_ling_passive_voice_ratio",
+    "attr_ling_mean_dependency_distance",
+    "attr_ling_mean_parse_tree_depth",
+    "attr_ling_discourse_markers_per_1k",
+    "attr_stylo_nominalization_ratio",
+    "attr_ling_hedge_density_per_1k",
+    "attr_ai_ngram_repetition_rate",
+    "attr_ling_adjacent_sent_lexical_overlap",
+    "attr_ke_formulaic_thesis_phrases_per_1k",
+    "attr_ke_british_spelling_per_1k",
+    "attr_ling_flesch_kincaid_grade",
+]
+
 INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "internal_ai_score_pct",
     "internal_ai_band",
     "internal_ai_fp_flag",
+    "internal_chunks_analyzed",
+    "internal_score_explanation_summary",
     "internal_roberta_ai_pct",
     "internal_roberta_max_chunk_pct",
+    "internal_roberta_min_chunk_pct",
+    "internal_roberta_chunk_sd",
     "internal_roberta_flagged_chunks_pct",
     "internal_roberta_ai_flag",
+    "internal_roberta_ai_why",
     "internal_roberta_openai_pct",
+    "internal_roberta_openai_max_chunk_pct",
+    "internal_roberta_openai_flagged_chunks_pct",
     "internal_roberta_openai_flag",
+    "internal_roberta_openai_why",
     "internal_roberta_academic_pct",
+    "internal_roberta_academic_max_chunk_pct",
+    "internal_roberta_academic_flagged_chunks_pct",
     "internal_roberta_academic_flag",
+    "internal_roberta_academic_why",
     "internal_fast_detectgpt_ai_pct",
     "internal_fast_detectgpt_curvature",
     "internal_fast_detectgpt_flag",
+    "internal_fast_detectgpt_why",
     "internal_binoculars_ai_pct",
     "internal_binoculars_ratio",
+    "internal_observer_perplexity",
     "internal_binoculars_flag",
+    "internal_binoculars_why",
     "internal_detect_lrr_ai_pct",
     "internal_detect_lrr_score",
     "internal_detect_lrr_flag",
+    "internal_detect_lrr_why",
     "internal_neural_perplexity",
+    "internal_perplexity_min",
+    "internal_perplexity_max",
+    "internal_perplexity_sd",
     "internal_perplexity_burstiness_cv",
     "internal_gltr_top10_pct",
     "internal_gltr_top100_pct",
@@ -72,6 +118,7 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "internal_gltr_gt1000_pct",
     "internal_stylometric_ai_pct",
     "internal_stylometric_flag",
+    "internal_stylometric_why",
     "explain_perplexity_level",
     "explain_burstiness_level",
     "explain_lexical_diversity_level",
@@ -80,8 +127,10 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "explain_kenyan_framing_level",
     "explain_top_ai_pushing_features",
     "explain_top_human_pulling_features",
+    "explain_attribution_source",
+    "explain_oof_fp_prob_pct",
     "internal_scanner_engine",
-] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS)
+] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS) + list(FEATURE_ATTRIBUTION_CSV_COLUMNS)
 
 logger = logging.getLogger(__name__)
 
@@ -509,36 +558,35 @@ def _compute_detector_summary(det_scores: Optional[Dict[str, Any]], threshold_pc
     return out
 
 
-def _flatten_doc_internal_ai(doc: DocumentFile) -> Dict[str, Any]:
-    scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else {}
-    if doc.internal_ai_score_pct is None and not scan:
-        return {col: "" for col in INTERNAL_AI_CSV_COLUMNS}
-    score = doc.internal_ai_score_pct if doc.internal_ai_score_pct is not None else scan.get("internal_ai_score_pct", "")
-    band = doc.internal_ai_band or scan.get("internal_ai_band", "")
-    return {
-        "internal_ai_score_pct": score,
-        "internal_ai_band": band,
-        "internal_ai_fp_flag": scan.get("internal_ai_fp_flag", (1 if isinstance(score, (int, float)) and score >= 50.0 else 0)),
-        "internal_roberta_ai_pct": scan.get("roberta_ai_pct", "") if scan.get("roberta_ai_pct") is not None else "",
-        "internal_roberta_max_chunk_pct": scan.get("roberta_max_chunk_pct", "") if scan.get("roberta_max_chunk_pct") is not None else "",
-        "internal_roberta_flagged_chunks_pct": scan.get("roberta_flagged_chunks_pct", "") if scan.get("roberta_flagged_chunks_pct") is not None else "",
-        "internal_fast_detectgpt_ai_pct": scan.get("fast_detectgpt_ai_pct", "") if scan.get("fast_detectgpt_ai_pct") is not None else "",
-        "internal_fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature", "") if scan.get("fast_detectgpt_curvature") is not None else "",
-        "internal_neural_perplexity": scan.get("neural_perplexity", "") if scan.get("neural_perplexity") is not None else "",
-        "internal_gltr_top10_pct": scan.get("gltr_top10_pct", "") if scan.get("gltr_top10_pct") is not None else "",
-        "internal_scanner_engine": scan.get("scanner_engine", ""),
-    }
+def _flatten_doc_internal_ai(
+    doc: DocumentFile,
+    *,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Delegate directly to ai_scanner_service.flatten_internal_ai_columns so EVERY single
+    detector score, sub-feature, commercial-style replication pillar, per-model explanation,
+    and all 25 per-document signed feature attributions are 100% populated in every CSV row."""
+    from backend.app.services.ai_scanner_service import flatten_internal_ai_columns
+
+    return flatten_internal_ai_columns(doc, corpus_baselines=corpus_baselines)
 
 
-def build_document_feature_csv_row(db: Session, doc: DocumentFile, *, include_internal_ai: bool = True) -> Dict[str, Any]:
-    """Assemble one complete flat row (Metadata + 140 Thesis Features + optional Internal AI Scanner + 5 AI Detector columns)."""
+def build_document_feature_csv_row(
+    db: Session,
+    doc: DocumentFile,
+    *,
+    include_internal_ai: bool = True,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Assemble one complete flat row (Metadata + 140 Thesis Features + ALL AI Detectors,
+    Individual Detector Features, 25 Signed Attributions + 5 External Commercial Columns)."""
     sub = doc.submission
     university, repo_name = _resolve_university(doc, sub, db)
     date_pub, yr_pub, date_src = _resolve_publication_date(sub)
     feats = doc.stylometric_features if isinstance(doc.stylometric_features, dict) else None
     flat_feats = flatten_stylometric_and_ai_columns(feats)
     det_cols = _compute_detector_summary(doc.detector_scores_json)
-    int_ai_cols = _flatten_doc_internal_ai(doc) if include_internal_ai else {}
+    int_ai_cols = _flatten_doc_internal_ai(doc, corpus_baselines=corpus_baselines) if include_internal_ai else {}
 
     wc = int((feats or {}).get("word_count") or doc.view_a_word_count or doc.word_count or 0)
     file_name = Path(doc.local_path).name if doc.local_path else (doc.original_filename or f"DOC_{doc.id:06d}.pdf")
@@ -613,6 +661,14 @@ def iter_thesis_features_csv(
     writer.writeheader()
     yield ("\ufeff" + buf.getvalue()).encode("utf-8")
 
+    # Precompute corpus feature baselines ONCE for the entire streaming CSV so all 25
+    # per-document signed attributions & qualitative levels are corpus-calibrated and ultra-fast!
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None
+    if include_internal_ai:
+        from backend.app.services.ai_scanner_service import _get_corpus_feature_baselines
+
+        corpus_baselines = _get_corpus_feature_baselines(db)
+
     for doc in q.yield_per(100):
         buf = io.StringIO()
         writer = csv.DictWriter(
@@ -621,7 +677,14 @@ def iter_thesis_features_csv(
             extrasaction="ignore",
             quoting=csv.QUOTE_MINIMAL,
         )
-        writer.writerow(build_document_feature_csv_row(db, doc, include_internal_ai=include_internal_ai))
+        writer.writerow(
+            build_document_feature_csv_row(
+                db,
+                doc,
+                include_internal_ai=include_internal_ai,
+                corpus_baselines=corpus_baselines,
+            )
+        )
         yield buf.getvalue().encode("utf-8")
 
 

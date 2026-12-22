@@ -943,9 +943,9 @@ export const FeatureExtractorPage: React.FC = () => {
                 <tr>
                   <th className="px-4 py-3">File Name &amp; Title</th>
                   <th className="px-3 py-3">University &amp; Date</th>
-                  <th className="px-3 py-3">Internal AI Score</th>
-                  <th className="px-3 py-3">Length &amp; Burstiness</th>
-                  <th className="px-3 py-3">Lexical &amp; KE/L2</th>
+                  <th className="px-3 py-3">All AI Detector Scores</th>
+                  <th className="px-3 py-3">Model Sub-Features &amp; Causes</th>
+                  <th className="px-3 py-3">Stylometrics &amp; KE/L2</th>
                   <th className="px-3 py-3">5 External Detectors</th>
                   <th className="px-3 py-3 text-right">Inspect &amp; AI Scan</th>
                 </tr>
@@ -985,27 +985,36 @@ export const FeatureExtractorPage: React.FC = () => {
                           {hasAi ? (
                             <div className="space-y-1">
                               <span className={`inline-flex items-center rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(d.internal_ai_score_pct)}`}>
-                                {Number(d.internal_ai_score_pct).toFixed(1)}% AI
+                                {Number(d.internal_ai_score_pct).toFixed(1)}% Ensemble
                               </span>
-                              <div className="font-mono text-[10px] text-slate-400">
+                              <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
                                 {aiSum.roberta_ai_pct !== null && aiSum.roberta_ai_pct !== undefined
-                                  ? `RoB:${aiSum.roberta_ai_pct}% · FD:${aiSum.fast_detectgpt_ai_pct ?? '—'}%`
+                                  ? `RoB:${aiSum.roberta_ai_pct}% · OA:${aiSum.roberta_openai_pct ?? '—'}% · Ac:${aiSum.roberta_academic_pct ?? '—'}%`
                                   : 'Statistical'}
                               </div>
+                              <div className="font-mono text-[10px] text-slate-400">
+                                {aiSum.fast_detectgpt_ai_pct !== null && aiSum.fast_detectgpt_ai_pct !== undefined
+                                  ? `FD:${aiSum.fast_detectgpt_ai_pct}% · Bino:${aiSum.binoculars_ai_pct ?? '—'}% · LRR:${aiSum.detect_lrr_ai_pct ?? '—'}%`
+                                  : ''}
+                              </div>
                               {(aiSum.turnitin_style_coverage_pct !== null && aiSum.turnitin_style_coverage_pct !== undefined) ||
-                              (aiSum.drillbit_style_ai_pct !== null && aiSum.drillbit_style_ai_pct !== undefined) ? (
+                              (aiSum.drillbit_style_ai_pct !== null && aiSum.drillbit_style_ai_pct !== undefined) ||
+                              (aiSum.gptzero_style_ai_pct !== null && aiSum.gptzero_style_ai_pct !== undefined) ? (
                                 <div className="font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
                                   {aiSum.turnitin_style_coverage_pct !== null && aiSum.turnitin_style_coverage_pct !== undefined
-                                    ? `TI-S:${aiSum.turnitin_style_status === 'SUPPRESSED_UNDER_20_ASTERISK' ? '*<20%' : `${aiSum.turnitin_style_coverage_pct}%`}`
-                                    : ''}
-                                  {aiSum.turnitin_style_coverage_pct !== null &&
-                                  aiSum.turnitin_style_coverage_pct !== undefined &&
-                                  aiSum.drillbit_style_ai_pct !== null &&
-                                  aiSum.drillbit_style_ai_pct !== undefined
-                                    ? ' · '
+                                    ? `TI-S:${aiSum.turnitin_style_status === 'SUPPRESSED_UNDER_20_ASTERISK' ? '*<20%' : `${aiSum.turnitin_style_coverage_pct}%`} · `
                                     : ''}
                                   {aiSum.drillbit_style_ai_pct !== null && aiSum.drillbit_style_ai_pct !== undefined
                                     ? `DB-S:${aiSum.drillbit_style_ai_pct}%`
+                                    : ''}
+                                  {aiSum.gptzero_style_ai_pct !== null && aiSum.gptzero_style_ai_pct !== undefined
+                                    ? ` · GZ-S:${aiSum.gptzero_style_ai_pct}%`
+                                    : ''}
+                                  {aiSum.quillbot_style_ai_pct !== null && aiSum.quillbot_style_ai_pct !== undefined
+                                    ? ` · QB-S:${aiSum.quillbot_style_ai_pct}%`
+                                    : ''}
+                                  {aiSum.desklib_deberta_ai_pct !== null && aiSum.desklib_deberta_ai_pct !== undefined
+                                    ? ` · DK:${aiSum.desklib_deberta_ai_pct}%`
                                     : ''}
                                 </div>
                               ) : null}
@@ -1014,21 +1023,47 @@ export const FeatureExtractorPage: React.FC = () => {
                             <span className="text-[11px] text-slate-400">Not scanned</span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px]">
-                          {hasFeats ? (
-                            <>
-                              <div>{Number(sf.word_count || 0).toLocaleString()}w · {sf.sentence_count}s</div>
-                              <div className="text-slate-400">
-                                CV:{Number(sf.burstiness_cv || 0).toFixed(2)} · Fano:{Number(sf.burstiness_fano || 0).toFixed(1)}
+                        <td className="max-w-[230px] px-3 py-3 text-[10px]">
+                          {hasAi ? (
+                            <div className="space-y-1">
+                              <div className="font-mono text-slate-700 dark:text-slate-200">
+                                PPL:{aiSum.neural_perplexity ?? '—'} · Curv:{aiSum.fast_detectgpt_curvature ?? '—'} · GLTR10:{aiSum.gltr_top10_pct ?? '—'}%
                               </div>
-                            </>
+                              <div className="font-mono text-slate-400">
+                                BinoR:{aiSum.binoculars_ratio ?? '—'} · LRR:{aiSum.detect_lrr_score ?? '—'} · PPL-CV:{aiSum.perplexity_burstiness_cv ?? '—'}
+                              </div>
+                              {(aiSum.top_ai_causes || []).length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {aiSum.top_ai_causes.slice(0, 2).map((c: any, idx: number) => (
+                                    <span
+                                      key={idx}
+                                      className="inline-block truncate max-w-[210px] rounded bg-rose-50 px-1.5 py-0.5 font-medium text-rose-700 dark:bg-rose-950/60 dark:text-rose-300"
+                                      title={`${c.label}: ${c.value} (${c.level}) — pushed AI score UP`}
+                                    >
+                                      + {c.label}: {c.value}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                              {(aiSum.top_human_anchors || []).length > 0 && (
+                                <div className="truncate text-[10px] text-emerald-700 dark:text-emerald-300" title="Strongest human-pulling trait">
+                                  - {aiSum.top_human_anchors[0].label}: {aiSum.top_human_anchors[0].value}
+                                </div>
+                              )}
+                            </div>
+                          ) : hasFeats ? (
+                            <div className="font-mono">
+                              <div>{Number(sf.word_count || 0).toLocaleString()}w · {sf.sentence_count}s</div>
+                              <div className="text-slate-400">CV:{Number(sf.burstiness_cv || 0).toFixed(2)}</div>
+                            </div>
                           ) : (
                             <span className="text-slate-400">{d.feature_extraction_error ? 'Error' : 'Pending'}</span>
                           )}
                         </td>
-                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[11px]">
+                        <td className="whitespace-nowrap px-3 py-3 font-mono text-[10px]">
                           {hasFeats ? (
                             <>
+                              <div>{Number(sf.word_count || 0).toLocaleString()}w · CV:{Number(sf.burstiness_cv || 0).toFixed(2)} · Fano:{Number(sf.burstiness_fano || 0).toFixed(1)}</div>
                               <div>MTLD:{Number(sf.mtld || 0).toFixed(1)} · F:{Number(sf.heylighen_formality_f || 0).toFixed(1)}</div>
                               <div className="text-slate-400">
                                 KE:{Number(sf.ke_formulaic_thesis_phrases_per_1k || 0).toFixed(1)}/1k · UK:{Number(sf.ke_british_spelling_per_1k || 0).toFixed(1)}/1k

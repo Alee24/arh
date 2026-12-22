@@ -54,36 +54,84 @@ OBSERVER_LM_MODEL_ID = "gpt2"
 ROBERTA_MODEL_ID = ROBERTA_AI_V1_MODEL_ID
 CAUSAL_LM_MODEL_ID = PERFORMER_LM_MODEL_ID
 
-# Every open-source detector AND explainability summary gets its own CSV column(s)
+# Dedicated CSV columns for ALL 6 Open-Source Neural Detectors + Stylometric Baseline +
+# ALL 4 Commercial-Style Architectural Replications + On-Demand Desklib DeBERTa-v3-Large +
+# Per-Detector Sub-Features/Explanations + ALL 25 Per-Document Signed Feature Attributions (SHAP / Corpus Z).
+FEATURE_ATTRIBUTION_CSV_COLUMNS: List[str] = [
+    "attr_internal_neural_perplexity",
+    "attr_internal_perplexity_burstiness_cv",
+    "attr_internal_fast_detectgpt_curvature",
+    "attr_internal_binoculars_ratio",
+    "attr_internal_detect_lrr_score",
+    "attr_internal_gltr_top10_pct",
+    "attr_ling_burstiness_cv",
+    "attr_ling_burstiness_fano_factor",
+    "attr_stylo_avg_sentence_length",
+    "attr_stylo_mtld",
+    "attr_stylo_mattr",
+    "attr_stylo_yules_k",
+    "attr_ling_punctuation_entropy",
+    "attr_stylo_heylighen_formality_f",
+    "attr_ling_passive_voice_ratio",
+    "attr_ling_mean_dependency_distance",
+    "attr_ling_mean_parse_tree_depth",
+    "attr_ling_discourse_markers_per_1k",
+    "attr_stylo_nominalization_ratio",
+    "attr_ling_hedge_density_per_1k",
+    "attr_ai_ngram_repetition_rate",
+    "attr_ling_adjacent_sent_lexical_overlap",
+    "attr_ke_formulaic_thesis_phrases_per_1k",
+    "attr_ke_british_spelling_per_1k",
+    "attr_ling_flesch_kincaid_grade",
+]
+
 INTERNAL_AI_CSV_COLUMNS: List[str] = [
     # Ensemble summary
     "internal_ai_score_pct",
     "internal_ai_band",
     "internal_ai_fp_flag",
+    "internal_chunks_analyzed",
+    "internal_score_explanation_summary",
     # Detector 1: Supervised Modern LLM Classifier (fakespot-ai/roberta-base-ai-text-detection-v1)
     "internal_roberta_ai_pct",
     "internal_roberta_max_chunk_pct",
+    "internal_roberta_min_chunk_pct",
+    "internal_roberta_chunk_sd",
     "internal_roberta_flagged_chunks_pct",
     "internal_roberta_ai_flag",
+    "internal_roberta_ai_why",
     # Detector 2: Supervised OpenAI Baseline (roberta-base-openai-detector)
     "internal_roberta_openai_pct",
+    "internal_roberta_openai_max_chunk_pct",
+    "internal_roberta_openai_flagged_chunks_pct",
     "internal_roberta_openai_flag",
+    "internal_roberta_openai_why",
     # Detector 3: Supervised Academic-Domain Classifier (andreas122001/roberta-academic-detector)
     "internal_roberta_academic_pct",
+    "internal_roberta_academic_max_chunk_pct",
+    "internal_roberta_academic_flagged_chunks_pct",
     "internal_roberta_academic_flag",
+    "internal_roberta_academic_why",
     # Detector 4: Zero-Shot Fast-DetectGPT (Bao et al., ICLR 2024 on DistilGPT2)
     "internal_fast_detectgpt_ai_pct",
     "internal_fast_detectgpt_curvature",
     "internal_fast_detectgpt_flag",
+    "internal_fast_detectgpt_why",
     # Detector 5: Zero-Shot Binoculars-Lite (Hans et al., ICML 2024 on GPT-2 / DistilGPT2)
     "internal_binoculars_ai_pct",
     "internal_binoculars_ratio",
+    "internal_observer_perplexity",
     "internal_binoculars_flag",
-    # Detector 6: Zero-Shot DetectLRR (Su et al., EMNLP 2023) + GLTR + Neural Perplexity
+    "internal_binoculars_why",
+    # Detector 6: Zero-Shot DetectLRR (Su et al., EMNLP 2023) + GLTR + Neural Perplexity Stats
     "internal_detect_lrr_ai_pct",
     "internal_detect_lrr_score",
     "internal_detect_lrr_flag",
+    "internal_detect_lrr_why",
     "internal_neural_perplexity",
+    "internal_perplexity_min",
+    "internal_perplexity_max",
+    "internal_perplexity_sd",
     "internal_perplexity_burstiness_cv",
     "internal_gltr_top10_pct",
     "internal_gltr_top100_pct",
@@ -92,6 +140,7 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     # Detector 7: Transparent Stylometric Baseline
     "internal_stylometric_ai_pct",
     "internal_stylometric_flag",
+    "internal_stylometric_why",
     # Qualitative per-document feature levels & bidirectional explainability summaries
     "explain_perplexity_level",
     "explain_burstiness_level",
@@ -101,8 +150,10 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "explain_kenyan_framing_level",
     "explain_top_ai_pushing_features",
     "explain_top_human_pulling_features",
+    "explain_attribution_source",
+    "explain_oof_fp_prob_pct",
     "internal_scanner_engine",
-] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS)
+] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS) + list(FEATURE_ATTRIBUTION_CSV_COLUMNS)
 
 # Memory-guarded LRU model cache (max 2 transformer models resident in RAM at once -> keeps peak RAM < 800 MB)
 _MODEL_LOCK = threading.Lock()
@@ -301,11 +352,15 @@ def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]]) ->
 
     mean_pct = round(statistics.fmean(chunk_probs), 2)
     max_pct = round(max(chunk_probs), 2)
+    min_pct = round(min(chunk_probs), 2)
+    sd_pct = round(statistics.stdev(chunk_probs), 2) if len(chunk_probs) >= 2 else 0.0
     flagged_pct = round((sum(1 for p in chunk_probs if p >= 50.0) / len(chunk_probs)) * 100.0, 2)
     return {
         "model_id": model_id,
         "mean_ai_pct": mean_pct,
         "max_chunk_pct": max_pct,
+        "min_chunk_pct": min_pct,
+        "chunk_sd": sd_pct,
         "flagged_chunks_pct": flagged_pct,
         "chunk_probs_pct": chunk_probs,
     }
@@ -338,6 +393,7 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
 
     bino_ratios: List[float] = []
     bino_chunk_ai_pcts: List[float] = []
+    obs_ppls: List[float] = []
 
     lrr_scores: List[float] = []
     lrr_chunk_ai_pcts: List[float] = []
@@ -396,6 +452,7 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
                 p_bino = _sigmoid((0.85 - bino_ratio) * 6.5) * 100.0
                 bino_ratios.append(bino_ratio)
                 bino_chunk_ai_pcts.append(round(p_bino, 2))
+                obs_ppls.append(min(5000.0, math.exp(min(obs_nll, 10.0))))
 
                 tgt_obs_logits = obs_logits.gather(-1, labels.unsqueeze(-1))
                 obs_ranks = (obs_logits > tgt_obs_logits).sum(dim=-1).float() + 1.0
@@ -414,15 +471,20 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
         return None
 
     mean_ppl = statistics.fmean(ppls)
-    ppl_cv = (math.sqrt(statistics.pvariance(ppls)) / mean_ppl) if len(ppls) >= 2 and mean_ppl > 1e-6 else 0.0
+    ppl_sd = math.sqrt(statistics.pvariance(ppls)) if len(ppls) >= 2 else 0.0
+    ppl_cv = (ppl_sd / mean_ppl) if len(ppls) >= 2 and mean_ppl > 1e-6 else 0.0
     return {
         "fast_detectgpt_ai_pct": round(statistics.fmean(fd_chunk_ai_pcts), 2),
         "fast_detectgpt_curvature": round(statistics.fmean(curvatures), 4),
         "binoculars_ai_pct": round(statistics.fmean(bino_chunk_ai_pcts), 2) if bino_chunk_ai_pcts else None,
         "binoculars_ratio": round(statistics.fmean(bino_ratios), 4) if bino_ratios else None,
+        "observer_perplexity": round(statistics.fmean(obs_ppls), 2) if obs_ppls else None,
         "detect_lrr_ai_pct": round(statistics.fmean(lrr_chunk_ai_pcts), 2) if lrr_chunk_ai_pcts else None,
         "detect_lrr_score": round(statistics.fmean(lrr_scores), 4) if lrr_scores else None,
         "neural_perplexity": round(mean_ppl, 2),
+        "perplexity_min": round(min(ppls), 2),
+        "perplexity_max": round(max(ppls), 2),
+        "perplexity_sd": round(ppl_sd, 2),
         "perplexity_burstiness_cv": round(ppl_cv, 4),
         "gltr_top10_pct": round(statistics.fmean(top10_fracs), 2),
         "gltr_top100_pct": round(statistics.fmean(top100_fracs), 2),
@@ -1402,21 +1464,29 @@ def scan_text_internal_ai(
         "internal_ai_score_pct": combined_pct,
         "internal_ai_band": band,
         "internal_ai_fp_flag": 1 if combined_pct >= 50.0 else 0,
-        # Individual detector scores
+        # Individual detector scores & sub-metrics
         "roberta_ai_pct": rob_v1["mean_ai_pct"] if rob_v1 else None,
         "roberta_max_chunk_pct": rob_v1["max_chunk_pct"] if rob_v1 else None,
+        "roberta_min_chunk_pct": rob_v1.get("min_chunk_pct") if rob_v1 else None,
+        "roberta_chunk_sd": rob_v1.get("chunk_sd") if rob_v1 else None,
         "roberta_flagged_chunks_pct": rob_v1["flagged_chunks_pct"] if rob_v1 else None,
         "roberta_openai_pct": rob_openai["mean_ai_pct"] if rob_openai else None,
         "roberta_openai_max_chunk_pct": rob_openai["max_chunk_pct"] if rob_openai else None,
+        "roberta_openai_flagged_chunks_pct": rob_openai["flagged_chunks_pct"] if rob_openai else None,
         "roberta_academic_pct": rob_acad["mean_ai_pct"] if rob_acad else None,
         "roberta_academic_max_chunk_pct": rob_acad["max_chunk_pct"] if rob_acad else None,
+        "roberta_academic_flagged_chunks_pct": rob_acad["flagged_chunks_pct"] if rob_acad else None,
         "fast_detectgpt_ai_pct": lm_res["fast_detectgpt_ai_pct"] if lm_res else None,
         "fast_detectgpt_curvature": lm_res["fast_detectgpt_curvature"] if lm_res else None,
         "binoculars_ai_pct": lm_res.get("binoculars_ai_pct") if lm_res else None,
         "binoculars_ratio": lm_res.get("binoculars_ratio") if lm_res else None,
+        "observer_perplexity": lm_res.get("observer_perplexity") if lm_res else None,
         "detect_lrr_ai_pct": lm_res.get("detect_lrr_ai_pct") if lm_res else None,
         "detect_lrr_score": lm_res.get("detect_lrr_score") if lm_res else None,
         "neural_perplexity": lm_res["neural_perplexity"] if lm_res else None,
+        "perplexity_min": lm_res.get("perplexity_min") if lm_res else None,
+        "perplexity_max": lm_res.get("perplexity_max") if lm_res else None,
+        "perplexity_sd": lm_res.get("perplexity_sd") if lm_res else None,
         "perplexity_burstiness_cv": lm_res["perplexity_burstiness_cv"] if lm_res else None,
         "gltr_top10_pct": lm_res["gltr_top10_pct"] if lm_res else None,
         "gltr_top100_pct": lm_res["gltr_top100_pct"] if lm_res else None,
@@ -1465,30 +1535,149 @@ def _flag_or_blank(val: Any, threshold: float = 50.0) -> Any:
     return ""
 
 
-def flatten_internal_ai_columns(doc: DocumentFile) -> Dict[str, Any]:
-    scan = doc.internal_ai_scan_json if isinstance(doc.internal_ai_scan_json, dict) else {}
-    if doc.internal_ai_score_pct is None and not scan:
-        return {col: "" for col in INTERNAL_AI_CSV_COLUMNS}
+def flatten_internal_ai_columns(
+    doc_or_scan: Any,
+    *,
+    corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Flatten EVERY open-source AI detector score, sub-feature, per-model explanation,
+    commercial-style replication pillar/breakdown, and ALL 25 per-document signed feature
+    attributions (exact OOF SHAP when available, else corpus-calibrated Z-attribution)
+    into flat CSV columns. Accepts either a DocumentFile ORM instance or a raw scan dict."""
+    if isinstance(doc_or_scan, dict):
+        scan = dict(doc_or_scan)
+        score = scan.get("internal_ai_score_pct", "")
+        band = scan.get("internal_ai_band", "")
+        flat_feats: Dict[str, Any] = {}
+        local_shap: Optional[Dict[str, float]] = None
+        oof_prob: Any = ""
+    else:
+        doc = doc_or_scan
+        scan = dict(doc.internal_ai_scan_json) if isinstance(doc.internal_ai_scan_json, dict) else {}
+        if doc.internal_ai_score_pct is None and not scan:
+            return {col: "" for col in INTERNAL_AI_CSV_COLUMNS}
+        score = doc.internal_ai_score_pct if doc.internal_ai_score_pct is not None else scan.get("internal_ai_score_pct", "")
+        band = doc.internal_ai_band or scan.get("internal_ai_band", "")
+        flat_feats = flatten_stylometric_and_ai_columns(doc.stylometric_features) if isinstance(doc.stylometric_features, dict) else {}
+        local_shap_obj = doc.local_shap_json if isinstance(doc.local_shap_json, dict) else {}
+        local_shap = local_shap_obj.get("feature_shap") if isinstance(local_shap_obj.get("feature_shap"), dict) else None
+        raw_oof = local_shap_obj.get("oof_pred_prob")
+        oof_prob = round(float(raw_oof) * 100.0, 2) if isinstance(raw_oof, (int, float)) else ""
 
-    score = doc.internal_ai_score_pct if doc.internal_ai_score_pct is not None else scan.get("internal_ai_score_pct", "")
-    band = doc.internal_ai_band or scan.get("internal_ai_band", "")
+    # Lazily compute bidirectional explainability & per-feature signed attributions so NO row is ever blank
+    bidir = build_bidirectional_feature_explanations(
+        flat_feats,
+        scan_metrics=scan,
+        corpus_baselines=corpus_baselines,
+        local_shap_map=local_shap,
+        ensemble_score_pct=float(score) if isinstance(score, (int, float)) else 0.0,
+    )
+    csv_exp = bidir["csv_explain_columns"]
+    contrib_list = bidir.get("feature_contributions") or []
+    contrib_by_key = {c["feature"]: c for c in contrib_list if isinstance(c, dict) and c.get("feature")}
+    score_summary = scan.get("score_explanation_summary") or bidir.get("score_explanation_summary") or ""
 
-    # Lazily compute bidirectional explainability columns if missing (e.g. from older v1 scans)
-    csv_exp = scan.get("csv_explain_columns")
-    if not isinstance(csv_exp, dict) or not csv_exp:
-        flat = flatten_stylometric_and_ai_columns(doc.stylometric_features) if isinstance(doc.stylometric_features, dict) else {}
-        local_shap = (doc.local_shap_json or {}).get("feature_shap") if isinstance(doc.local_shap_json, dict) else None
-        bidir = build_bidirectional_feature_explanations(
-            flat,
-            scan_metrics=scan,
-            local_shap_map=local_shap,
-            ensemble_score_pct=float(score) if isinstance(score, (int, float)) else 0.0,
+    # Synthesize per-model explanations if missing on older cached scans
+    model_scores_list = scan.get("model_scores")
+    if not isinstance(model_scores_list, list) or not model_scores_list:
+        rob_v1_s = (
+            {
+                "mean_ai_pct": float(scan["roberta_ai_pct"]),
+                "max_chunk_pct": float(scan.get("roberta_max_chunk_pct") or scan["roberta_ai_pct"]),
+                "flagged_chunks_pct": float(scan.get("roberta_flagged_chunks_pct") or 0.0),
+            }
+            if scan.get("roberta_ai_pct") is not None
+            else None
         )
-        csv_exp = bidir["csv_explain_columns"]
+        rob_oa_s = (
+            {
+                "mean_ai_pct": float(scan["roberta_openai_pct"]),
+                "max_chunk_pct": float(scan.get("roberta_openai_max_chunk_pct") or scan["roberta_openai_pct"]),
+                "flagged_chunks_pct": float(scan.get("roberta_openai_flagged_chunks_pct") or 0.0),
+            }
+            if scan.get("roberta_openai_pct") is not None
+            else None
+        )
+        rob_ac_s = (
+            {
+                "mean_ai_pct": float(scan["roberta_academic_pct"]),
+                "max_chunk_pct": float(scan.get("roberta_academic_max_chunk_pct") or scan["roberta_academic_pct"]),
+                "flagged_chunks_pct": float(scan.get("roberta_academic_flagged_chunks_pct") or 0.0),
+            }
+            if scan.get("roberta_academic_pct") is not None
+            else None
+        )
+        lm_s = (
+            {
+                "fast_detectgpt_ai_pct": float(scan.get("fast_detectgpt_ai_pct") or 0.0),
+                "fast_detectgpt_curvature": float(scan.get("fast_detectgpt_curvature") or 0.0),
+                "binoculars_ai_pct": scan.get("binoculars_ai_pct"),
+                "binoculars_ratio": scan.get("binoculars_ratio"),
+                "detect_lrr_ai_pct": scan.get("detect_lrr_ai_pct"),
+                "detect_lrr_score": scan.get("detect_lrr_score"),
+                "neural_perplexity": float(scan.get("neural_perplexity") or 0.0),
+                "gltr_top10_pct": float(scan.get("gltr_top10_pct") or 0.0),
+                "gltr_top100_pct": float(scan.get("gltr_top100_pct") or 0.0),
+            }
+            if scan.get("fast_detectgpt_ai_pct") is not None
+            else None
+        )
+        model_scores_list = _build_per_model_explanations(
+            rob_v1=rob_v1_s,
+            rob_openai=rob_oa_s,
+            rob_acad=rob_ac_s,
+            lm_res=lm_s,
+            stylo_pct=float(scan.get("stylometric_ai_pct") or 0.0),
+            top_up=bidir["top_ai_pushing"],
+            top_down=bidir["top_human_pulling"],
+        )
+    ms_why = {m.get("key"): m.get("why", "") for m in (model_scores_list or []) if isinstance(m, dict)}
+
+    # Lazily compute DrillBit-Style, GPTZero-Style, and QuillBot-Style for older cached v2.0 scans
+    creps = dict(scan.get("commercial_replications") or {}) if isinstance(scan.get("commercial_replications"), dict) else {}
+    if not creps and (scan.get("roberta_ai_pct") is not None or scan.get("fast_detectgpt_ai_pct") is not None):
+        creps = _synthesize_lazy_commercial_replications(scan, flat_feats)
+
+    t_rep = creps.get("turnitin_style") if isinstance(creps.get("turnitin_style"), dict) else {}
+    d_rep = creps.get("drillbit_style") if isinstance(creps.get("drillbit_style"), dict) else {}
+    g_rep = creps.get("gptzero_style") if isinstance(creps.get("gptzero_style"), dict) else {}
+    q_rep = creps.get("quillbot_style") if isinstance(creps.get("quillbot_style"), dict) else {}
+    dk_rep = creps.get("desklib_deberta") if isinstance(creps.get("desklib_deberta"), dict) else {}
+    d_comp = d_rep.get("components") if isinstance(d_rep.get("components"), dict) else {}
+    d_pil = d_rep.get("pillars") if isinstance(d_rep.get("pillars"), dict) else {}
 
     def _v(key: str) -> Any:
         val = scan.get(key)
         return val if val is not None else ""
+
+    def _rv(d: Dict[str, Any], key: str, top_key: Optional[str] = None, alt_key: Optional[str] = None) -> Any:
+        v = d.get(key)
+        if v is None and alt_key:
+            v = d.get(alt_key)
+        if v is None and top_key:
+            v = scan.get(top_key)
+        return v if v is not None else ""
+
+    passages_cached = scan.get("top_flagged_passages") if isinstance(scan.get("top_flagged_passages"), list) else []
+    rob_chunks_cached = [float(p["roberta_pct"]) for p in passages_cached if isinstance(p, dict) and p.get("roberta_pct") is not None]
+    ppl_chunks_cached = [float(p["neural_perplexity"]) for p in passages_cached if isinstance(p, dict) and p.get("neural_perplexity") is not None]
+
+    rob_min = scan.get("roberta_min_chunk_pct")
+    if rob_min is None and rob_chunks_cached:
+        rob_min = round(min(rob_chunks_cached), 2)
+    rob_sd = scan.get("roberta_chunk_sd")
+    if rob_sd is None and len(rob_chunks_cached) >= 2:
+        rob_sd = round(statistics.stdev(rob_chunks_cached), 2)
+
+    ppl_min = scan.get("perplexity_min")
+    if ppl_min is None and ppl_chunks_cached:
+        ppl_min = round(min(ppl_chunks_cached), 2)
+    ppl_max = scan.get("perplexity_max")
+    if ppl_max is None and ppl_chunks_cached:
+        ppl_max = round(max(ppl_chunks_cached), 2)
+    ppl_sd = scan.get("perplexity_sd")
+    if ppl_sd is None and len(ppl_chunks_cached) >= 2:
+        ppl_sd = round(statistics.stdev(ppl_chunks_cached), 2)
 
     rob_v1 = scan.get("roberta_ai_pct")
     rob_oa = scan.get("roberta_openai_pct")
@@ -1498,48 +1687,62 @@ def flatten_internal_ai_columns(doc: DocumentFile) -> Dict[str, Any]:
     lrr = scan.get("detect_lrr_ai_pct")
     st = scan.get("stylometric_ai_pct")
 
-    creps = scan.get("commercial_replications") if isinstance(scan.get("commercial_replications"), dict) else {}
-    t_rep = creps.get("turnitin_style") if isinstance(creps.get("turnitin_style"), dict) else {}
-    d_rep = creps.get("drillbit_style") if isinstance(creps.get("drillbit_style"), dict) else {}
-    g_rep = creps.get("gptzero_style") if isinstance(creps.get("gptzero_style"), dict) else {}
-    q_rep = creps.get("quillbot_style") if isinstance(creps.get("quillbot_style"), dict) else {}
-    dk_rep = creps.get("desklib_deberta") if isinstance(creps.get("desklib_deberta"), dict) else {}
-
-    def _rv(d: Dict[str, Any], key: str, top_key: Optional[str] = None) -> Any:
-        v = d.get(key)
-        if v is None and top_key:
-            v = scan.get(top_key)
-        return v if v is not None else ""
-
-    return {
+    out_row: Dict[str, Any] = {
         "internal_ai_score_pct": score,
         "internal_ai_band": band,
         "internal_ai_fp_flag": scan.get("internal_ai_fp_flag", _flag_or_blank(score)),
+        "internal_chunks_analyzed": _v("chunks_analyzed"),
+        "internal_score_explanation_summary": score_summary,
+        # Detector 1: RoBERTa-AI-v1
         "internal_roberta_ai_pct": _v("roberta_ai_pct"),
         "internal_roberta_max_chunk_pct": _v("roberta_max_chunk_pct"),
+        "internal_roberta_min_chunk_pct": rob_min if rob_min is not None else "",
+        "internal_roberta_chunk_sd": rob_sd if rob_sd is not None else "",
         "internal_roberta_flagged_chunks_pct": _v("roberta_flagged_chunks_pct"),
         "internal_roberta_ai_flag": _flag_or_blank(rob_v1),
+        "internal_roberta_ai_why": ms_why.get("roberta_ai_v1", ""),
+        # Detector 2: RoBERTa-OpenAI
         "internal_roberta_openai_pct": _v("roberta_openai_pct"),
+        "internal_roberta_openai_max_chunk_pct": _v("roberta_openai_max_chunk_pct"),
+        "internal_roberta_openai_flagged_chunks_pct": _v("roberta_openai_flagged_chunks_pct"),
         "internal_roberta_openai_flag": _flag_or_blank(rob_oa),
+        "internal_roberta_openai_why": ms_why.get("roberta_openai", ""),
+        # Detector 3: RoBERTa-Academic
         "internal_roberta_academic_pct": _v("roberta_academic_pct"),
+        "internal_roberta_academic_max_chunk_pct": _v("roberta_academic_max_chunk_pct"),
+        "internal_roberta_academic_flagged_chunks_pct": _v("roberta_academic_flagged_chunks_pct"),
         "internal_roberta_academic_flag": _flag_or_blank(rob_ac),
+        "internal_roberta_academic_why": ms_why.get("roberta_academic", ""),
+        # Detector 4: Fast-DetectGPT
         "internal_fast_detectgpt_ai_pct": _v("fast_detectgpt_ai_pct"),
         "internal_fast_detectgpt_curvature": _v("fast_detectgpt_curvature"),
         "internal_fast_detectgpt_flag": _flag_or_blank(fd),
+        "internal_fast_detectgpt_why": ms_why.get("fast_detectgpt", ""),
+        # Detector 5: Binoculars-Lite
         "internal_binoculars_ai_pct": _v("binoculars_ai_pct"),
         "internal_binoculars_ratio": _v("binoculars_ratio"),
+        "internal_observer_perplexity": _v("observer_perplexity"),
         "internal_binoculars_flag": _flag_or_blank(bi),
+        "internal_binoculars_why": ms_why.get("binoculars", ""),
+        # Detector 6: DetectLRR + GLTR + Neural Perplexity
         "internal_detect_lrr_ai_pct": _v("detect_lrr_ai_pct"),
         "internal_detect_lrr_score": _v("detect_lrr_score"),
         "internal_detect_lrr_flag": _flag_or_blank(lrr),
+        "internal_detect_lrr_why": ms_why.get("detect_lrr", ""),
         "internal_neural_perplexity": _v("neural_perplexity"),
+        "internal_perplexity_min": ppl_min if ppl_min is not None else "",
+        "internal_perplexity_max": ppl_max if ppl_max is not None else "",
+        "internal_perplexity_sd": ppl_sd if ppl_sd is not None else "",
         "internal_perplexity_burstiness_cv": _v("perplexity_burstiness_cv"),
         "internal_gltr_top10_pct": _v("gltr_top10_pct"),
         "internal_gltr_top100_pct": _v("gltr_top100_pct"),
         "internal_gltr_top1000_pct": _v("gltr_top1000_pct"),
         "internal_gltr_gt1000_pct": _v("gltr_gt1000_pct"),
+        # Detector 7: Stylometric Baseline
         "internal_stylometric_ai_pct": _v("stylometric_ai_pct"),
         "internal_stylometric_flag": _flag_or_blank(st),
+        "internal_stylometric_why": ms_why.get("stylometric_baseline", ""),
+        # Explainability qualitative levels & summaries
         "explain_perplexity_level": csv_exp.get("explain_perplexity_level", ""),
         "explain_burstiness_level": csv_exp.get("explain_burstiness_level", ""),
         "explain_lexical_diversity_level": csv_exp.get("explain_lexical_diversity_level", ""),
@@ -1548,27 +1751,115 @@ def flatten_internal_ai_columns(doc: DocumentFile) -> Dict[str, Any]:
         "explain_kenyan_framing_level": csv_exp.get("explain_kenyan_framing_level", ""),
         "explain_top_ai_pushing_features": csv_exp.get("explain_top_ai_pushing_features", ""),
         "explain_top_human_pulling_features": csv_exp.get("explain_top_human_pulling_features", ""),
+        "explain_attribution_source": "out_of_fold_shap" if local_shap else "corpus_z_attribution",
+        "explain_oof_fp_prob_pct": oof_prob,
         "internal_scanner_engine": _v("scanner_engine"),
-        # Commercial-style open-source replications
+        # Commercial-style open-source replications + all individual pillar/sub-feature metrics
         "turnitin_style_coverage_pct": _rv(t_rep, "coverage_pct", "turnitin_style_coverage_pct"),
-        "turnitin_style_flag": _rv(t_rep, "operational_flag", "turnitin_style_flag"),
+        "turnitin_style_flag": _rv(t_rep, "operational_flag", "turnitin_style_flag", "flag"),
         "turnitin_style_status": _rv(t_rep, "status", "turnitin_style_status"),
         "turnitin_style_flagged_sentences": _rv(t_rep, "flagged_sentences"),
+        "turnitin_style_total_sentences": _rv(t_rep, "evaluated_sentences", None, "total_sentences"),
         "turnitin_style_windows_evaluated": _rv(t_rep, "windows_evaluated"),
+        "turnitin_style_mean_window_prob_pct": _rv(t_rep, "mean_window_prob_pct"),
+        "turnitin_style_why": _rv(t_rep, "why", None, "explanation"),
         "drillbit_style_ai_pct": _rv(d_rep, "ai_pct", "drillbit_style_ai_pct"),
         "drillbit_style_flag": _rv(d_rep, "flag", "drillbit_style_flag"),
+        "drillbit_style_pillar_transformer_pct": d_comp.get("transformer_pillar_pct", d_pil.get("transformer_pct", "")),
+        "drillbit_style_pillar_ppl_burst_pct": d_comp.get("perplexity_burstiness_pillar_pct", d_pil.get("perplexity_burstiness_pct", "")),
+        "drillbit_style_pillar_stylometry_pct": d_comp.get("stylometric_uniformity_pillar_pct", d_pil.get("stylometric_uniformity_pct", "")),
+        "drillbit_style_pillar_ngram_cohesion_pct": d_comp.get("ngram_cohesion_pillar_pct", d_pil.get("ngram_cohesion_pct", "")),
+        "drillbit_style_why": _rv(d_rep, "why", None, "explanation"),
         "gptzero_style_ai_pct": _rv(g_rep, "ai_pct", "gptzero_style_ai_pct"),
         "gptzero_style_class": _rv(g_rep, "classification", "gptzero_style_class"),
         "gptzero_style_flag": _rv(g_rep, "flag", "gptzero_style_flag"),
+        "gptzero_style_mean_perplexity": _rv(g_rep, "mean_perplexity"),
         "gptzero_style_ppl_burstiness_sd": _rv(g_rep, "ppl_burstiness_sd"),
         "gptzero_style_flagged_sent_pct": _rv(g_rep, "flagged_sentences_pct"),
+        "gptzero_style_why": _rv(g_rep, "why", None, "explanation"),
         "quillbot_style_ai_pct": _rv(q_rep, "ai_pct", "quillbot_style_ai_pct"),
         "quillbot_style_ai_generated_pct": _rv(q_rep, "ai_generated_pct", "quillbot_style_ai_generated_pct"),
         "quillbot_style_ai_refined_pct": _rv(q_rep, "ai_refined_pct", "quillbot_style_ai_refined_pct"),
         "quillbot_style_human_pct": _rv(q_rep, "human_pct", "quillbot_style_human_pct"),
         "quillbot_style_flag": _rv(q_rep, "flag", "quillbot_style_flag"),
+        "quillbot_style_why": _rv(q_rep, "why", None, "explanation"),
         "desklib_deberta_ai_pct": _rv(dk_rep, "mean_ai_pct", "desklib_deberta_ai_pct"),
         "desklib_deberta_flag": _rv(dk_rep, "flag", "desklib_deberta_flag"),
+        "desklib_deberta_max_chunk_pct": _rv(dk_rep, "max_chunk_pct"),
+        "desklib_deberta_flagged_chunks_pct": _rv(dk_rep, "flagged_chunks_pct"),
+    }
+
+    # Populate ALL 25 per-document signed feature attributions (exact OOF SHAP if present, else corpus Z-attribution)
+    for col in FEATURE_ATTRIBUTION_CSV_COLUMNS:
+        fkey = col[len("attr_"):]
+        fc = contrib_by_key.get(fkey)
+        if fc is not None:
+            val = fc.get("shap_value") if fc.get("shap_value") is not None else fc.get("signed_contribution")
+            out_row[col] = round(float(val), 4) if isinstance(val, (int, float)) and math.isfinite(val) else ""
+        else:
+            out_row[col] = ""
+
+    return out_row
+
+
+def _synthesize_lazy_commercial_replications(
+    scan: Dict[str, Any],
+    flat_feats: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Lazily compute DrillBit-Style, GPTZero-Style & QuillBot-Style from cached v2.0 scan outputs
+    (Turnitin-Style overlapping sliding windows activate automatically on v2.1 scan/re-scan)."""
+    passages = scan.get("top_flagged_passages") if isinstance(scan.get("top_flagged_passages"), list) else []
+    chunk_ppls = [float(ch["neural_perplexity"]) for ch in passages if isinstance(ch, dict) and ch.get("neural_perplexity") is not None]
+    chunk_fd = [float(ch["fast_detectgpt_pct"]) for ch in passages if isinstance(ch, dict) and ch.get("fast_detectgpt_pct") is not None]
+    chunk_bi = [float(ch["binoculars_pct"]) for ch in passages if isinstance(ch, dict) and ch.get("binoculars_pct") is not None]
+    rob_chunks = [float(ch["roberta_pct"]) for ch in passages if isinstance(ch, dict) and ch.get("roberta_pct") is not None]
+
+    lm_cached = (
+        {
+            "fast_detectgpt_ai_pct": float(scan.get("fast_detectgpt_ai_pct") or 0.0),
+            "binoculars_ai_pct": scan.get("binoculars_ai_pct"),
+            "detect_lrr_ai_pct": scan.get("detect_lrr_ai_pct"),
+            "neural_perplexity": float(scan.get("neural_perplexity") or 0.0),
+            "perplexity_burstiness_cv": float(scan.get("perplexity_burstiness_cv") or 0.0),
+            "gltr_top10_pct": float(scan.get("gltr_top10_pct") or 60.0),
+            "chunk_ppls": chunk_ppls,
+            "chunk_fd_pcts": chunk_fd,
+            "chunk_bino_pcts": chunk_bi,
+        }
+        if scan.get("fast_detectgpt_ai_pct") is not None or scan.get("neural_perplexity") is not None
+        else None
+    )
+    rob_v1_pct = float(scan["roberta_ai_pct"]) if scan.get("roberta_ai_pct") is not None else None
+    rob_oa_pct = float(scan["roberta_openai_pct"]) if scan.get("roberta_openai_pct") is not None else None
+    rob_ac_pct = float(scan["roberta_academic_pct"]) if scan.get("roberta_academic_pct") is not None else None
+    stylo_pct = float(scan.get("stylometric_ai_pct") or 0.0)
+
+    d_lazy = compute_drillbit_style_replication(
+        flat_feats,
+        rob_v1_pct=rob_v1_pct,
+        rob_oa_pct=rob_oa_pct,
+        lm_res=lm_cached,
+        stylo_pct=stylo_pct,
+    )
+    g_lazy = compute_gptzero_style_replication(
+        flat_feats,
+        rob_v1_pct=rob_v1_pct,
+        rob_acad_pct=rob_ac_pct,
+        lm_res=lm_cached,
+        turnitin_res=None,
+        stylo_pct=stylo_pct,
+    )
+    q_lazy = compute_quillbot_style_replication(
+        rob_v1_chunks=rob_chunks or ([rob_v1_pct] if rob_v1_pct is not None else None),
+        lm_res=lm_cached,
+        fallback_pct=float(scan.get("internal_ai_score_pct") or stylo_pct),
+    )
+    return {
+        "turnitin_style": None,
+        "drillbit_style": d_lazy,
+        "gptzero_style": g_lazy,
+        "quillbot_style": q_lazy,
+        "desklib_deberta": None,
     }
 
 
@@ -1660,73 +1951,11 @@ def enrich_scan_with_live_explainability(
     if not out.get("commercial_replications") and (
         out.get("roberta_ai_pct") is not None or out.get("fast_detectgpt_ai_pct") is not None
     ):
-        # Lazily compute DrillBit-Style, GPTZero-Style & QuillBot-Style from cached v2.0 scan outputs
-        # (Turnitin-Style overlapping sliding windows activate automatically on v2.1 scan/re-scan).
-        lm_cached = (
-            {
-                "fast_detectgpt_ai_pct": out.get("fast_detectgpt_ai_pct") or 0.0,
-                "binoculars_ai_pct": out.get("binoculars_ai_pct"),
-                "detect_lrr_ai_pct": out.get("detect_lrr_ai_pct"),
-                "neural_perplexity": out.get("neural_perplexity") or 0.0,
-                "perplexity_burstiness_cv": out.get("perplexity_burstiness_cv") or 0.0,
-                "chunk_perplexities": [
-                    float(ch["neural_perplexity"])
-                    for ch in (out.get("top_flagged_passages") or [])
-                    if ch.get("neural_perplexity") is not None
-                ],
-            }
-            if out.get("fast_detectgpt_ai_pct") is not None
-            else None
-        )
-        rob_cached = (
-            {
-                "mean_ai_pct": float(out["roberta_ai_pct"]),
-                "chunk_probs": [
-                    float(ch["roberta_pct"]) / 100.0
-                    for ch in (out.get("top_flagged_passages") or [])
-                    if ch.get("roberta_pct") is not None
-                ],
-            }
-            if out.get("roberta_ai_pct") is not None
-            else None
-        )
-        rob_acad_cached = (
-            {"mean_ai_pct": float(out["roberta_academic_pct"])}
-            if out.get("roberta_academic_pct") is not None
-            else None
-        )
-        rob_oa_cached = (
-            {"mean_ai_pct": float(out["roberta_openai_pct"])}
-            if out.get("roberta_openai_pct") is not None
-            else None
-        )
-        d_lazy = compute_drillbit_style_replication(
-            rob_v1=rob_cached,
-            rob_acad=rob_acad_cached,
-            rob_openai=rob_oa_cached,
-            lm_res=lm_cached,
-            flat_feats=flat,
-            stylo_pct=float(out.get("stylometric_ai_pct") or 0.0),
-        )
-        g_lazy = compute_gptzero_style_replication(
-            rob_v1=rob_cached,
-            rob_acad=rob_acad_cached,
-            lm_res=lm_cached,
-            flat_feats=flat,
-        )
-        q_lazy = compute_quillbot_style_replication(
-            rob_v1=rob_cached,
-            rob_acad=rob_acad_cached,
-            lm_res=lm_cached,
-            chunk_details=out.get("top_flagged_passages") or [],
-        )
-        out["commercial_replications"] = {
-            "turnitin_style": None,
-            "drillbit_style": d_lazy,
-            "gptzero_style": g_lazy,
-            "quillbot_style": q_lazy,
-            "desklib_deberta": None,
-        }
+        creps_lazy = _synthesize_lazy_commercial_replications(out, flat)
+        out["commercial_replications"] = creps_lazy
+        d_lazy = creps_lazy["drillbit_style"]
+        g_lazy = creps_lazy["gptzero_style"]
+        q_lazy = creps_lazy["quillbot_style"]
         out["drillbit_style_ai_pct"] = d_lazy["ai_pct"]
         out["drillbit_style_flag"] = d_lazy["flag"]
         out["gptzero_style_ai_pct"] = g_lazy["ai_pct"]

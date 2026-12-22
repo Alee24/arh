@@ -23,25 +23,38 @@ COMMERCIAL_REPLICATION_CSV_COLUMNS: List[str] = [
     "turnitin_style_flag",
     "turnitin_style_status",
     "turnitin_style_flagged_sentences",
+    "turnitin_style_total_sentences",
     "turnitin_style_windows_evaluated",
+    "turnitin_style_mean_window_prob_pct",
+    "turnitin_style_why",
     # 2. DrillBit-Style Open-Source Equivalent (4-Pillar Multi-Signal Neural + Stylometric + N-Gram Ensemble)
     "drillbit_style_ai_pct",
     "drillbit_style_flag",
+    "drillbit_style_pillar_transformer_pct",
+    "drillbit_style_pillar_ppl_burst_pct",
+    "drillbit_style_pillar_stylometry_pct",
+    "drillbit_style_pillar_ngram_cohesion_pct",
+    "drillbit_style_why",
     # 3. GPTZero-Style Open-Source Equivalent (Per-Segment Perplexity Burstiness + Deep Transformer 3-Class)
     "gptzero_style_ai_pct",
     "gptzero_style_class",
     "gptzero_style_flag",
+    "gptzero_style_mean_perplexity",
     "gptzero_style_ppl_burstiness_sd",
     "gptzero_style_flagged_sent_pct",
+    "gptzero_style_why",
     # 4. QuillBot-Style Open-Source Equivalent (Paragraph 3-Way: AI-Generated / AI-Refined / Human)
     "quillbot_style_ai_pct",
     "quillbot_style_ai_generated_pct",
     "quillbot_style_ai_refined_pct",
     "quillbot_style_human_pct",
     "quillbot_style_flag",
+    "quillbot_style_why",
     # 5. Optional On-Demand SOTA Benchmark (desklib/ai-text-detector-v1.01 DeBERTa-v3-Large, #1 on RAID)
     "desklib_deberta_ai_pct",
     "desklib_deberta_flag",
+    "desklib_deberta_max_chunk_pct",
+    "desklib_deberta_flagged_chunks_pct",
 ]
 
 
@@ -230,20 +243,31 @@ def compute_turnitin_style_replication(
             f"mean window probability {mean_win_pct:.1f}%)."
         )
 
+    display_map = {
+        "INCONCLUSIVE_UNDER_300W": "Inconclusive (<300 words)",
+        "FLAGGED": "Flagged (>=20%)",
+        "SUPPRESSED_UNDER_20_ASTERISK": "Suppressed (<20% *)",
+        "HUMAN_CLEAR": "Human Clear (0%)",
+    }
     return {
         "coverage_pct": coverage_pct,
         "operational_flag": op_flag,
+        "flag": op_flag,
         "status": status_code,
+        "display_label": display_map.get(status_code, status_code),
         "total_doc_words": total_doc_words,
         "evaluated_words": evaluated_words,
         "flagged_words": flagged_words,
         "evaluated_sentences": len(sent_probs),
+        "total_sentences": len(sent_probs),
         "flagged_sentences": len(flagged_sent_rows),
         "windows_evaluated": len(windows),
         "mean_window_prob_pct": mean_win_pct,
         "sentence_probs": sent_probs,
         "highlighted_sentences": flagged_sent_rows[:6],
+        "top_highlighted_sentences": flagged_sent_rows[:6],
         "why": why,
+        "explanation": why,
     }
 
 
@@ -294,6 +318,11 @@ def compute_drillbit_style_replication(
 
     total = _clamp_pct(0.45 * p_trans + 0.25 * p_ppl_burst + 0.18 * p_stylo + 0.12 * p_ngram_coh)
     flag = 1 if total >= 20.0 else 0
+    why_txt = (
+        f"Multi-signal hybrid score {total:.1f}% ({'FLAGGED >=20%' if flag else 'Clear <20%'}): "
+        f"Transformer={p_trans:.1f}%, Perplexity/Burstiness={p_ppl_burst:.1f}%, "
+        f"Stylometry={p_stylo:.1f}%, N-gram/Cohesion={p_ngram_coh:.1f}%."
+    )
     return {
         "ai_pct": total,
         "flag": flag,
@@ -303,11 +332,14 @@ def compute_drillbit_style_replication(
             "stylometric_uniformity_pillar_pct": round(p_stylo, 1),
             "ngram_cohesion_pillar_pct": round(p_ngram_coh, 1),
         },
-        "why": (
-            f"Multi-signal hybrid score {total:.1f}% ({'FLAGGED >=20%' if flag else 'Clear <20%'}): "
-            f"Transformer={p_trans:.1f}%, Perplexity/Burstiness={p_ppl_burst:.1f}%, "
-            f"Stylometry={p_stylo:.1f}%, N-gram/Cohesion={p_ngram_coh:.1f}%."
-        ),
+        "pillars": {
+            "transformer_pct": round(p_trans, 1),
+            "perplexity_burstiness_pct": round(p_ppl_burst, 1),
+            "stylometric_uniformity_pct": round(p_stylo, 1),
+            "ngram_cohesion_pct": round(p_ngram_coh, 1),
+        },
+        "why": why_txt,
+        "explanation": why_txt,
     }
 
 
@@ -355,6 +387,11 @@ def compute_gptzero_style_replication(
     else:
         flagged_sent_pct = ai_pct
 
+    why_gz = (
+        f"3-Class Verdict: {cls_label} ({ai_pct:.1f}% AI, {flagged_sent_pct:.1f}% sentences flagged). "
+        f"Mean Perplexity={ppl_mean:.1f}, Perplexity Burstiness SD={ppl_sd:.1f} "
+        f"({'uniform/low burstiness' if ppl_sd < 12 else 'varied human burstiness'})."
+    )
     return {
         "ai_pct": ai_pct,
         "classification": cls_label,
@@ -362,11 +399,8 @@ def compute_gptzero_style_replication(
         "ppl_burstiness_sd": ppl_sd,
         "mean_perplexity": round(ppl_mean, 2),
         "flagged_sentences_pct": flagged_sent_pct,
-        "why": (
-            f"3-Class Verdict: {cls_label} ({ai_pct:.1f}% AI, {flagged_sent_pct:.1f}% sentences flagged). "
-            f"Mean Perplexity={ppl_mean:.1f}, Perplexity Burstiness SD={ppl_sd:.1f} "
-            f"({'uniform/low burstiness' if ppl_sd < 12 else 'varied human burstiness'})."
-        ),
+        "why": why_gz,
+        "explanation": why_gz,
     }
 
 
@@ -388,13 +422,15 @@ def compute_quillbot_style_replication(
         ai_ref = _clamp_pct(fallback_pct * 0.55)
         hum = _clamp_pct(100.0 - ai_gen - ai_ref)
         tot = _clamp_pct(ai_gen + ai_ref)
+        why_qb_fb = f"Estimated 3-way split: {ai_gen:.1f}% AI-Generated + {ai_ref:.1f}% AI-Refined/Paraphrased, {hum:.1f}% Human."
         return {
             "ai_pct": tot,
             "ai_generated_pct": ai_gen,
             "ai_refined_pct": ai_ref,
             "human_pct": hum,
             "flag": 1 if tot >= 50.0 else 0,
-            "why": f"Estimated 3-way split: {ai_gen:.1f}% AI-Generated + {ai_ref:.1f}% AI-Refined/Paraphrased, {hum:.1f}% Human.",
+            "why": why_qb_fb,
+            "explanation": why_qb_fb,
         }
 
     fd_chunks = (lm_res.get("chunk_fd_pcts") or []) if lm_res else []
@@ -428,17 +464,19 @@ def compute_quillbot_style_replication(
     hum_pct = _clamp_pct(100.0 - ai_gen_pct - ai_ref_pct)
     total_ai = _clamp_pct(ai_gen_pct + ai_ref_pct)
 
+    why_qb = (
+        f"3-Way Paragraph Split ({n} segments): {ai_gen_pct:.1f}% AI-Generated, "
+        f"{ai_ref_pct:.1f}% AI-Refined/Paraphrased (supervised flag despite human-like perplexity), "
+        f"{hum_pct:.1f}% Human-Written."
+    )
     return {
         "ai_pct": total_ai,
         "ai_generated_pct": ai_gen_pct,
         "ai_refined_pct": ai_ref_pct,
         "human_pct": hum_pct,
         "flag": 1 if total_ai >= 50.0 else 0,
-        "why": (
-            f"3-Way Paragraph Split ({n} segments): {ai_gen_pct:.1f}% AI-Generated, "
-            f"{ai_ref_pct:.1f}% AI-Refined/Paraphrased (supervised flag despite human-like perplexity), "
-            f"{hum_pct:.1f}% Human-Written."
-        ),
+        "why": why_qb,
+        "explanation": why_qb,
     }
 
 
