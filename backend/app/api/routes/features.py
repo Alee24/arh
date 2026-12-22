@@ -246,6 +246,14 @@ def list_document_features(
                     "neural_perplexity": scan.get("neural_perplexity") if scan else None,
                     "fast_detectgpt_curvature": scan.get("fast_detectgpt_curvature") if scan else None,
                     "gltr_top10_pct": scan.get("gltr_top10_pct") if scan else None,
+                    "turnitin_style_coverage_pct": scan.get("turnitin_style_coverage_pct") if scan else None,
+                    "turnitin_style_flag": scan.get("turnitin_style_flag") if scan else None,
+                    "turnitin_style_status": scan.get("turnitin_style_status") if scan else None,
+                    "drillbit_style_ai_pct": scan.get("drillbit_style_ai_pct") if scan else None,
+                    "gptzero_style_ai_pct": scan.get("gptzero_style_ai_pct") if scan else None,
+                    "gptzero_style_class": scan.get("gptzero_style_class") if scan else None,
+                    "quillbot_style_ai_pct": scan.get("quillbot_style_ai_pct") if scan else None,
+                    "desklib_deberta_ai_pct": scan.get("desklib_deberta_ai_pct") if scan else None,
                     "scanner_engine": scan.get("scanner_engine") if scan else None,
                 },
                 "is_ai_reference": bool(doc.is_ai_reference),
@@ -337,13 +345,14 @@ def scan_single_document_ai_score(
     doc_id: int,
     force_rescan: bool = False,
     use_neural: bool = True,
+    include_desklib: bool = False,
     request: Request = None,
     user: User = Depends(require_roles("admin", "researcher")),
     db: Session = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Run (or return cached) Internal Neural Ensemble AI Scanner immediately for one document,
-    returning full RoBERTa-HC3 + DistilGPT2 Fast-DetectGPT/GLTR/Perplexity scores, per-document
-    false-positive risk drivers, and top highest-AI highlighted passages."""
+    """Run (or return cached) 6-Model Internal Neural AI Scanner + 4 Commercial-Style Architectural
+    Replications (Turnitin-Style, DrillBit-Style, GPTZero-Style, QuillBot-Style) + optional on-demand
+    SOTA Desklib DeBERTa-v3-Large immediately for one document."""
     doc = db.get(DocumentFile, doc_id)
     if not doc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
@@ -353,6 +362,7 @@ def scan_single_document_ai_score(
         doc,
         force_rescan=force_rescan,
         use_neural=use_neural,
+        include_desklib=include_desklib,
     )
     if not ok or not res:
         db.commit()

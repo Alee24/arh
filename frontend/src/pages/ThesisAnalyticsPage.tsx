@@ -204,7 +204,7 @@ export const ThesisAnalyticsPage: React.FC = () => {
             >
               {detectors.map((d) => (
                 <option key={d.key} value={d.key}>
-                  {d.label} ({d.category === 'commercial' ? 'Commercial' : 'Open-Source'})
+                  {d.label} ({d.category === 'commercial' ? 'Commercial' : d.category === 'open_source_replication' ? 'OS Replication' : 'Open-Source'})
                 </option>
               ))}
             </select>
@@ -389,7 +389,13 @@ export const ThesisAnalyticsPage: React.FC = () => {
                       {(obj1.detector_benchmark_table || []).map((d: any) => (
                         <tr key={d.key} className={d.n_valid === 0 ? 'opacity-45' : ''}>
                           <td className="px-4 py-2 font-sans font-semibold text-slate-900 dark:text-white">{d.label}</td>
-                          <td className="px-3 py-2 font-sans capitalize text-slate-500">{d.category.replace('_', ' ')}</td>
+                          <td className="px-3 py-2 font-sans text-slate-500">
+                            {d.category === 'open_source_replication'
+                              ? 'OS Replication'
+                              : d.category === 'commercial'
+                                ? 'Commercial'
+                                : 'Open-Source'}
+                          </td>
                           <td className="px-3 py-2 text-right">&gt;={d.threshold_pct}%</td>
                           <td className="px-3 py-2 text-right">{d.n_valid}</td>
                           <td className="px-3 py-2 text-right">{d.fp_count}</td>
@@ -414,6 +420,60 @@ export const ThesisAnalyticsPage: React.FC = () => {
                   </table>
                 </div>
               </div>
+
+              {/* Table 4.2c: Pilot Commercial Concordance & Calibration */}
+              {(obj1.pilot_concordance || []).length > 0 && (
+                <div className="card overflow-hidden">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3 dark:border-slate-800">
+                    <div>
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                        Table 4.2c: Pilot Commercial Concordance &amp; Calibration (OS Architectural Replications vs. Commercial Tools)
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Validates open-source Turnitin/DrillBit/GPTZero/QuillBot replications against any real commercial pilot scores entered or imported via CSV.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="min-w-full divide-y divide-slate-200 text-xs dark:divide-slate-800">
+                      <thead className="bg-slate-50 text-left text-[10px] font-semibold uppercase text-slate-500 dark:bg-slate-950">
+                        <tr>
+                          <th className="px-4 py-2">Detector Pair</th>
+                          <th className="px-3 py-2 text-right">Paired N</th>
+                          <th className="px-3 py-2 text-right">Spearman rho (p)</th>
+                          <th className="px-3 py-2 text-right">Pearson r</th>
+                          <th className="px-3 py-2 text-right">MAE (pp)</th>
+                          <th className="px-3 py-2 text-right">Agreement</th>
+                          <th className="px-3 py-2 text-right">Cohen&apos;s kappa</th>
+                          <th className="px-3 py-2">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono dark:divide-slate-800">
+                        {obj1.pilot_concordance.map((c: any) => (
+                          <tr key={c.replication_key} className={c.n_paired === 0 ? 'opacity-60' : ''}>
+                            <td className="px-4 py-2 font-sans font-medium text-slate-900 dark:text-white">{c.pair_label}</td>
+                            <td className="px-3 py-2 text-right">{c.n_paired}</td>
+                            <td className="px-3 py-2 text-right">
+                              {c.spearman_rho !== null && c.spearman_rho !== undefined
+                                ? `${c.spearman_rho} (p=${c.spearman_p})`
+                                : '—'}
+                            </td>
+                            <td className="px-3 py-2 text-right">{c.pearson_r ?? '—'}</td>
+                            <td className="px-3 py-2 text-right">{c.mae_pp !== null && c.mae_pp !== undefined ? `${c.mae_pp}` : '—'}</td>
+                            <td className="px-3 py-2 text-right">
+                              {c.binary_agreement_pct !== null && c.binary_agreement_pct !== undefined ? `${c.binary_agreement_pct}%` : '—'}
+                            </td>
+                            <td className="px-3 py-2 text-right font-bold text-indigo-700 dark:text-indigo-300">
+                              {c.cohens_kappa ?? '—'}
+                            </td>
+                            <td className="px-3 py-2 font-sans text-[11px] text-slate-500">{c.note}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {/* Cochran's Q + Pairwise Exact McNemar with Holm Adjustment */}
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">

@@ -20,6 +20,15 @@ from sqlalchemy.orm import Session
 from backend.app.core.config import get_settings
 from backend.app.db.session import SessionLocal
 from backend.app.models.models import DocumentFile
+from backend.app.services.commercial_architectures import (
+    COMMERCIAL_REPLICATION_CSV_COLUMNS,
+    DESKLIB_MODEL_ID,
+    compute_drillbit_style_replication,
+    compute_gptzero_style_replication,
+    compute_quillbot_style_replication,
+    compute_turnitin_style_replication,
+    score_desklib_deberta_on_demand,
+)
 from backend.app.services.document_feature_service import (
     _query_downloaded_documents,
     extract_features_for_document,
@@ -32,7 +41,7 @@ from backend.app.services.stylometrics_service import (
 
 logger = logging.getLogger(__name__)
 
-AI_SCANNER_VERSION = "2.0"
+AI_SCANNER_VERSION = "2.1"
 
 # 6-Detector Open-Source Local Suite (all native safetensors, ungated, exact FP32 on CPU)
 ROBERTA_AI_V1_MODEL_ID = "fakespot-ai/roberta-base-ai-text-detection-v1"
@@ -93,7 +102,7 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "explain_top_ai_pushing_features",
     "explain_top_human_pulling_features",
     "internal_scanner_engine",
-]
+] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS)
 
 # Memory-guarded LRU model cache (max 2 transformer models resident in RAM at once -> keeps peak RAM < 800 MB)
 _MODEL_LOCK = threading.Lock()
@@ -1161,6 +1170,7 @@ def scan_text_internal_ai(
     corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
     local_shap_map: Optional[Dict[str, float]] = None,
     use_neural: bool = True,
+    include_desklib: bool = False,
     max_chunks: int = 6,
 ) -> Dict[str, Any]:
     """Run the 6-Model Open-Source Neural Ensemble AI Scanner + Bidirectional Feature Explainability
@@ -1212,13 +1222,71 @@ def scan_text_internal_ai(
     rob_openai: Optional[Dict[str, Any]] = None
     rob_acad: Optional[Dict[str, Any]] = None
     lm_res: Optional[Dict[str, Any]] = None
+    turnitin_res: Optional[Dict[str, Any]] = None
+    desklib_res: Optional[Dict[str, Any]] = None
 
     if use_neural and not _is_offline_mode() and passages:
         # Run each model cleanly through our memory-guarded LRU (peak RAM < 800 MB)
         rob_v1 = _score_seq_classifier(ROBERTA_AI_V1_MODEL_ID, passages)
+        # Turnitin-Style Overlapping Sliding-Window Sentence-Aggregator (reuses loaded RoBERTa-AI-v1 in RAM!)
+        def _score_turnitin_windows(win_texts: Sequence[str]) -> List[float]:
+            loaded = _load_model_guarded(ROBERTA_AI_V1_MODEL_ID, "seq_cls")
+            if loaded is None:
+                return [0.0 for _ in win_texts]
+            tok, mdl, meta = loaded
+            ai_idx = int(meta.get("ai_idx", 1))
+            import torch
+
+            out_p: List[float] = []
+            for wt in win_texts:
+                enc = tok(wt, truncation=True, max_length=512, return_tensors="pt")
+                with torch.no_grad():
+                    probs = torch.softmax(mdl(**enc).logits, dim=-1)[0]
+                    out_p.append(float(probs[ai_idx].item()))
+            return out_p
+
+        turnitin_res = compute_turnitin_style_replication(
+            raw,
+            score_windows_fn=_score_turnitin_windows,
+            fallback_ai_pct=rob_v1["mean_ai_pct"] if rob_v1 else stylo_pct,
+        )
         rob_openai = _score_seq_classifier(ROBERTA_OPENAI_MODEL_ID, passages)
         rob_acad = _score_seq_classifier(ROBERTA_ACADEMIC_MODEL_ID, passages)
         lm_res = _score_causal_lm_suite(passages)
+        if include_desklib:
+            # Free smaller models before loading 1.7 GB DeBERTa-v3-Large on CPU
+            with _MODEL_LOCK:
+                _MODEL_LRU.clear()
+                gc.collect()
+            cache_dir = str((get_settings().data_dir / "hf_models_cache").resolve())
+            desklib_res = score_desklib_deberta_on_demand(passages, cache_dir, max_passages=4)
+    else:
+        turnitin_res = compute_turnitin_style_replication(
+            raw,
+            score_windows_fn=None,
+            fallback_ai_pct=stylo_pct,
+        )
+
+    drillbit_res = compute_drillbit_style_replication(
+        flat,
+        rob_v1_pct=rob_v1["mean_ai_pct"] if rob_v1 else None,
+        rob_oa_pct=rob_openai["mean_ai_pct"] if rob_openai else None,
+        lm_res=lm_res,
+        stylo_pct=stylo_pct,
+    )
+    gptzero_res = compute_gptzero_style_replication(
+        flat,
+        rob_v1_pct=rob_v1["mean_ai_pct"] if rob_v1 else None,
+        rob_acad_pct=rob_acad["mean_ai_pct"] if rob_acad else None,
+        lm_res=lm_res,
+        turnitin_res=turnitin_res,
+        stylo_pct=stylo_pct,
+    )
+    quillbot_res = compute_quillbot_style_replication(
+        rob_v1_chunks=rob_v1["chunk_probs_pct"] if rob_v1 else None,
+        lm_res=lm_res,
+        fallback_pct=stylo_pct,
+    )
 
     # Weighted multi-paradigm ensemble combining all active open-source detectors
     weighted_terms: List[Tuple[float, float]] = []
@@ -1365,6 +1433,29 @@ def scan_text_internal_ai(
         "top_human_pulling": bidir["top_human_pulling"],
         "false_positive_drivers": bidir["false_positive_drivers"],
         "csv_explain_columns": bidir["csv_explain_columns"],
+        # Commercial-Style Open-Source Architectural Replications (transparently labelled!)
+        "commercial_replications": {
+            "turnitin_style": {k: v for k, v in (turnitin_res or {}).items() if k != "sentence_probs"},
+            "drillbit_style": drillbit_res,
+            "gptzero_style": gptzero_res,
+            "quillbot_style": quillbot_res,
+            "desklib_deberta": desklib_res,
+        },
+        "turnitin_style_coverage_pct": turnitin_res["coverage_pct"] if turnitin_res else None,
+        "turnitin_style_flag": turnitin_res["operational_flag"] if turnitin_res else None,
+        "turnitin_style_status": turnitin_res["status"] if turnitin_res else None,
+        "drillbit_style_ai_pct": drillbit_res["ai_pct"] if drillbit_res else None,
+        "drillbit_style_flag": drillbit_res["flag"] if drillbit_res else None,
+        "gptzero_style_ai_pct": gptzero_res["ai_pct"] if gptzero_res else None,
+        "gptzero_style_class": gptzero_res["classification"] if gptzero_res else None,
+        "gptzero_style_flag": gptzero_res["flag"] if gptzero_res else None,
+        "quillbot_style_ai_pct": quillbot_res["ai_pct"] if quillbot_res else None,
+        "quillbot_style_ai_generated_pct": quillbot_res["ai_generated_pct"] if quillbot_res else None,
+        "quillbot_style_ai_refined_pct": quillbot_res["ai_refined_pct"] if quillbot_res else None,
+        "quillbot_style_human_pct": quillbot_res["human_pct"] if quillbot_res else None,
+        "quillbot_style_flag": quillbot_res["flag"] if quillbot_res else None,
+        "desklib_deberta_ai_pct": desklib_res["mean_ai_pct"] if desklib_res else None,
+        "desklib_deberta_flag": desklib_res["flag"] if desklib_res else None,
     }
 
 
@@ -1407,6 +1498,19 @@ def flatten_internal_ai_columns(doc: DocumentFile) -> Dict[str, Any]:
     lrr = scan.get("detect_lrr_ai_pct")
     st = scan.get("stylometric_ai_pct")
 
+    creps = scan.get("commercial_replications") if isinstance(scan.get("commercial_replications"), dict) else {}
+    t_rep = creps.get("turnitin_style") if isinstance(creps.get("turnitin_style"), dict) else {}
+    d_rep = creps.get("drillbit_style") if isinstance(creps.get("drillbit_style"), dict) else {}
+    g_rep = creps.get("gptzero_style") if isinstance(creps.get("gptzero_style"), dict) else {}
+    q_rep = creps.get("quillbot_style") if isinstance(creps.get("quillbot_style"), dict) else {}
+    dk_rep = creps.get("desklib_deberta") if isinstance(creps.get("desklib_deberta"), dict) else {}
+
+    def _rv(d: Dict[str, Any], key: str, top_key: Optional[str] = None) -> Any:
+        v = d.get(key)
+        if v is None and top_key:
+            v = scan.get(top_key)
+        return v if v is not None else ""
+
     return {
         "internal_ai_score_pct": score,
         "internal_ai_band": band,
@@ -1445,6 +1549,26 @@ def flatten_internal_ai_columns(doc: DocumentFile) -> Dict[str, Any]:
         "explain_top_ai_pushing_features": csv_exp.get("explain_top_ai_pushing_features", ""),
         "explain_top_human_pulling_features": csv_exp.get("explain_top_human_pulling_features", ""),
         "internal_scanner_engine": _v("scanner_engine"),
+        # Commercial-style open-source replications
+        "turnitin_style_coverage_pct": _rv(t_rep, "coverage_pct", "turnitin_style_coverage_pct"),
+        "turnitin_style_flag": _rv(t_rep, "operational_flag", "turnitin_style_flag"),
+        "turnitin_style_status": _rv(t_rep, "status", "turnitin_style_status"),
+        "turnitin_style_flagged_sentences": _rv(t_rep, "flagged_sentences"),
+        "turnitin_style_windows_evaluated": _rv(t_rep, "windows_evaluated"),
+        "drillbit_style_ai_pct": _rv(d_rep, "ai_pct", "drillbit_style_ai_pct"),
+        "drillbit_style_flag": _rv(d_rep, "flag", "drillbit_style_flag"),
+        "gptzero_style_ai_pct": _rv(g_rep, "ai_pct", "gptzero_style_ai_pct"),
+        "gptzero_style_class": _rv(g_rep, "classification", "gptzero_style_class"),
+        "gptzero_style_flag": _rv(g_rep, "flag", "gptzero_style_flag"),
+        "gptzero_style_ppl_burstiness_sd": _rv(g_rep, "ppl_burstiness_sd"),
+        "gptzero_style_flagged_sent_pct": _rv(g_rep, "flagged_sentences_pct"),
+        "quillbot_style_ai_pct": _rv(q_rep, "ai_pct", "quillbot_style_ai_pct"),
+        "quillbot_style_ai_generated_pct": _rv(q_rep, "ai_generated_pct", "quillbot_style_ai_generated_pct"),
+        "quillbot_style_ai_refined_pct": _rv(q_rep, "ai_refined_pct", "quillbot_style_ai_refined_pct"),
+        "quillbot_style_human_pct": _rv(q_rep, "human_pct", "quillbot_style_human_pct"),
+        "quillbot_style_flag": _rv(q_rep, "flag", "quillbot_style_flag"),
+        "desklib_deberta_ai_pct": _rv(dk_rep, "mean_ai_pct", "desklib_deberta_ai_pct"),
+        "desklib_deberta_flag": _rv(dk_rep, "flag", "desklib_deberta_flag"),
     }
 
 
@@ -1533,6 +1657,87 @@ def enrich_scan_with_live_explainability(
             top_up=bidir["top_ai_pushing"],
             top_down=bidir["top_human_pulling"],
         )
+    if not out.get("commercial_replications") and (
+        out.get("roberta_ai_pct") is not None or out.get("fast_detectgpt_ai_pct") is not None
+    ):
+        # Lazily compute DrillBit-Style, GPTZero-Style & QuillBot-Style from cached v2.0 scan outputs
+        # (Turnitin-Style overlapping sliding windows activate automatically on v2.1 scan/re-scan).
+        lm_cached = (
+            {
+                "fast_detectgpt_ai_pct": out.get("fast_detectgpt_ai_pct") or 0.0,
+                "binoculars_ai_pct": out.get("binoculars_ai_pct"),
+                "detect_lrr_ai_pct": out.get("detect_lrr_ai_pct"),
+                "neural_perplexity": out.get("neural_perplexity") or 0.0,
+                "perplexity_burstiness_cv": out.get("perplexity_burstiness_cv") or 0.0,
+                "chunk_perplexities": [
+                    float(ch["neural_perplexity"])
+                    for ch in (out.get("top_flagged_passages") or [])
+                    if ch.get("neural_perplexity") is not None
+                ],
+            }
+            if out.get("fast_detectgpt_ai_pct") is not None
+            else None
+        )
+        rob_cached = (
+            {
+                "mean_ai_pct": float(out["roberta_ai_pct"]),
+                "chunk_probs": [
+                    float(ch["roberta_pct"]) / 100.0
+                    for ch in (out.get("top_flagged_passages") or [])
+                    if ch.get("roberta_pct") is not None
+                ],
+            }
+            if out.get("roberta_ai_pct") is not None
+            else None
+        )
+        rob_acad_cached = (
+            {"mean_ai_pct": float(out["roberta_academic_pct"])}
+            if out.get("roberta_academic_pct") is not None
+            else None
+        )
+        rob_oa_cached = (
+            {"mean_ai_pct": float(out["roberta_openai_pct"])}
+            if out.get("roberta_openai_pct") is not None
+            else None
+        )
+        d_lazy = compute_drillbit_style_replication(
+            rob_v1=rob_cached,
+            rob_acad=rob_acad_cached,
+            rob_openai=rob_oa_cached,
+            lm_res=lm_cached,
+            flat_feats=flat,
+            stylo_pct=float(out.get("stylometric_ai_pct") or 0.0),
+        )
+        g_lazy = compute_gptzero_style_replication(
+            rob_v1=rob_cached,
+            rob_acad=rob_acad_cached,
+            lm_res=lm_cached,
+            flat_feats=flat,
+        )
+        q_lazy = compute_quillbot_style_replication(
+            rob_v1=rob_cached,
+            rob_acad=rob_acad_cached,
+            lm_res=lm_cached,
+            chunk_details=out.get("top_flagged_passages") or [],
+        )
+        out["commercial_replications"] = {
+            "turnitin_style": None,
+            "drillbit_style": d_lazy,
+            "gptzero_style": g_lazy,
+            "quillbot_style": q_lazy,
+            "desklib_deberta": None,
+        }
+        out["drillbit_style_ai_pct"] = d_lazy["ai_pct"]
+        out["drillbit_style_flag"] = d_lazy["flag"]
+        out["gptzero_style_ai_pct"] = g_lazy["ai_pct"]
+        out["gptzero_style_class"] = g_lazy["classification"]
+        out["gptzero_style_flag"] = g_lazy["flag"]
+        out["quillbot_style_ai_pct"] = q_lazy["ai_pct"]
+        out["quillbot_style_ai_generated_pct"] = q_lazy["ai_generated_pct"]
+        out["quillbot_style_ai_refined_pct"] = q_lazy["ai_refined_pct"]
+        out["quillbot_style_human_pct"] = q_lazy["human_pct"]
+        out["quillbot_style_flag"] = q_lazy["flag"]
+
     return out
 
 
@@ -1542,16 +1747,40 @@ def scan_document_internal_ai(
     *,
     force_rescan: bool = False,
     use_neural: bool = True,
+    include_desklib: bool = False,
     corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
-    """Run the 6-Model Internal Open-Source Neural AI Scanner + Bidirectional Feature Explainability
-    on a single DocumentFile and persist results to Postgres."""
-    if (
+    """Run the 6-Model Internal Open-Source Neural AI Scanner + 4 Commercial-Style Architectural
+    Replications + Optional On-Demand Desklib DeBERTa-v3-Large on a DocumentFile."""
+    cached_ok = (
         not force_rescan
         and doc.internal_ai_score_pct is not None
         and isinstance(doc.internal_ai_scan_json, dict)
         and doc.internal_ai_scan_json.get("scanner_version") == AI_SCANNER_VERSION
-    ):
+    )
+    if cached_ok:
+        # Fast path: if only on-demand Desklib was requested on an already v2.1-scanned doc, run Desklib only!
+        if include_desklib and not doc.internal_ai_scan_json.get("desklib_deberta_ai_pct"):
+            text_dk = ""
+            if doc.view_a_path and Path(doc.view_a_path).is_file():
+                text_dk = Path(doc.view_a_path).read_text(encoding="utf-8", errors="replace").strip()
+            if len(text_dk) >= 80:
+                with _MODEL_LOCK:
+                    _MODEL_LRU.clear()
+                    gc.collect()
+                passages_dk = _split_stratified_passages(text_dk, target_words=260, max_chunks=4)
+                cache_dir = str((get_settings().data_dir / "hf_models_cache").resolve())
+                dk_res = score_desklib_deberta_on_demand(passages_dk, cache_dir, max_passages=4)
+                if dk_res:
+                    updated = dict(doc.internal_ai_scan_json)
+                    creps = dict(updated.get("commercial_replications") or {})
+                    creps["desklib_deberta"] = dk_res
+                    updated["commercial_replications"] = creps
+                    updated["desklib_deberta_ai_pct"] = dk_res["mean_ai_pct"]
+                    updated["desklib_deberta_flag"] = dk_res["flag"]
+                    doc.internal_ai_scan_json = updated
+                    enriched = enrich_scan_with_live_explainability(db, doc, updated, corpus_baselines=corpus_baselines)
+                    return True, "desklib_added", enriched
         enriched = enrich_scan_with_live_explainability(
             db,
             doc,
@@ -1583,6 +1812,7 @@ def scan_document_internal_ai(
         corpus_baselines=baselines,
         local_shap_map=local_shap,
         use_neural=use_neural,
+        include_desklib=include_desklib,
     )
     result["has_out_of_fold_shap"] = bool(local_shap)
     result["shap_model_name"] = (doc.local_shap_json or {}).get("model_name") if isinstance(doc.local_shap_json, dict) else None

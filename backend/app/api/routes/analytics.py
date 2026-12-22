@@ -18,6 +18,8 @@ from backend.app.models.models import ThesisAnalyticsRun, User
 from backend.app.services.thesis_analytics_service import (
     DETECTOR_CATALOG,
     THESIS_FEATURE_FAMILIES,
+    _collect_analytics_rows,
+    compute_pilot_concordance,
     run_chapter_4_5_thesis_analytics,
 )
 
@@ -99,6 +101,30 @@ def get_analytics_catalog(_user: User = Depends(get_current_user)) -> Dict[str, 
             {"family": k, "feature_count": len(v), "features": v}
             for k, v in THESIS_FEATURE_FAMILIES.items()
         ],
+    }
+
+
+@router.get("/concordance")
+def get_pilot_concordance(
+    repository_id: Optional[int] = None,
+    campaign_id: Optional[int] = None,
+    included_only: bool = False,
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Compute live Pilot Commercial Concordance & Calibration metrics (Spearman rho,
+    Pearson r, MAE, RMSE, Binary Agreement %, Cohen's kappa) comparing Open-Source
+    Commercial-Style Replications against any real commercial scores imported/entered."""
+    rows = _collect_analytics_rows(
+        db,
+        repository_id=repository_id,
+        campaign_id=campaign_id,
+        included_only=included_only,
+        include_ai_reference=False,
+    )
+    return {
+        "total_human_docs": len(rows),
+        "concordance": compute_pilot_concordance(rows),
     }
 
 

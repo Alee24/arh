@@ -282,6 +282,7 @@ def test_chapter_4_5_thesis_analytics_full_pipeline_and_publication_zip(tmp_path
             for expected in (
                 "reports/Chapter_4_5_Empirical_Report.md",
                 "tables/Table_4_2_Detector_FPR_Wilson_CI.csv",
+                "tables/Table_4_2c_Pilot_Concordance_Calibration.csv",
                 "tables/Table_4_3_McNemar_Pairwise_Holm.csv",
                 "tables/Table_4_5_Univariate_MannWhitney_CliffsDelta_FDR.csv",
                 "tables/Table_4_8_ML_GroupedCV_Model_Comparison.csv",
@@ -296,3 +297,164 @@ def test_chapter_4_5_thesis_analytics_full_pipeline_and_publication_zip(tmp_path
             # Verify 300-DPI PNG charts rendered
             pngs = [n for n in names if n.startswith("figures/") and n.endswith(".png")]
             assert len(pngs) >= 5
+
+        # Verify live Pilot Concordance endpoint
+        r_conc = client.get(f"/api/analytics/concordance?repository_id={repo_id}", headers=headers)
+        assert r_conc.status_code == 200
+        conc_data = r_conc.json()
+        assert conc_data["total_human_docs"] == 24
+        assert len(conc_data["concordance"]) == 4
+
+
+def test_commercial_architectural_replications_and_csv_sync():
+    from backend.app.services.ai_scanner_service import (
+        INTERNAL_AI_CSV_COLUMNS as SCANNER_COLS,
+        flatten_internal_ai_columns,
+    )
+    from backend.app.services.commercial_architectures import (
+        COMMERCIAL_REPLICATION_CSV_COLUMNS,
+        compute_drillbit_style_replication,
+        compute_gptzero_style_replication,
+        compute_quillbot_style_replication,
+        compute_turnitin_style_replication,
+    )
+    from backend.app.services.document_feature_service import (
+        INTERNAL_AI_CSV_COLUMNS as FEAT_COLS,
+    )
+
+    assert SCANNER_COLS == FEAT_COLS
+    for col in COMMERCIAL_REPLICATION_CSV_COLUMNS:
+        assert col in SCANNER_COLS
+
+    # 1. Turnitin-Style: <300 words => INCONCLUSIVE_UNDER_300W
+    short_text = "This short Kenyan thesis excerpt has fewer than three hundred words. " * 6
+    t_short = compute_turnitin_style_replication(short_text, score_windows_fn=None, fallback_ai_pct=75.0)
+    assert t_short["status"] == "INCONCLUSIVE_UNDER_300W"
+    assert t_short["flag"] == 0
+
+    # 2. Turnitin-Style: >=300 words, 12% flagged => SUPPRESSED_UNDER_20_ASTERISK (Turnitin's * rule)
+    long_sents = [f"Sentence number {i} discusses Kenyan county public finance management and academic methodology in detail." for i in range(40)]
+    long_text = " ".join(long_sents)
+    t_sup = compute_turnitin_style_replication(
+        long_text,
+        score_windows_fn=lambda wins: [0.85 if i == 0 else 0.10 for i in range(len(wins))],
+    )
+    assert t_sup["windows_evaluated"] >= 2
+    assert t_sup["status"] in {"SUPPRESSED_UNDER_20_ASTERISK", "HUMAN_CLEAR"}
+    assert t_sup["flag"] == 0
+
+    # 3. Turnitin-Style: >=300 words, all windows >=0.90 => FLAGGED with highlighted sentences
+    t_flag = compute_turnitin_style_replication(
+        long_text,
+        score_windows_fn=lambda wins: [0.92 for _ in wins],
+    )
+    assert t_flag["status"] == "FLAGGED"
+    assert t_flag["flag"] == 1
+    assert t_flag["coverage_pct"] >= 80.0
+    assert len(t_flag["top_highlighted_sentences"]) >= 1
+
+    # 4. DrillBit-Style 4-Pillar Ensemble
+    flat_feats = {
+        "ling_burstiness_index": -0.25,
+        "stylo_avg_sentence_length": 22.0,
+        "ling_punctuation_entropy": 1.35,
+        "ai_ngram_repetition_rate": 0.14,
+        "ling_adjacent_sent_lexical_overlap": 0.24,
+        "stylo_heylighen_formality_f": 72.0,
+        "ling_passive_voice_ratio": 0.28,
+        "stylo_mtld": 78.0,
+        "stylo_mattr": 0.72,
+    }
+    rob_v1 = {"mean_ai_pct": 68.0, "chunk_probs": [0.72, 0.65, 0.81, 0.44]}
+    rob_acad = {"mean_ai_pct": 18.0}
+    lm_res = {
+        "fast_detectgpt_ai_pct": 42.0,
+        "binoculars_ai_pct": 35.0,
+        "detect_lrr_ai_pct": 48.0,
+        "neural_perplexity": 52.0,
+        "perplexity_burstiness_cv": 0.18,
+        "chunk_perplexities": [48.0, 51.0, 54.0, 55.0],
+    }
+    d_rep = compute_drillbit_style_replication(
+        rob_v1=rob_v1, rob_acad=rob_acad, rob_openai={"mean_ai_pct": 55.0}, lm_res=lm_res, flat_feats=flat_feats, stylo_pct=46.0
+    )
+    assert 0.0 <= d_rep["ai_pct"] <= 100.0
+    assert d_rep["flag"] == (1 if d_rep["ai_pct"] >= 20.0 else 0)
+    assert set(d_rep["pillars"].keys()) == {
+        "transformer_pct",
+        "perplexity_burstiness_pct",
+        "stylometric_uniformity_pct",
+        "ngram_cohesion_pct",
+    }
+
+    # 5. GPTZero-Style 3-Class Replication
+    g_rep = compute_gptzero_style_replication(rob_v1=rob_v1, rob_acad=rob_acad, lm_res=lm_res, flat_feats=flat_feats)
+    assert g_rep["classification"] in {"Human", "Mixed", "AI"}
+    assert g_rep["ppl_burstiness_sd"] is not None
+
+    # 6. QuillBot-Style 3-Way Paragraph Split sums to 100%
+    q_rep = compute_quillbot_style_replication(
+        rob_v1=rob_v1,
+        rob_acad=rob_acad,
+        lm_res=lm_res,
+        chunk_details=[
+            {"roberta_pct": 85.0, "fast_detectgpt_pct": 70.0, "binoculars_pct": 65.0},
+            {"roberta_pct": 72.0, "fast_detectgpt_pct": 18.0, "binoculars_pct": 15.0},
+            {"roberta_pct": 12.0, "fast_detectgpt_pct": 10.0, "binoculars_pct": 14.0},
+        ],
+    )
+    assert abs((q_rep["ai_generated_pct"] + q_rep["ai_refined_pct"] + q_rep["human_pct"]) - 100.0) <= 0.25
+
+    # 7. Flatten CSV columns cleanly
+    flat_csv = flatten_internal_ai_columns(
+        {
+            "internal_ai_score_pct": 52.0,
+            "commercial_replications": {
+                "turnitin_style": t_flag,
+                "drillbit_style": d_rep,
+                "gptzero_style": g_rep,
+                "quillbot_style": q_rep,
+            },
+        }
+    )
+    assert flat_csv["turnitin_style_flag"] == 1
+    assert flat_csv["drillbit_style_ai_pct"] == d_rep["ai_pct"]
+    assert flat_csv["gptzero_style_class"] == g_rep["classification"]
+    assert flat_csv["quillbot_style_ai_pct"] == q_rep["ai_pct"]
+
+
+def test_pilot_concordance_calibration_metrics():
+    from backend.app.services.thesis_analytics_service import compute_pilot_concordance
+
+    rows = []
+    for i in range(12):
+        true_ti = 5.0 + i * 7.5  # 5.0 .. 87.5
+        rep_ti = max(0.0, min(100.0, true_ti + (2.0 if i % 2 == 0 else -1.5)))
+        rows.append(
+            {
+                "is_ai_reference": False,
+                "detectors": {
+                    "turnitin_style": rep_ti,
+                    "turnitin": true_ti,
+                    "drillbit_style": rep_ti * 0.9,
+                    "drillbit": true_ti * 0.9,
+                    "gptzero_style": None,
+                    "gptzero": None,
+                    "quillbot_style": None,
+                    "quillbot": None,
+                },
+            }
+        )
+    res = compute_pilot_concordance(rows)
+    ti_pair = next(x for x in res if x["replication_key"] == "turnitin_style")
+    assert ti_pair["n_paired"] == 12
+    assert ti_pair["spearman_rho"] > 0.95
+    assert ti_pair["pearson_r"] > 0.98
+    assert ti_pair["mae_pp"] <= 2.5
+    assert ti_pair["binary_agreement_pct"] >= 90.0
+    assert ti_pair["cohens_kappa"] >= 0.70
+    assert ti_pair["status"] == "calibrated"
+
+    gz_pair = next(x for x in res if x["replication_key"] == "gptzero_style")
+    assert gz_pair["n_paired"] == 0
+    assert gz_pair["status"] == "awaiting_pilot_scores"

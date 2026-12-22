@@ -106,6 +106,7 @@ export const FeatureExtractorPage: React.FC = () => {
   const [aiModalData, setAiModalData] = useState<any | null>(null);
   const [aiFeatureFilter, setAiFeatureFilter] = useState<'all' | 'up' | 'down'>('all');
   const [scanningDocId, setScanningDocId] = useState<number | null>(null);
+  const [scanningDesklib, setScanningDesklib] = useState(false);
 
   // Upload Document Modal
   const [showUploadModal, setShowUploadModal] = useState(false);
@@ -295,23 +296,31 @@ export const FeatureExtractorPage: React.FC = () => {
     }
   };
 
-  const handleScanSingleDocAi = async (docFileId: number, forceRescan = false) => {
+  const handleScanSingleDocAi = async (
+    docFileId: number,
+    forceRescan = false,
+    includeDesklib = false
+  ) => {
     setError(null);
     setScanningDocId(docFileId);
+    if (includeDesklib) setScanningDesklib(true);
     try {
       const res = await apiRequest<any>(
-        `/api/features/documents/${docFileId}/ai-scan?force_rescan=${forceRescan ? 'true' : 'false'}&use_neural=true`,
+        `/api/features/documents/${docFileId}/ai-scan?force_rescan=${forceRescan ? 'true' : 'false'}&use_neural=true&include_desklib=${includeDesklib ? 'true' : 'false'}`,
         { method: 'POST' }
       );
       setAiModalData(res);
       setStatusBanner(
-        `Internal AI Scan for "${res.file_name}": ${res.internal_ai_score_pct}% (${res.internal_ai_band}).`
+        includeDesklib
+          ? `Desklib DeBERTa-v3-Large (RAID #1) completed for "${res.file_name}": ${res.scan?.desklib_deberta_ai_pct ?? 'N/A'}% AI (Ensemble: ${res.internal_ai_score_pct}%).`
+          : `Internal AI Scan for "${res.file_name}": ${res.internal_ai_score_pct}% (${res.internal_ai_band}).`
       );
       await loadData();
     } catch (err: any) {
       setError(err.message);
     } finally {
       setScanningDocId(null);
+      if (includeDesklib) setScanningDesklib(false);
     }
   };
 
@@ -983,6 +992,23 @@ export const FeatureExtractorPage: React.FC = () => {
                                   ? `RoB:${aiSum.roberta_ai_pct}% · FD:${aiSum.fast_detectgpt_ai_pct ?? '—'}%`
                                   : 'Statistical'}
                               </div>
+                              {(aiSum.turnitin_style_coverage_pct !== null && aiSum.turnitin_style_coverage_pct !== undefined) ||
+                              (aiSum.drillbit_style_ai_pct !== null && aiSum.drillbit_style_ai_pct !== undefined) ? (
+                                <div className="font-mono text-[10px] text-indigo-600 dark:text-indigo-300">
+                                  {aiSum.turnitin_style_coverage_pct !== null && aiSum.turnitin_style_coverage_pct !== undefined
+                                    ? `TI-S:${aiSum.turnitin_style_status === 'SUPPRESSED_UNDER_20_ASTERISK' ? '*<20%' : `${aiSum.turnitin_style_coverage_pct}%`}`
+                                    : ''}
+                                  {aiSum.turnitin_style_coverage_pct !== null &&
+                                  aiSum.turnitin_style_coverage_pct !== undefined &&
+                                  aiSum.drillbit_style_ai_pct !== null &&
+                                  aiSum.drillbit_style_ai_pct !== undefined
+                                    ? ' · '
+                                    : ''}
+                                  {aiSum.drillbit_style_ai_pct !== null && aiSum.drillbit_style_ai_pct !== undefined
+                                    ? `DB-S:${aiSum.drillbit_style_ai_pct}%`
+                                    : ''}
+                                </div>
+                              ) : null}
                             </div>
                           ) : (
                             <span className="text-[11px] text-slate-400">Not scanned</span>
@@ -1266,13 +1292,27 @@ export const FeatureExtractorPage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={scanningDocId === aiModalData.document_file_id}
-                  onClick={() => handleScanSingleDocAi(aiModalData.document_file_id, true)}
-                  className="btn-secondary px-2.5 py-1 text-xs"
-                  title="Re-scan with all 6 open-source neural detectors"
+                  disabled={scanningDocId === aiModalData.document_file_id || scanningDesklib}
+                  onClick={() => handleScanSingleDocAi(aiModalData.document_file_id, false, true)}
+                  className="rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200 inline-flex items-center gap-1.5"
+                  title="On-demand benchmark using desklib/ai-text-detector-v1.01 (DeBERTa-v3-Large, #1 on RAID benchmark)"
                 >
-                  <RefreshCw className={`h-3.5 w-3.5 ${scanningDocId === aiModalData.document_file_id ? 'animate-spin' : ''}`} />
-                  Re-Scan (6 Models)
+                  {scanningDesklib ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cpu className="h-3.5 w-3.5" />}
+                  {scanningDesklib
+                    ? 'Running DeBERTa-v3-Large...'
+                    : aiModalData.scan?.desklib_deberta_ai_pct !== null && aiModalData.scan?.desklib_deberta_ai_pct !== undefined
+                      ? `Desklib: ${Number(aiModalData.scan.desklib_deberta_ai_pct).toFixed(1)}%`
+                      : 'Run Desklib DeBERTa-v3-Large'}
+                </button>
+                <button
+                  type="button"
+                  disabled={scanningDocId === aiModalData.document_file_id}
+                  onClick={() => handleScanSingleDocAi(aiModalData.document_file_id, true, false)}
+                  className="btn-secondary px-2.5 py-1 text-xs"
+                  title="Re-scan with all 6 open-source neural detectors + Turnitin/DrillBit/GPTZero/QuillBot replications"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${scanningDocId === aiModalData.document_file_id && !scanningDesklib ? 'animate-spin' : ''}`} />
+                  Re-Scan (6 Models + 4 Replications)
                 </button>
                 <button type="button" onClick={() => setAiModalData(null)} className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">
                   <X className="h-5 w-5" />
@@ -1325,6 +1365,264 @@ export const FeatureExtractorPage: React.FC = () => {
                   ))}
                 </div>
               </div>
+
+              {/* Commercial-Style Open-Source Architectural Replications (Turnitin, DrillBit, GPTZero, QuillBot + Desklib SOTA) */}
+              {(() => {
+                const creps = aiModalData.scan?.commercial_replications || {};
+                const tRep = creps.turnitin_style;
+                const dRep = creps.drillbit_style;
+                const gRep = creps.gptzero_style;
+                const qRep = creps.quillbot_style;
+                const dkRep = creps.desklib_deberta;
+                return (
+                  <div className="space-y-3 rounded-xl border border-indigo-200/80 bg-indigo-50/30 p-4 dark:border-indigo-900/60 dark:bg-indigo-950/20">
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <h4 className="font-semibold uppercase tracking-wider text-indigo-800 dark:text-indigo-200">
+                          Commercial-Style Open-Source Architectural Replications (Transparent Free Equivalents)
+                        </h4>
+                        <p className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-400">
+                          Locally replicates the documented architectures of Turnitin, DrillBit, GPTZero, and QuillBot. Exported in dedicated <code className="font-mono">*_style_*</code> columns strictly separate from real commercial scores.
+                        </p>
+                      </div>
+                      <span className="rounded bg-indigo-100 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-800 dark:bg-indigo-900/60 dark:text-indigo-200">
+                        Academic Integrity Compliant
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      {/* 1. Turnitin-Style (AIW-2 Sliding-Window) */}
+                      <div className="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900/70 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              Turnitin-Style (AIW-2 Sliding-Window)
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              Overlapping 250w windows · Sentence aggregation · &lt;20% asterisk rule
+                            </div>
+                          </div>
+                          {tRep ? (
+                            <span className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs font-bold ${
+                              tRep.status === 'FLAGGED'
+                                ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200'
+                                : tRep.status === 'SUPPRESSED_UNDER_20_ASTERISK'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
+                            }`}>
+                              {tRep.status === 'INCONCLUSIVE_UNDER_300W'
+                                ? '<300w N/A'
+                                : tRep.status === 'SUPPRESSED_UNDER_20_ASTERISK'
+                                  ? `* (${tRep.coverage_pct}%)`
+                                  : `${tRep.coverage_pct}%`}
+                            </span>
+                          ) : (
+                            <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-slate-800">
+                              Re-Scan Needed
+                            </span>
+                          )}
+                        </div>
+                        {tRep ? (
+                          <>
+                            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-500">
+                              <span>Status: <strong className="text-slate-800 dark:text-slate-200">{tRep.display_label}</strong></span>
+                              <span>·</span>
+                              <span>{tRep.windows_evaluated} windows</span>
+                              <span>·</span>
+                              <span>{tRep.flagged_sentences}/{tRep.total_sentences} sents flagged</span>
+                            </div>
+                            <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">{tRep.explanation}</p>
+                            {(tRep.top_highlighted_sentences || []).length > 0 && (
+                              <div className="max-h-28 space-y-1 overflow-y-auto rounded bg-slate-50 p-2 dark:bg-slate-950/70">
+                                <div className="text-[10px] font-semibold uppercase text-slate-500">
+                                  Top Highlighted Sentences (p &ge; 0.70)
+                                </div>
+                                {tRep.top_highlighted_sentences.slice(0, 4).map((hs: any, i: number) => (
+                                  <div key={i} className="flex items-start justify-between gap-2 text-[10px] text-slate-700 dark:text-slate-300">
+                                    <span className="line-clamp-2">{hs.text}</span>
+                                    <span className="shrink-0 font-mono font-bold text-rose-600 dark:text-rose-400">
+                                      {hs.ai_prob_pct}%
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">
+                            This document was cached under scanner v2.0. Click <strong>Re-Scan (6 Models + 4 Replications)</strong> above to compute Turnitin-Style overlapping 250-word sliding windows and sentence highlights.
+                          </p>
+                        )}
+                      </div>
+
+                      {/* 2. DrillBit-Style (4-Pillar Ensemble) */}
+                      <div className="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900/70 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              DrillBit-Style (4-Pillar Hybrid Ensemble)
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              45% Transformer · 25% PPL/Burstiness · 18% Stylometry · 12% N-gram
+                            </div>
+                          </div>
+                          {dRep ? (
+                            <span className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs font-bold ${
+                              dRep.flag ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200' : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
+                            }`}>
+                              {Number(dRep.ai_pct).toFixed(1)}%
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">—</span>
+                          )}
+                        </div>
+                        {dRep && (
+                          <>
+                            <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+                              {[
+                                ['Transformer (45%)', dRep.pillars?.transformer_pct],
+                                ['PPL & Burstiness (25%)', dRep.pillars?.perplexity_burstiness_pct],
+                                ['Stylometry (18%)', dRep.pillars?.stylometric_uniformity_pct],
+                                ['N-gram/Cohesion (12%)', dRep.pillars?.ngram_cohesion_pct],
+                              ].map(([lbl, val]: any) => (
+                                <div key={lbl} className="rounded bg-slate-50 px-2 py-1 dark:bg-slate-950/70">
+                                  <div className="flex justify-between">
+                                    <span className="text-slate-500">{lbl}</span>
+                                    <span className="font-bold text-slate-800 dark:text-slate-200">{Number(val ?? 0).toFixed(1)}%</span>
+                                  </div>
+                                  <div className="mt-1 h-1 w-full rounded-full bg-slate-200 dark:bg-slate-800">
+                                    <div className="h-full rounded-full bg-indigo-500" style={{ width: `${Math.min(100, Math.max(4, Number(val ?? 0)))}%` }} />
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                            <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">{dRep.explanation}</p>
+                          </>
+                        )}
+                      </div>
+
+                      {/* 3. GPTZero-Style (Perplexity-Burstiness 3-Class) */}
+                      <div className="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900/70 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              GPTZero-Style (Perplexity-Burstiness 3-Class)
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              DistilGPT2 Perplexity + Burstiness SD + Deep Classifier Verdict
+                            </div>
+                          </div>
+                          {gRep ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase ${
+                                gRep.classification === 'AI'
+                                  ? 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-200'
+                                  : gRep.classification === 'Mixed'
+                                    ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
+                                    : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200'
+                              }`}>
+                                {gRep.classification}
+                              </span>
+                              <span className={`rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(gRep.ai_pct)}`}>
+                                {Number(gRep.ai_pct).toFixed(1)}%
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">—</span>
+                          )}
+                        </div>
+                        {gRep && (
+                          <>
+                            <div className="grid grid-cols-3 gap-1.5 font-mono text-[10px]">
+                              <div className="rounded bg-slate-50 px-2 py-1 dark:bg-slate-950/70">
+                                <div className="text-slate-400">Mean PPL</div>
+                                <div className="font-bold text-slate-800 dark:text-slate-200">{gRep.mean_perplexity ?? '—'}</div>
+                              </div>
+                              <div className="rounded bg-slate-50 px-2 py-1 dark:bg-slate-950/70">
+                                <div className="text-slate-400">Burstiness SD</div>
+                                <div className="font-bold text-slate-800 dark:text-slate-200">{gRep.ppl_burstiness_sd ?? '—'}</div>
+                              </div>
+                              <div className="rounded bg-slate-50 px-2 py-1 dark:bg-slate-950/70">
+                                <div className="text-slate-400">Flagged Sents</div>
+                                <div className="font-bold text-slate-800 dark:text-slate-200">{gRep.flagged_sentences_pct ?? 0}%</div>
+                              </div>
+                            </div>
+                            <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">{gRep.explanation}</p>
+                          </>
+                        )}
+                      </div>
+
+                      {/* 4. QuillBot-Style (Granular 3-Way Paragraph Split) */}
+                      <div className="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900/70 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              QuillBot-Style (3-Way Paragraph Split)
+                            </div>
+                            <div className="text-[10px] text-slate-400">
+                              AI-Generated vs. AI-Refined/Paraphrased vs. Human-Written
+                            </div>
+                          </div>
+                          {qRep ? (
+                            <span className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(qRep.ai_pct)}`}>
+                              {Number(qRep.ai_pct).toFixed(1)}% AI
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-slate-400">—</span>
+                          )}
+                        </div>
+                        {qRep && (
+                          <>
+                            <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800 flex">
+                              <div className="bg-rose-500 h-full" style={{ width: `${qRep.ai_generated_pct}%` }} title={`AI-Generated: ${qRep.ai_generated_pct}%`} />
+                              <div className="bg-amber-400 h-full" style={{ width: `${qRep.ai_refined_pct}%` }} title={`AI-Refined: ${qRep.ai_refined_pct}%`} />
+                              <div className="bg-emerald-500 h-full" style={{ width: `${qRep.human_pct}%` }} title={`Human-Written: ${qRep.human_pct}%`} />
+                            </div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
+                              <span className="text-rose-700 dark:text-rose-300">AI-Gen: <strong>{qRep.ai_generated_pct}%</strong></span>
+                              <span className="text-amber-700 dark:text-amber-300">AI-Refined: <strong>{qRep.ai_refined_pct}%</strong></span>
+                              <span className="text-emerald-700 dark:text-emerald-300">Human: <strong>{qRep.human_pct}%</strong></span>
+                            </div>
+                            <p className="text-[11px] leading-snug text-slate-600 dark:text-slate-300">{qRep.explanation}</p>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 5. On-Demand SOTA Benchmark: Desklib DeBERTa-v3-Large (#1 on RAID) */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-indigo-200 bg-white px-3.5 py-2.5 dark:border-indigo-900 dark:bg-slate-900/70">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            SOTA Open-Source Benchmark: Desklib DeBERTa-v3-Large (RAID #1)
+                          </span>
+                          {dkRep && (
+                            <span className={`rounded px-2 py-0.5 font-mono text-xs font-bold ${aiScoreBadgeClasses(dkRep.mean_ai_pct)}`}>
+                              {Number(dkRep.mean_ai_pct).toFixed(1)}% AI
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {dkRep
+                            ? `Evaluated ${dkRep.passages_evaluated} passages (Max chunk: ${dkRep.max_chunk_pct}%, Flagged chunks: ${dkRep.flagged_chunks_pct}%) using desklib/ai-text-detector-v1.01.`
+                            : 'On-demand 435M-parameter DeBERTa-v3-Large verifier (#1 open-source model on the RAID benchmark; runs ~10-20s on CPU and immediately frees RAM).'}
+                        </div>
+                      </div>
+                      {!dkRep && (
+                        <button
+                          type="button"
+                          disabled={scanningDocId === aiModalData.document_file_id || scanningDesklib}
+                          onClick={() => handleScanSingleDocAi(aiModalData.document_file_id, false, true)}
+                          className="btn-primary px-3 py-1.5 text-xs shrink-0"
+                        >
+                          {scanningDesklib ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cpu className="h-3.5 w-3.5" />}
+                          {scanningDesklib ? 'Scoring...' : 'Run Desklib Benchmark'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Complete Bidirectional Feature Attribution Table (Explains BOTH + AI-Pushing AND - Human-Pulling Features) */}
               <div className="space-y-2.5">

@@ -25,6 +25,7 @@ from backend.app.models.models import (
     HarvestCampaign,
     Repository,
 )
+from backend.app.services.commercial_architectures import COMMERCIAL_REPLICATION_CSV_COLUMNS
 from backend.app.services.stylometrics_service import (
     FEATURE_DIMENSIONS,
     FEATURE_SCHEMA_VERSION,
@@ -80,7 +81,7 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "explain_top_ai_pushing_features",
     "explain_top_human_pulling_features",
     "internal_scanner_engine",
-]
+] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS)
 
 logger = logging.getLogger(__name__)
 

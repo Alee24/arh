@@ -30,7 +30,10 @@ from backend.app.services.stylometrics_service import flatten_stylometric_and_ai
 
 logger = logging.getLogger(__name__)
 
-# All 13 detectors tracked across Objective 1 (8 Open-Source Local + 5 External Commercial)
+# All 18 detectors tracked across Objective 1:
+#   - 9 Open-Source Local Neural/Statistical Detectors (including On-Demand Desklib DeBERTa-v3-Large)
+#   - 4 Commercial-Style Open-Source Architectural Replications (Transparent Equivalents)
+#   - 5 Real Commercial External Detectors (populated via CSV import / manual entry)
 DETECTOR_CATALOG: List[Dict[str, Any]] = [
     {"key": "internal_ensemble", "label": "Internal 6-Model Ensemble", "category": "open_source", "default_threshold": 50.0},
     {"key": "roberta_ai_v1", "label": "RoBERTa-AI-v1 (Modern LLM)", "category": "open_source", "default_threshold": 50.0},
@@ -40,6 +43,11 @@ DETECTOR_CATALOG: List[Dict[str, Any]] = [
     {"key": "binoculars", "label": "Binoculars-Lite (GPT-2/DistilGPT2)", "category": "open_source", "default_threshold": 50.0},
     {"key": "detect_lrr", "label": "DetectLRR + GLTR (GPT-2)", "category": "open_source", "default_threshold": 50.0},
     {"key": "stylometric_baseline", "label": "Stylometric Baseline", "category": "open_source", "default_threshold": 50.0},
+    {"key": "desklib_deberta", "label": "Desklib DeBERTa-v3-Large (RAID #1 SOTA)", "category": "open_source", "default_threshold": 50.0},
+    {"key": "turnitin_style", "label": "Turnitin-Style Sliding-Window (OS Replication)", "category": "open_source_replication", "default_threshold": 20.0},
+    {"key": "drillbit_style", "label": "DrillBit-Style 4-Pillar Ensemble (OS Replication)", "category": "open_source_replication", "default_threshold": 20.0},
+    {"key": "gptzero_style", "label": "GPTZero-Style Perplexity-Burstiness (OS Replication)", "category": "open_source_replication", "default_threshold": 50.0},
+    {"key": "quillbot_style", "label": "QuillBot-Style 3-Way Paragraph (OS Replication)", "category": "open_source_replication", "default_threshold": 50.0},
     {"key": "drillbit", "label": "Drillbit (Commercial)", "category": "commercial", "default_threshold": 20.0},
     {"key": "turnitin", "label": "Turnitin AI (Commercial)", "category": "commercial", "default_threshold": 20.0},
     {"key": "gptzero", "label": "GPTZero (Commercial)", "category": "commercial", "default_threshold": 20.0},
@@ -262,6 +270,32 @@ def _extract_detector_score(doc: DocumentFile, det_key: str) -> Optional[float]:
             return v
         flat = flatten_stylometric_and_ai_columns(doc.stylometric_features) if isinstance(doc.stylometric_features, dict) else {}
         return _safe_float(flat.get("ai_predictability_pct"))
+    creps = scan.get("commercial_replications") if isinstance(scan.get("commercial_replications"), dict) else {}
+    if det_key == "desklib_deberta":
+        v = _safe_float(scan.get("desklib_deberta_ai_pct"))
+        if v is not None:
+            return v
+        return _safe_float((creps.get("desklib_deberta") or {}).get("mean_ai_pct"))
+    if det_key == "turnitin_style":
+        v = _safe_float(scan.get("turnitin_style_coverage_pct"))
+        if v is not None:
+            return v
+        return _safe_float((creps.get("turnitin_style") or {}).get("coverage_pct"))
+    if det_key == "drillbit_style":
+        v = _safe_float(scan.get("drillbit_style_ai_pct"))
+        if v is not None:
+            return v
+        return _safe_float((creps.get("drillbit_style") or {}).get("ai_pct"))
+    if det_key == "gptzero_style":
+        v = _safe_float(scan.get("gptzero_style_ai_pct"))
+        if v is not None:
+            return v
+        return _safe_float((creps.get("gptzero_style") or {}).get("ai_pct"))
+    if det_key == "quillbot_style":
+        v = _safe_float(scan.get("quillbot_style_ai_pct"))
+        if v is not None:
+            return v
+        return _safe_float((creps.get("quillbot_style") or {}).get("ai_pct"))
     # Commercial external detectors
     return _safe_float(ext.get(f"{det_key}_ai_pct"))
 
@@ -356,8 +390,16 @@ def compute_objective1(
 
     for spec in DETECTOR_CATALOG:
         key = spec["key"]
-        # Use target fp_threshold_pct for open-source detectors (or detector-specific default when commercial)
-        thr = fp_threshold_pct if spec["category"] == "open_source" else min(fp_threshold_pct, 20.0) if fp_threshold_pct >= 50.0 else fp_threshold_pct
+        # Use target fp_threshold_pct for target detector & open-source models;
+        # preserve canonical 20% operational cutoffs for Turnitin-Style, DrillBit-Style, and real commercial tools.
+        if key == target_detector:
+            thr = fp_threshold_pct
+        elif spec["category"] == "open_source_replication":
+            thr = float(spec["default_threshold"])
+        elif spec["category"] == "commercial":
+            thr = min(fp_threshold_pct, 20.0) if fp_threshold_pct >= 50.0 else fp_threshold_pct
+        else:
+            thr = fp_threshold_pct
         vals = [r["detectors"][key] for r in human_rows if r["detectors"].get(key) is not None]
         n = len(vals)
         if n == 0:
@@ -578,6 +620,8 @@ def compute_objective1(
         h01_decision = "INSUFFICIENT PAIRED DATA"
         h01_summary = "Run the 6-Model Internal AI Scanner on at least 5 documents to enable paired Cochran's Q and McNemar testing."
 
+    pilot_concordance = compute_pilot_concordance(human_rows)
+
     return {
         "target_detector": target_detector,
         "fp_threshold_pct": fp_threshold_pct,
@@ -587,12 +631,119 @@ def compute_objective1(
         "cochran_q": cochran_result,
         "mcnemar_pairwise": pairwise_raw,
         "subgroup_fpr": subgroups,
+        "pilot_concordance": pilot_concordance,
         "hypothesis_h01": {
             "null_hypothesis": "H01: FPR_1 = FPR_2 = ... = FPR_D (no difference in FPR across detectors).",
             "decision": h01_decision,
             "summary": h01_summary,
         },
     }
+
+
+def compute_pilot_concordance(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Compare each Open-Source Commercial-Style Replication against real Commercial
+    detector scores entered/imported on any pilot subset (e.g., 20-30 Turnitin/DrillBit docs).
+    Reports Spearman rho, Pearson r, MAE (pp), RMSE (pp), mean bias, binary agreement %,
+    and Cohen's kappa so the MSc thesis can formally validate the open-source proxies."""
+    pairs = [
+        ("turnitin_style", "turnitin", "Turnitin-Style (OS Replication) vs. Turnitin (Commercial)", 20.0),
+        ("drillbit_style", "drillbit", "DrillBit-Style (OS Replication) vs. Drillbit (Commercial)", 20.0),
+        ("gptzero_style", "gptzero", "GPTZero-Style (OS Replication) vs. GPTZero (Commercial)", 50.0),
+        ("quillbot_style", "quillbot", "QuillBot-Style (OS Replication) vs. QuillBot (Commercial)", 50.0),
+    ]
+    results: List[Dict[str, Any]] = []
+    for rep_key, comm_key, label, thr in pairs:
+        xs: List[float] = []
+        ys: List[float] = []
+        for r in rows:
+            if r.get("is_ai_reference"):
+                continue
+            v_rep = r["detectors"].get(rep_key)
+            v_comm = r["detectors"].get(comm_key)
+            if v_rep is not None and v_comm is not None:
+                xs.append(float(v_rep))
+                ys.append(float(v_comm))
+        n = len(xs)
+        if n == 0:
+            results.append(
+                {
+                    "pair_label": label,
+                    "replication_key": rep_key,
+                    "commercial_key": comm_key,
+                    "threshold_pct": thr,
+                    "n_paired": 0,
+                    "spearman_rho": None,
+                    "spearman_p": None,
+                    "pearson_r": None,
+                    "mae_pp": None,
+                    "rmse_pp": None,
+                    "mean_bias_pp": None,
+                    "binary_agreement_pct": None,
+                    "cohens_kappa": None,
+                    "status": "awaiting_pilot_scores",
+                    "note": (
+                        f"Enter or CSV-import real {comm_key.title()} scores on a 20-30 document pilot "
+                        "to compute formal Spearman rho, MAE, and Cohen's kappa calibration."
+                    ),
+                }
+            )
+            continue
+
+        arr_x = np.asarray(xs, dtype=float)
+        arr_y = np.asarray(ys, dtype=float)
+        diff = arr_x - arr_y
+        mae = round(float(np.mean(np.abs(diff))), 2)
+        rmse = round(float(np.sqrt(np.mean(diff ** 2))), 2)
+        bias = round(float(np.mean(diff)), 2)
+
+        bx = (arr_x >= thr).astype(int)
+        by = (arr_y >= thr).astype(int)
+        agree_pct = round(float(np.mean(bx == by) * 100.0), 2)
+
+        # Cohen's kappa
+        po = float(np.mean(bx == by))
+        px1 = float(np.mean(bx == 1))
+        py1 = float(np.mean(by == 1))
+        pe = px1 * py1 + (1.0 - px1) * (1.0 - py1)
+        kappa = round((po - pe) / (1.0 - pe), 4) if abs(1.0 - pe) > 1e-12 else 1.0
+
+        rho_val: Optional[float] = None
+        rho_p: Optional[float] = None
+        pear_r: Optional[float] = None
+        if n >= 3 and np.std(arr_x) > 1e-12 and np.std(arr_y) > 1e-12:
+            sp_res = sp_stats.spearmanr(arr_x, arr_y)
+            pr_res = sp_stats.pearsonr(arr_x, arr_y)
+            if math.isfinite(float(sp_res.statistic)):
+                rho_val = round(float(sp_res.statistic), 4)
+            if math.isfinite(float(sp_res.pvalue)):
+                rho_p = round(float(sp_res.pvalue), 6)
+            if math.isfinite(float(pr_res.statistic)):
+                pear_r = round(float(pr_res.statistic), 4)
+
+        results.append(
+            {
+                "pair_label": label,
+                "replication_key": rep_key,
+                "commercial_key": comm_key,
+                "threshold_pct": thr,
+                "n_paired": n,
+                "spearman_rho": rho_val,
+                "spearman_p": rho_p,
+                "pearson_r": pear_r,
+                "mae_pp": mae,
+                "rmse_pp": rmse,
+                "mean_bias_pp": bias,
+                "binary_agreement_pct": agree_pct,
+                "cohens_kappa": kappa,
+                "status": "calibrated" if n >= 10 else "small_pilot",
+                "note": (
+                    f"Paired on N={n} documents (MAE={mae} pp, Agreement={agree_pct}%, kappa={kappa})."
+                    if n >= 3
+                    else f"Only N={n} paired doc(s) so far; add >=3 paired docs for Spearman/Pearson correlation."
+                ),
+            }
+        )
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -2037,7 +2188,12 @@ def build_ch4_5_publication_bundle(
             sc = r["detectors"].get(spec["key"])
             if sc is None:
                 continue
-            thr = obj1["fp_threshold_pct"] if spec["category"] == "open_source" else min(obj1["fp_threshold_pct"], 20.0)
+            if spec["category"] == "open_source_replication":
+                thr = float(spec["default_threshold"])
+            elif spec["category"] == "commercial":
+                thr = min(obj1["fp_threshold_pct"], 20.0)
+            else:
+                thr = obj1["fp_threshold_pct"]
             long_rows.append(
                 {
                     "doc_id": r["doc_id"],
@@ -2088,6 +2244,7 @@ def build_ch4_5_publication_bundle(
         ("reports/Chapter_4_5_Empirical_Report.md", summary_md.encode("utf-8")),
         ("tables/Table_4_2_Detector_FPR_Wilson_CI.csv", _write_csv_bytes(obj1.get("detector_benchmark_table", []))),
         ("tables/Table_4_2b_Threshold_Sensitivity.csv", _write_csv_bytes(obj1.get("threshold_sensitivity", []))),
+        ("tables/Table_4_2c_Pilot_Concordance_Calibration.csv", _write_csv_bytes(obj1.get("pilot_concordance", []))),
         ("tables/Table_4_3_McNemar_Pairwise_Holm.csv", _write_csv_bytes(obj1.get("mcnemar_pairwise", []))),
         ("tables/Table_4_4_Subgroup_FPR_Matrix.csv", _write_csv_bytes(subgroup_rows)),
         ("tables/Table_4_5_Univariate_MannWhitney_CliffsDelta_FDR.csv", _write_csv_bytes(obj2.get("univariate_table", []))),
