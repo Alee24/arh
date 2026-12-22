@@ -76,6 +76,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sub = AcademicSubmission(
         repository_id=r1.id,
         external_id="handle:11295/99999",
+        submission_url="https://erepository.uonbi.ac.ke/handle/11295/99999",
         title="Empirical Study of Formal Prose in Kenyan Theses",
         year_verified=2018,
         repo_year=2018,
