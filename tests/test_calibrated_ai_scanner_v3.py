@@ -150,10 +150,15 @@ def test_scanner_v3_maintains_high_recall_on_genuine_llm_academic_prose():
 def test_offline_scan_and_csv_flattening_v3():
     prose = (
         "Chapter One: Introduction. Agricultural extension services in Machakos County underwent "
-        "substantial administrative decentralization following the 2010 constitutional devolution. "
-        "Field interviews conducted in 2017 with forty-two ward agricultural officers revealed "
-        "persistent logistical bottlenecks, irregular fertilizer subsidies, and seasonal rainfall variability. "
-    ) * 10
+        "administrative decentralization following Kenya's 2010 constitutional devolution. "
+        "Why did smallholder maize yields stagnate despite county budget allocations? "
+        "During the 2016 long-rains season, forty-two ward officers participated in semi-structured interviews across Yatta, Mwala, and Kangundo sub-counties. "
+        "Farmers reported late voucher distribution, erratic rainfall onset, high transport costs on unpaved feeder roads, and limited soil-testing laboratories. "
+        "By contrast, cooperative dairy societies near Matungulu recorded steady milk collection growth between 2014 and 2018 (Mutua & Nzioka, 2017; Republic of Kenya, 2016). "
+        "Table 1.2 summarizes ward-level staffing ratios, whereas Chapter Two examines institutional economics literature from East Africa. "
+        "Some respondents remained optimistic; others questioned whether seasonal credit schemes could survive prolonged drought cycles without crop insurance! "
+        "Consequently, the mixed-methods design adopted here combines household survey regressions (n = 318) with archival county treasury expenditure audits."
+    )
     res = scan_text_internal_ai(prose, use_neural=False)
     assert res["scanner_version"] == "3.0"
     assert res["internal_ai_score_pct"] < 15.0
