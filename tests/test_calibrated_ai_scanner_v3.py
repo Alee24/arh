@@ -166,3 +166,78 @@ def test_offline_scan_and_csv_flattening_v3():
     assert "internal_ai_score_pct" in flat_cols
     assert "desklib_deberta_ai_pct" in flat_cols
     assert "turnitin_style_coverage_pct" in flat_cols
+
+
+def test_multi_regime_boilerplate_vs_paraphrased_ai_v3():
+    human_feats = {
+        "ling_burstiness_cv": 0.58,
+        "stylo_heylighen_formality_f": 69.0,
+        "ling_punctuation_entropy": 1.85,
+        "stylo_mtld": 74.0,
+        "ai_ngram_repetition_rate": 0.19,
+        "ling_adjacent_sent_lexical_overlap": 0.15,
+    }
+    human_lm = {"neural_perplexity": 56.0, "perplexity_burstiness_cv": 0.27, "chunk_ppls": [61.0, 48.0, 59.0]}
+
+    # 1. Pre-2021 human thesis with an isolated single-chunk methodology spike on Desklib ([90.6, 0.6, 1.3] -> cal ~9.6%, flagged 33.3%)
+    #    while Academic RoBERTa confirms 0.02% across all chapters
+    dr_hum = compute_drillbit_style_replication(
+        human_feats,
+        rob_v1_pct=58.4,
+        rob_acad_pct=0.02,
+        rob_acad_max_pct=0.04,
+        desklib_pct=9.6,
+        desklib_flagged_pct=33.33,
+        lm_res=human_lm,
+        stylo_pct=2.5,
+    )
+    assert dr_hum["ai_pct"] < 10.0
+    assert dr_hum["flag"] == 0
+
+    gz_hum = compute_gptzero_style_replication(
+        human_feats,
+        rob_v1_pct=58.4,
+        rob_acad_pct=0.02,
+        rob_acad_max_pct=0.04,
+        desklib_pct=9.6,
+        desklib_flagged_pct=33.33,
+        lm_res=human_lm,
+        stylo_pct=2.5,
+    )
+    assert gz_hum["ai_pct"] < 10.0
+    assert gz_hum["classification"] == "Human"
+
+    qb_hum = compute_quillbot_style_replication(
+        desklib_chunks=[90.6, 0.6, 1.3],
+        rob_acad_chunks=[0.02, 0.02, 0.02, 0.01],
+        rob_v1_chunks=[65.0, 52.0, 55.0, 60.0],
+        lm_res=human_lm,
+        fallback_pct=2.5,
+    )
+    assert qb_hum["ai_pct"] == 0.0
+    assert qb_hum["human_pct"] == 100.0
+
+    # 2. Paraphrased / humanized LLM chapter: Academic RoBERTa misses (0.14%), but Desklib (>=96% across 100% chunks) + RoBERTa-v1 (99.9%) catch it
+    para_lm = {"neural_perplexity": 29.0, "perplexity_burstiness_cv": 0.09, "chunk_ppls": [28.0, 30.0]}
+    dr_para = compute_drillbit_style_replication(
+        human_feats,
+        rob_v1_pct=99.9,
+        rob_acad_pct=0.14,
+        rob_acad_max_pct=0.21,
+        desklib_pct=97.7,
+        desklib_flagged_pct=100.0,
+        lm_res=para_lm,
+        stylo_pct=15.0,
+    )
+    assert dr_para["ai_pct"] >= 65.0
+    assert dr_para["flag"] == 1
+
+    qb_para = compute_quillbot_style_replication(
+        desklib_chunks=[98.8, 96.6],
+        rob_acad_chunks=[0.21, 0.08],
+        rob_v1_chunks=[99.9, 99.9],
+        lm_res=para_lm,
+        fallback_pct=15.0,
+    )
+    assert qb_para["ai_refined_pct"] == 100.0
+    assert qb_para["flag"] == 1

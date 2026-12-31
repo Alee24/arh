@@ -164,7 +164,7 @@ def compute_turnitin_style_replication(
       5. Operational <20% asterisk suppression rule (1-19.9% => SUPPRESSED_UNDER_20_ASTERISK, >=20% => FLAGGED)."""
     sentences = split_sentences_with_words(text)
     total_doc_words = sum(int(s["word_count"]) for s in sentences)
-    windows = build_overlapping_sentence_windows(sentences, target_words=250, stride_words=125, max_windows=12)
+    windows = build_overlapping_sentence_windows(sentences, target_words=250, stride_words=125, max_windows=8)
 
     if not windows:
         return {
@@ -289,7 +289,9 @@ def compute_drillbit_style_replication(
     rob_v1_pct: Optional[float] = None,
     rob_oa_pct: Optional[float] = None,
     rob_acad_pct: Optional[float] = None,
+    rob_acad_max_pct: Optional[float] = None,
     desklib_pct: Optional[float] = None,
+    desklib_flagged_pct: Optional[float] = None,
     lm_res: Optional[Dict[str, Any]] = None,
     stylo_pct: float = 0.0,
 ) -> Dict[str, Any]:
@@ -298,20 +300,33 @@ def compute_drillbit_style_replication(
     empirically tail-calibrated Perplexity/Burstiness (12%), Stylometric Uniformity (8%),
     and N-gram Cohesion (6%) so normal human academic prose is never inflated by background noise."""
     # Pillar 1: Deep Academic + Multi-LLM Transformer Classification (74%)
+    cal_v1 = _platt_calibrate_general_pct(rob_v1_pct) if rob_v1_pct is not None else None
     if desklib_pct is not None and rob_acad_pct is not None:
-        p_trans = 0.54 * float(desklib_pct) + 0.46 * float(rob_acad_pct)
-        if rob_v1_pct is not None:
-            p_trans = 0.94 * p_trans + 0.06 * _platt_calibrate_general_pct(rob_v1_pct)
+        dk_v = float(desklib_pct)
+        ac_v = float(rob_acad_pct)
+        dk_flg = float(desklib_flagged_pct or 0.0)
+        ac_max = float(rob_acad_max_pct if rob_acad_max_pct is not None else ac_v)
+        if dk_v >= 65.0 and ac_v >= 65.0:
+            p_trans = 0.52 * dk_v + 0.48 * ac_v
+        elif dk_v >= 70.0 and dk_flg >= 66.0 and (cal_v1 is not None and cal_v1 >= 55.0):
+            # Paraphrased / humanized LLM prose: consistent document-wide DeBERTa + calibrated RoBERTa-v1
+            p_trans = 0.72 * dk_v + 0.28 * cal_v1
+        elif ac_v < 5.0 and ac_max < 25.0 and dk_flg < 66.0:
+            # In-domain academic RoBERTa confirms Human across all chapters; dampen isolated boilerplate spike
+            p_trans = 0.68 * ac_v + 0.32 * dk_v
+        else:
+            p_trans = 0.48 * dk_v + 0.52 * ac_v
+            if cal_v1 is not None:
+                p_trans = 0.94 * p_trans + 0.06 * cal_v1
     elif rob_acad_pct is not None:
         p_trans = (
-            0.85 * float(rob_acad_pct) + 0.15 * _platt_calibrate_general_pct(rob_v1_pct)
-            if rob_v1_pct is not None
+            0.85 * float(rob_acad_pct) + 0.15 * cal_v1
+            if cal_v1 is not None
             else float(rob_acad_pct)
         )
     elif desklib_pct is not None:
         p_trans = float(desklib_pct)
-    elif rob_v1_pct is not None:
-        cal_v1 = _platt_calibrate_general_pct(rob_v1_pct)
+    elif cal_v1 is not None:
         p_trans = 0.80 * cal_v1 + 0.20 * float(rob_oa_pct) if rob_oa_pct is not None else cal_v1
     else:
         p_trans = stylo_pct
@@ -384,7 +399,9 @@ def compute_gptzero_style_replication(
     *,
     rob_v1_pct: Optional[float] = None,
     rob_acad_pct: Optional[float] = None,
+    rob_acad_max_pct: Optional[float] = None,
     desklib_pct: Optional[float] = None,
+    desklib_flagged_pct: Optional[float] = None,
     lm_res: Optional[Dict[str, Any]] = None,
     turnitin_res: Optional[Dict[str, Any]] = None,
     stylo_pct: float = 0.0,
@@ -400,19 +417,31 @@ def compute_gptzero_style_replication(
 
     ppl_burst_ai = _clamp_pct(_sigmoid((0.14 - ppl_cv) * 16.0) * 100.0) if len(chunk_ppls) >= 2 else _clamp_pct(stylo_pct)
     ppl_low_ai = _clamp_pct(_sigmoid((30.0 - ppl_mean) / 8.5) * 100.0)
+    cal_v1 = _platt_calibrate_general_pct(rob_v1_pct) if rob_v1_pct is not None else None
 
     if desklib_pct is not None and rob_acad_pct is not None:
-        deep_cls = 0.52 * float(desklib_pct) + 0.48 * float(rob_acad_pct)
+        dk_v = float(desklib_pct)
+        ac_v = float(rob_acad_pct)
+        dk_flg = float(desklib_flagged_pct or 0.0)
+        ac_max = float(rob_acad_max_pct if rob_acad_max_pct is not None else ac_v)
+        if dk_v >= 65.0 and ac_v >= 65.0:
+            deep_cls = 0.52 * dk_v + 0.48 * ac_v
+        elif dk_v >= 70.0 and dk_flg >= 66.0 and (cal_v1 is not None and cal_v1 >= 55.0):
+            deep_cls = 0.74 * dk_v + 0.26 * cal_v1
+        elif ac_v < 5.0 and ac_max < 25.0 and dk_flg < 66.0:
+            deep_cls = 0.68 * ac_v + 0.32 * dk_v
+        else:
+            deep_cls = 0.48 * dk_v + 0.52 * ac_v
     elif rob_acad_pct is not None:
         deep_cls = (
-            0.85 * float(rob_acad_pct) + 0.15 * _platt_calibrate_general_pct(rob_v1_pct)
-            if rob_v1_pct is not None
+            0.85 * float(rob_acad_pct) + 0.15 * cal_v1
+            if cal_v1 is not None
             else float(rob_acad_pct)
         )
     elif desklib_pct is not None:
         deep_cls = float(desklib_pct)
-    elif rob_v1_pct is not None:
-        deep_cls = _platt_calibrate_general_pct(rob_v1_pct)
+    elif cal_v1 is not None:
+        deep_cls = cal_v1
     else:
         deep_cls = stylo_pct
 
@@ -494,6 +523,7 @@ def compute_quillbot_style_replication(
         }
 
     ppl_chunks = (lm_res.get("chunk_ppls") or []) if lm_res else []
+    d_consistent = (sum(1 for x in d_list if x >= 60.0) / len(d_list) >= 0.60) if d_list else False
     n_gen = 0
     n_ref = 0
     n_hum = 0
@@ -505,10 +535,14 @@ def compute_quillbot_style_replication(
         ppl_v = ppl_chunks[i] if i < len(ppl_chunks) else 70.0
 
         if d_p is not None and a_p is not None:
-            consensus = 0.52 * d_p + 0.48 * a_p
-            if consensus >= 65.0 or a_p >= 75.0 or (d_p >= 82.0 and ppl_v < 36.0):
+            consensus = 0.50 * d_p + 0.50 * a_p
+            if consensus >= 65.0 or a_p >= 75.0:
                 n_gen += 1
-            elif (d_p >= 60.0 and a_p < 50.0) or (42.0 <= consensus < 65.0):
+            elif (
+                (d_consistent and d_p >= 60.0 and a_p < 50.0)
+                or (d_p >= 80.0 and v_p >= 55.0 and ppl_v < 38.0)
+                or (a_p >= 30.0 and 42.0 <= consensus < 65.0)
+            ):
                 n_ref += 1
             else:
                 n_hum += 1
@@ -605,16 +639,25 @@ def score_desklib_with_loaded(
     mdl: Any,
     passages: Sequence[Tuple[int, str]],
     *,
-    max_passages: int = 4,
+    max_passages: int = 3,
 ) -> Optional[Dict[str, Any]]:
-    """Run batched FP32 inference with an already-loaded Desklib DeBERTa-v3-Large model."""
+    """Run batched FP32 inference with an already-loaded Desklib DeBERTa-v3-Large model
+    across interior-stratified body passages (avoiding abstract/appendix edge artifacts)."""
     if not passages:
         return None
     import torch
 
-    chosen = list(passages[:max_passages])
+    p_list = list(passages)
+    if len(p_list) <= max_passages:
+        chosen = p_list
+    elif len(p_list) >= 5 and max_passages == 3:
+        chosen = [p_list[1], p_list[len(p_list) // 2], p_list[-2]]
+    else:
+        idxs = sorted({int(round(i * (len(p_list) - 1) / max(max_passages - 1, 1))) for i in range(max_passages)})
+        chosen = [p_list[i] for i in idxs]
+
     texts = [t for _off, t in chosen]
-    enc = tok(texts, truncation=True, max_length=384, padding=True, return_tensors="pt")
+    enc = tok(texts, truncation=True, max_length=288, padding=True, return_tensors="pt")
     with torch.no_grad():
         logits = mdl(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).view(-1)
         probs = torch.sigmoid(logits).tolist()
@@ -626,9 +669,11 @@ def score_desklib_with_loaded(
     med_pct = round(statistics.median(probs_pct), 2)
     max_pct = round(max(probs_pct), 2)
     flagged_pct = round((sum(1 for p in probs_pct if p >= 50.0) / len(probs_pct)) * 100.0, 2)
-    doc_cal_pct = mean_pct if flagged_pct >= 50.0 else round(0.55 * med_pct + 0.45 * mean_pct, 2)
+    # Require majority passage consensus (>=66%) for full mean; otherwise use outlier-resistant median blend
+    doc_cal_pct = mean_pct if flagged_pct >= 66.0 else round(0.72 * med_pct + 0.28 * mean_pct, 2)
     return {
         "model_id": DESKLIB_MODEL_ID,
+        "passages_evaluated": len(probs_pct),
         "mean_ai_pct": mean_pct,
         "median_chunk_pct": med_pct,
         "doc_calibrated_pct": doc_cal_pct,
@@ -637,7 +682,7 @@ def score_desklib_with_loaded(
         "flag": 1 if doc_cal_pct >= 50.0 else 0,
         "chunk_probs_pct": probs_pct,
         "why": (
-            f"SOTA RAID #1 DeBERTa-v3-Large scored {doc_cal_pct:.1f}% (mean {mean_pct:.1f}%, peak passage {max_pct:.1f}% across {len(probs_pct)} passages)."
+            f"SOTA RAID #1 DeBERTa-v3-Large scored {doc_cal_pct:.1f}% (median {med_pct:.1f}%, mean {mean_pct:.1f}%, peak {max_pct:.1f}% across {len(probs_pct)} body passages)."
         ),
     }
 

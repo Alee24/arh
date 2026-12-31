@@ -387,8 +387,31 @@ def _is_offline_mode() -> bool:
     return os.getenv("ARH_AI_SCANNER_OFFLINE_FALLBACK", "").lower() in {"1", "true", "yes"}
 
 
+def _malloc_trim() -> None:
+    """Return freed Python/PyTorch heap pages to Linux OS immediately (prevents glibc arena bloat)."""
+    gc.collect()
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _release_loaded_models(*, only_heavy: bool = False) -> None:
+    """Release cached neural models (or just the 435M DeBERTa-v3-Large model) and trim heap RSS."""
+    with _MODEL_LOCK:
+        if only_heavy:
+            old = _MODEL_LRU.pop(DESKLIB_MODEL_ID, None)
+            del old
+        else:
+            _MODEL_LRU.clear()
+    _malloc_trim()
+
+
 def _evict_lru_if_needed(keep_keys: Sequence[str] = ()) -> None:
     """Evict least-recently-used models so at most _MAX_RESIDENT_MODELS stay in RAM."""
+    evicted = False
     while len(_MODEL_LRU) >= _MAX_RESIDENT_MODELS:
         evict_key = None
         for k in _MODEL_LRU.keys():
@@ -399,7 +422,9 @@ def _evict_lru_if_needed(keep_keys: Sequence[str] = ()) -> None:
             break
         old = _MODEL_LRU.pop(evict_key, None)
         del old
-        gc.collect()
+        evicted = True
+    if evicted:
+        _malloc_trim()
 
 
 def _load_model_guarded(model_id: str, kind: str, *, keep_keys: Sequence[str] = ()) -> Optional[Tuple[Any, Any, Dict[str, Any]]]:
@@ -474,9 +499,9 @@ def _load_model_guarded(model_id: str, kind: str, *, keep_keys: Sequence[str] = 
             return None
 
 
-def _split_stratified_passages(text: str, *, target_words: int = 260, max_chunks: int = 6) -> List[Tuple[int, str]]:
-    """Split clean body prose into evenly distributed ~260-word passages spanning the entire
-    document (early, middle, and late chapters)."""
+def _split_stratified_passages(text: str, *, target_words: int = 240, max_chunks: int = 5) -> List[Tuple[int, str]]:
+    """Split clean body prose into evenly distributed ~240-word passages spanning the interior
+    academic body of the document (early, middle, and late chapters while avoiding front/back edges)."""
     clean = re.sub(r"\s+", " ", (text or "").strip())
     if not clean:
         return []
@@ -494,13 +519,17 @@ def _split_stratified_passages(text: str, *, target_words: int = 260, max_chunks
     if len(all_blocks) <= max_chunks:
         return all_blocks
 
-    lo = 1 if len(all_blocks) >= max_chunks + 2 else 0
-    hi = len(all_blocks) - 1
+    if len(all_blocks) >= max_chunks + 4:
+        lo = max(1, int(len(all_blocks) * 0.08))
+        hi = min(len(all_blocks) - 1, max(lo + 1, int(len(all_blocks) * 0.92)))
+    else:
+        lo = 1 if len(all_blocks) >= max_chunks + 2 else 0
+        hi = len(all_blocks) - 1
     chosen_idxs = sorted({int(round(lo + i * (hi - lo) / max(max_chunks - 1, 1))) for i in range(max_chunks)})
     return [all_blocks[i] for i in chosen_idxs]
 
 
-def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]], *, max_length: int = 448) -> Optional[Dict[str, Any]]:
+def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]], *, max_length: int = 320) -> Optional[Dict[str, Any]]:
     loaded = _load_model_guarded(model_id, "seq_cls")
     if loaded is None or not passages:
         return None
@@ -509,10 +538,13 @@ def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]], *,
     import torch
 
     texts = [txt for _offset, txt in passages]
-    enc = tok(texts, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
-    with torch.no_grad():
-        logits = mdl(**enc).logits
-        probs = torch.softmax(logits, dim=-1)[:, ai_idx].tolist()
+    probs: List[float] = []
+    for start_i in range(0, len(texts), 4):
+        batch_txts = texts[start_i : start_i + 4]
+        enc = tok(batch_txts, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
+        with torch.no_grad():
+            logits = mdl(**enc).logits
+            probs.extend(torch.softmax(logits, dim=-1)[:, ai_idx].tolist())
 
     chunk_probs: List[float] = [round(float(p) * 100.0, 2) for p in probs]
     if not chunk_probs:
@@ -524,7 +556,11 @@ def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]], *,
     min_pct = round(min(chunk_probs), 2)
     sd_pct = round(statistics.stdev(chunk_probs), 2) if len(chunk_probs) >= 2 else 0.0
     flagged_pct = round((sum(1 for p in chunk_probs if p >= 50.0) / len(chunk_probs)) * 100.0, 2)
-    doc_cal_pct = mean_pct if flagged_pct >= 50.0 else round(0.55 * med_pct + 0.45 * mean_pct, 2)
+    if model_id == ROBERTA_ACADEMIC_MODEL_ID:
+        # Academic RoBERTa has ~0.02% noise on human academic chapters; preserve localized AI blocks in mixed docs
+        doc_cal_pct = mean_pct if (flagged_pct >= 50.0 or max_pct >= 75.0) else round(0.60 * med_pct + 0.40 * mean_pct, 2)
+    else:
+        doc_cal_pct = mean_pct if flagged_pct >= 50.0 else round(0.55 * med_pct + 0.45 * mean_pct, 2)
     return {
         "model_id": model_id,
         "mean_ai_pct": mean_pct,
@@ -538,8 +574,8 @@ def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]], *,
     }
 
 
-def _score_desklib_resident(passages: Sequence[Tuple[int, str]], *, max_passages: int = 4) -> Optional[Dict[str, Any]]:
-    """Score stratified passages using resident RAID #1 Desklib DeBERTa-v3-Large inside _MODEL_LRU."""
+def _score_desklib_resident(passages: Sequence[Tuple[int, str]], *, max_passages: int = 3) -> Optional[Dict[str, Any]]:
+    """Score interior-stratified passages using resident RAID #1 Desklib DeBERTa-v3-Large inside _MODEL_LRU."""
     loaded = _load_model_guarded(DESKLIB_MODEL_ID, "desklib")
     if loaded is None or not passages:
         return None
@@ -588,7 +624,7 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
     lrr_chunk_ai_pcts: List[float] = []
 
     for _offset, txt in passages:
-        enc = perf_tok(txt, truncation=True, max_length=384, return_tensors="pt")
+        enc = perf_tok(txt, truncation=True, max_length=320, return_tensors="pt")
         input_ids = enc["input_ids"]
         if input_ids.shape[1] < 16:
             continue
@@ -1445,7 +1481,7 @@ def scan_text_internal_ai(
     local_shap_map: Optional[Dict[str, float]] = None,
     use_neural: bool = True,
     include_desklib: bool = False,
-    max_chunks: int = 6,
+    max_chunks: int = 5,
 ) -> Dict[str, Any]:
     """Run the 6-Model Open-Source Neural Ensemble AI Scanner + Bidirectional Feature Explainability
     on clean academic prose (View A)."""
@@ -1490,7 +1526,7 @@ def scan_text_internal_ai(
     flat = flatten_stylometric_and_ai_columns(feats)
     stylo_pct = _calibrate_stylometric_ai_pct(flat)
 
-    passages = _split_stratified_passages(raw, target_words=260, max_chunks=max_chunks)
+    passages = _split_stratified_passages(raw, target_words=240, max_chunks=max_chunks)
 
     rob_v1: Optional[Dict[str, Any]] = None
     rob_openai: Optional[Dict[str, Any]] = None
@@ -1500,13 +1536,22 @@ def scan_text_internal_ai(
     desklib_res: Optional[Dict[str, Any]] = None
 
     if use_neural and not _is_offline_mode() and passages:
-        # 1. Primary Academic-Domain Transformer + RAID #1 SOTA DeBERTa-v3-Large (resident safetensors mmap!)
-        rob_acad = _score_seq_classifier(ROBERTA_ACADEMIC_MODEL_ID, passages)
-        desklib_res = _score_desklib_resident(passages, max_passages=4)
+        # 1. Primary Academic-Domain Transformer + RAID #1 SOTA DeBERTa-v3-Large + Comparative Transformers
+        rob_acad = _score_seq_classifier(ROBERTA_ACADEMIC_MODEL_ID, passages, max_length=320)
+        desklib_res = _score_desklib_resident(passages, max_passages=3)
+        rob_v1 = _score_seq_classifier(ROBERTA_AI_V1_MODEL_ID, passages, max_length=320)
+        oa_passages = [passages[0], passages[len(passages) // 2], passages[-1]] if len(passages) > 3 else passages
+        rob_openai = _score_seq_classifier(ROBERTA_OPENAI_MODEL_ID, oa_passages, max_length=288)
+        lm_res = _score_causal_lm_suite(passages)
 
-        # 2. Turnitin-Style Overlapping Sliding-Window Sentence-Aggregator powered by Academic RoBERTa
-        #    calibrated with Desklib DeBERTa-v3-Large document prior (batched single pass!)
+        # 2. Turnitin-Style Overlapping Sliding-Window Sentence-Aggregator powered by Academic RoBERTa,
+        #    cross-calibrated with Desklib DeBERTa-v3-Large when paraphrased-LLM document consensus holds
         desk_prior = float(desklib_res["doc_calibrated_pct"]) / 100.0 if desklib_res else None
+        desk_consistent = bool(
+            desklib_res
+            and float(desklib_res.get("flagged_chunks_pct", 0.0)) >= 66.0
+            and (rob_v1 is None or _platt_calibrate_general_pct(float(rob_v1["doc_calibrated_pct"])) >= 50.0)
+        )
 
         def _score_turnitin_windows(win_texts: Sequence[str]) -> List[float]:
             loaded = _load_model_guarded(ROBERTA_ACADEMIC_MODEL_ID, "seq_cls")
@@ -1516,11 +1561,16 @@ def scan_text_internal_ai(
             ai_idx = int(meta.get("ai_idx", 1))
             import torch
 
-            enc = tok(list(win_texts), padding=True, truncation=True, max_length=448, return_tensors="pt")
-            with torch.no_grad():
-                acad_probs = torch.softmax(mdl(**enc).logits, dim=-1)[:, ai_idx].tolist()
+            acad_probs: List[float] = []
+            w_list = list(win_texts)
+            for s_i in range(0, len(w_list), 4):
+                enc = tok(w_list[s_i : s_i + 4], padding=True, truncation=True, max_length=320, return_tensors="pt")
+                with torch.no_grad():
+                    acad_probs.extend(torch.softmax(mdl(**enc).logits, dim=-1)[:, ai_idx].tolist())
+            if desk_prior is not None and desk_consistent:
+                return [float(0.35 * float(ap) + 0.65 * desk_prior) if float(ap) < 0.25 else float(0.62 * float(ap) + 0.38 * desk_prior) for ap in acad_probs]
             if desk_prior is not None:
-                return [float(0.62 * float(ap) + 0.38 * desk_prior) for ap in acad_probs]
+                return [float(0.88 * float(ap) + 0.12 * min(float(ap) + 0.15, desk_prior)) for ap in acad_probs]
             return [float(ap) for ap in acad_probs]
 
         turnitin_res = compute_turnitin_style_replication(
@@ -1529,11 +1579,6 @@ def scan_text_internal_ai(
             fallback_ai_pct=rob_acad["doc_calibrated_pct"] if rob_acad else stylo_pct,
             sentence_threshold=0.75,
         )
-
-        # 3. Auxiliary comparative detectors (recorded individually for Chapter 4 multi-detector benchmarking)
-        rob_v1 = _score_seq_classifier(ROBERTA_AI_V1_MODEL_ID, passages)
-        rob_openai = _score_seq_classifier(ROBERTA_OPENAI_MODEL_ID, passages)
-        lm_res = _score_causal_lm_suite(passages)
     else:
         turnitin_res = compute_turnitin_style_replication(
             raw,
@@ -1543,7 +1588,9 @@ def scan_text_internal_ai(
         )
 
     desk_doc_pct = float(desklib_res["doc_calibrated_pct"]) if desklib_res else None
+    desk_flagged_pct = float(desklib_res.get("flagged_chunks_pct", 0.0)) if desklib_res else None
     acad_doc_pct = float(rob_acad["doc_calibrated_pct"]) if rob_acad else None
+    acad_max_pct = float(rob_acad.get("max_chunk_pct", acad_doc_pct or 0.0)) if rob_acad else None
     v1_doc_pct = float(rob_v1["doc_calibrated_pct"]) if rob_v1 else None
 
     drillbit_res = compute_drillbit_style_replication(
@@ -1551,7 +1598,9 @@ def scan_text_internal_ai(
         rob_v1_pct=v1_doc_pct,
         rob_oa_pct=rob_openai["doc_calibrated_pct"] if rob_openai else None,
         rob_acad_pct=acad_doc_pct,
+        rob_acad_max_pct=acad_max_pct,
         desklib_pct=desk_doc_pct,
+        desklib_flagged_pct=desk_flagged_pct,
         lm_res=lm_res,
         stylo_pct=stylo_pct,
     )
@@ -1559,7 +1608,9 @@ def scan_text_internal_ai(
         flat,
         rob_v1_pct=v1_doc_pct,
         rob_acad_pct=acad_doc_pct,
+        rob_acad_max_pct=acad_max_pct,
         desklib_pct=desk_doc_pct,
+        desklib_flagged_pct=desk_flagged_pct,
         lm_res=lm_res,
         turnitin_res=turnitin_res,
         stylo_pct=stylo_pct,
@@ -1572,9 +1623,7 @@ def scan_text_internal_ai(
         fallback_pct=stylo_pct,
     )
 
-    # v3.0 Academic-Calibrated SOTA Ensemble:
-    # Anchored by RAID #1 Desklib DeBERTa-v3-Large (45%) + Academic-Domain RoBERTa (41%),
-    # with Platt domain-calibrated General RoBERTa (6%), Calibrated Zero-Shot LM (5%), and Stylometry (3%).
+    # v3.0 Multi-Regime Academic-Calibrated SOTA Ensemble:
     active_names: List[str] = []
     if desklib_res:
         active_names.append("Desklib-DeBERTa-v3-Large")
@@ -1598,14 +1647,20 @@ def scan_text_internal_ai(
     p_gen_cal = _platt_calibrate_general_pct(v1_doc_pct) if v1_doc_pct is not None else stylo_pct
 
     if desk_doc_pct is not None and acad_doc_pct is not None:
-        if desk_doc_pct >= 75.0 and acad_doc_pct >= 75.0:
-            # Dual-backbone high-confidence LLM agreement
+        dk_flg = float(desk_flagged_pct or 0.0)
+        ac_max = float(acad_max_pct if acad_max_pct is not None else acad_doc_pct)
+        if desk_doc_pct >= 65.0 and acad_doc_pct >= 65.0:
+            # Regime 1: Dual-backbone high-confidence LLM agreement
             combined = 0.52 * float(desklib_res["mean_ai_pct"]) + 0.45 * float(rob_acad["mean_ai_pct"]) + 0.03 * max(p_gen_cal, p_zs)
-        elif desk_doc_pct < 12.0 and acad_doc_pct < 5.0:
-            # Dual-backbone human academic specificity guard (eliminates residual statistical noise floor)
-            combined = 0.48 * desk_doc_pct + 0.44 * acad_doc_pct + 0.03 * p_gen_cal + 0.03 * p_zs + 0.02 * stylo_pct
+        elif desk_doc_pct >= 70.0 and dk_flg >= 66.0 and p_gen_cal >= 55.0:
+            # Regime 2: Paraphrased / humanized LLM consensus (multi-passage DeBERTa + calibrated RoBERTa-v1)
+            combined = 0.68 * desk_doc_pct + 0.22 * p_gen_cal + 0.06 * p_zs + 0.04 * stylo_pct
+        elif acad_doc_pct < 5.0 and ac_max < 25.0 and dk_flg < 66.0:
+            # Regime 3: In-domain Academic RoBERTa confirms Human across all chapters; dampen isolated boilerplate spike
+            combined = 0.58 * acad_doc_pct + 0.26 * desk_doc_pct + 0.06 * p_gen_cal + 0.06 * p_zs + 0.04 * stylo_pct
         else:
-            combined = 0.45 * desk_doc_pct + 0.41 * acad_doc_pct + 0.06 * p_gen_cal + 0.05 * p_zs + 0.03 * stylo_pct
+            # Regime 4: Mixed human/AI or multi-chunk structural false-positive candidate
+            combined = 0.44 * desk_doc_pct + 0.42 * acad_doc_pct + 0.06 * p_gen_cal + 0.05 * p_zs + 0.03 * stylo_pct
     elif acad_doc_pct is not None:
         combined = 0.72 * acad_doc_pct + 0.14 * p_gen_cal + 0.09 * p_zs + 0.05 * stylo_pct
     elif desk_doc_pct is not None:
@@ -2223,6 +2278,7 @@ def scan_document_internal_ai(
     force_rescan: bool = False,
     use_neural: bool = True,
     include_desklib: bool = False,
+    keep_models_resident: bool = False,
     corpus_baselines: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
     """Run the 6-Model Internal Open-Source Neural AI Scanner + 4 Commercial-Style Architectural
@@ -2297,6 +2353,8 @@ def scan_document_internal_ai(
     doc.internal_ai_band = str(result["internal_ai_band"])
     doc.internal_ai_scan_json = result
     doc.internal_ai_scanned_at = datetime.now(timezone.utc)
+    if use_neural and not keep_models_resident:
+        _release_loaded_models(only_heavy=True)
     return True, "scanned", result
 
 
@@ -2427,6 +2485,7 @@ def run_bulk_internal_ai_scan(
                         doc,
                         force_rescan=force_rescan,
                         use_neural=use_neural,
+                        keep_models_resident=True,
                         corpus_baselines=corpus_baselines,
                     )
                     if ok and res:
@@ -2523,7 +2582,8 @@ def run_bulk_internal_ai_scan(
             final_state = dict(state)
     finally:
         release_stage_lock("ai", lock_owner)
-        gc.collect()
+        # Release model cache & trim glibc heap at end of each 25-doc batch so idle Celery prefork children stay slim
+        _release_loaded_models(only_heavy=False)
 
     if should_chain_next:
         from workers.tasks import dispatch_internal_ai_scan
