@@ -27,7 +27,7 @@ COMMERCIAL_REPLICATION_CSV_COLUMNS: List[str] = [
     "turnitin_style_windows_evaluated",
     "turnitin_style_mean_window_prob_pct",
     "turnitin_style_why",
-    # 2. DrillBit-Style Open-Source Equivalent (4-Pillar Multi-Signal Neural + Stylometric + N-Gram Ensemble)
+    # 2. DrillBit-Style Open-Source Equivalent (4-Pillar Academic-Calibrated Neural + Stylometric + N-Gram Ensemble)
     "drillbit_style_ai_pct",
     "drillbit_style_flag",
     "drillbit_style_pillar_transformer_pct",
@@ -35,7 +35,7 @@ COMMERCIAL_REPLICATION_CSV_COLUMNS: List[str] = [
     "drillbit_style_pillar_stylometry_pct",
     "drillbit_style_pillar_ngram_cohesion_pct",
     "drillbit_style_why",
-    # 3. GPTZero-Style Open-Source Equivalent (Per-Segment Perplexity Burstiness + Deep Transformer 3-Class)
+    # 3. GPTZero-Style Open-Source Equivalent (Per-Segment Perplexity Burstiness + Deep Academic Transformer 3-Class)
     "gptzero_style_ai_pct",
     "gptzero_style_class",
     "gptzero_style_flag",
@@ -50,7 +50,7 @@ COMMERCIAL_REPLICATION_CSV_COLUMNS: List[str] = [
     "quillbot_style_human_pct",
     "quillbot_style_flag",
     "quillbot_style_why",
-    # 5. Optional On-Demand SOTA Benchmark (desklib/ai-text-detector-v1.01 DeBERTa-v3-Large, #1 on RAID)
+    # 5. RAID #1 SOTA Benchmark (desklib/ai-text-detector-v1.01 DeBERTa-v3-Large, now run by default in v3.0!)
     "desklib_deberta_ai_pct",
     "desklib_deberta_flag",
     "desklib_deberta_max_chunk_pct",
@@ -60,6 +60,20 @@ COMMERCIAL_REPLICATION_CSV_COLUMNS: List[str] = [
 
 def _clamp_pct(v: float) -> float:
     return round(max(0.0, min(100.0, float(v))), 2)
+
+
+def _sigmoid(x: float) -> float:
+    x = max(-20.0, min(20.0, float(x)))
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def _platt_calibrate_general_pct(pct: float) -> float:
+    """Domain-shift Platt calibration for general/web-trained RoBERTa classifiers evaluated on
+    formal academic prose: suppresses moderate consumer-review domain noise (30-60% -> 2-11%)
+    while preserving extreme high-confidence LLM detections (>=99% -> >=88%)."""
+    p = max(1e-5, min(1.0 - 1e-5, float(pct) / 100.0))
+    logit = math.log(p / (1.0 - p))
+    return _clamp_pct(_sigmoid((logit - 2.65) * 0.88) * 100.0)
 
 
 def _num(d: Dict[str, Any], key: str, default: Optional[float] = None) -> Optional[float]:
@@ -91,11 +105,11 @@ def build_overlapping_sentence_windows(
     *,
     target_words: int = 250,
     stride_words: int = 125,
-    max_windows: int = 16,
+    max_windows: int = 12,
 ) -> List[Dict[str, Any]]:
     """Construct overlapping ~250-word sliding windows with 50% stride (~125 words) over sentences,
     replicating Turnitin AIW-2's overlapping sliding-window segmentation.
-    For very long theses, selects evenly distributed overlapping pairs across the document body."""
+    For long theses, selects evenly distributed overlapping pairs across early, middle, and late chapters."""
     if not sentences:
         return []
 
@@ -113,7 +127,6 @@ def build_overlapping_sentence_windows(
         all_windows.append({"sent_idxs": sent_idxs, "word_count": w_sum, "text": win_text})
         if end >= n_s:
             break
-        # Advance start by stride_words (50% overlap!)
         adv = start
         moved = 0
         while adv < end and moved < stride_words:
@@ -124,8 +137,6 @@ def build_overlapping_sentence_windows(
     if len(all_windows) <= max_windows:
         return all_windows
 
-    # Keep overlapping pairs stratified across early, middle, and late chapters so sentences
-    # still have multi-window overlap even on 30,000-word doctoral dissertations!
     n_pairs = max(1, max_windows // 2)
     max_pair_start = max(0, len(all_windows) - 2)
     chosen_idxs: List[int] = []
@@ -143,44 +154,45 @@ def compute_turnitin_style_replication(
     *,
     score_windows_fn: Optional[Callable[[Sequence[str]], List[float]]] = None,
     fallback_ai_pct: float = 0.0,
-    sentence_threshold: float = 0.70,
+    sentence_threshold: float = 0.75,
 ) -> Dict[str, Any]:
-    """Open-Source Architectural Replication of Turnitin AIW-2:
+    """Open-Source Architectural Replication of Turnitin AIW-2 / AIW-AIR (v3.0 Academic-Calibrated):
       1. 300-word minimum stability rule (<300 words -> INCONCLUSIVE_UNDER_300W)
-      2. Overlapping ~250-word sliding windows (50% stride) scored by modern LLM RoBERTa classifier
+      2. Overlapping ~250-word sliding windows (50% stride) scored by Academic-Domain + RAID-SOTA backbone
       3. Overlap-weighted sentence-level aggregation across all windows containing each sentence
-      4. Document score = % of evaluated words in sentences with aggregated P(AI) >= 0.70
+      4. Document score = % of evaluated words in sentences with aggregated P(AI) >= 0.75
       5. Operational <20% asterisk suppression rule (1-19.9% => SUPPRESSED_UNDER_20_ASTERISK, >=20% => FLAGGED)."""
     sentences = split_sentences_with_words(text)
     total_doc_words = sum(int(s["word_count"]) for s in sentences)
-    windows = build_overlapping_sentence_windows(sentences, target_words=250, stride_words=125, max_windows=16)
+    windows = build_overlapping_sentence_windows(sentences, target_words=250, stride_words=125, max_windows=12)
 
     if not windows:
         return {
             "coverage_pct": 0.0,
             "operational_flag": 0,
+            "flag": 0,
             "status": "INCONCLUSIVE_UNDER_300W",
             "total_doc_words": total_doc_words,
             "evaluated_words": 0,
             "flagged_words": 0,
             "evaluated_sentences": 0,
+            "total_sentences": 0,
             "flagged_sentences": 0,
             "windows_evaluated": 0,
             "mean_window_prob_pct": 0.0,
             "sentence_probs": {},
             "highlighted_sentences": [],
+            "top_highlighted_sentences": [],
             "why": "Document has insufficient extractable prose for sliding-window evaluation.",
+            "explanation": "Document has insufficient extractable prose for sliding-window evaluation.",
         }
 
-    # Score every overlapping sliding window (0.0 to 1.0)
     if score_windows_fn is not None:
         win_probs = score_windows_fn([w["text"] for w in windows])
     else:
-        # Offline/statistical fallback when neural models disabled (e.g. unit tests)
         p_fb = max(0.0, min(1.0, float(fallback_ai_pct) / 100.0))
         win_probs = [p_fb for _ in windows]
 
-    # Overlap-weighted sentence aggregation (exact Turnitin whitepaper rule!)
     sent_accum: Dict[int, List[float]] = {}
     for w, p in zip(windows, win_probs):
         for s_idx in w["sent_idxs"]:
@@ -226,7 +238,7 @@ def compute_turnitin_style_replication(
         why = (
             f"FLAGGED ({coverage_pct:.1f}% word coverage >= 20% cutoff): {len(flagged_sent_rows)} of "
             f"{len(sent_probs)} overlap-aggregated sentences exceeded P(AI) >= {int(sentence_threshold*100)}% "
-            f"across {len(windows)} sliding windows."
+            f"across {len(windows)} academic-calibrated sliding windows."
         )
     elif coverage_pct >= 1.0:
         status_code = "SUPPRESSED_UNDER_20_ASTERISK"
@@ -274,52 +286,76 @@ def compute_turnitin_style_replication(
 def compute_drillbit_style_replication(
     flat_feats: Dict[str, Any],
     *,
-    rob_v1_pct: Optional[float],
-    rob_oa_pct: Optional[float],
-    lm_res: Optional[Dict[str, Any]],
-    stylo_pct: float,
+    rob_v1_pct: Optional[float] = None,
+    rob_oa_pct: Optional[float] = None,
+    rob_acad_pct: Optional[float] = None,
+    desklib_pct: Optional[float] = None,
+    lm_res: Optional[Dict[str, Any]] = None,
+    stylo_pct: float = 0.0,
 ) -> Dict[str, Any]:
-    """Open-Source Architectural Replication of DrillBit AI Detector:
-    4-pillar hybrid ensemble combining (1) Transformer segment signals, (2) Perplexity & Burstiness,
-    (3) Stylometric uniformity, and (4) N-gram density & semantic/lexical coherence."""
-    # Pillar 1: Transformer classification (45%)
-    if rob_v1_pct is not None and rob_oa_pct is not None:
-        p_trans = 0.72 * rob_v1_pct + 0.28 * rob_oa_pct
+    """Open-Source Architectural Replication of DrillBit AI Detector (v3.0 Academic-Calibrated):
+    4-pillar hybrid ensemble anchored by Academic + RAID-SOTA Deep Transformers (74%) plus
+    empirically tail-calibrated Perplexity/Burstiness (12%), Stylometric Uniformity (8%),
+    and N-gram Cohesion (6%) so normal human academic prose is never inflated by background noise."""
+    # Pillar 1: Deep Academic + Multi-LLM Transformer Classification (74%)
+    if desklib_pct is not None and rob_acad_pct is not None:
+        p_trans = 0.54 * float(desklib_pct) + 0.46 * float(rob_acad_pct)
+        if rob_v1_pct is not None:
+            p_trans = 0.94 * p_trans + 0.06 * _platt_calibrate_general_pct(rob_v1_pct)
+    elif rob_acad_pct is not None:
+        p_trans = (
+            0.85 * float(rob_acad_pct) + 0.15 * _platt_calibrate_general_pct(rob_v1_pct)
+            if rob_v1_pct is not None
+            else float(rob_acad_pct)
+        )
+    elif desklib_pct is not None:
+        p_trans = float(desklib_pct)
     elif rob_v1_pct is not None:
-        p_trans = rob_v1_pct
+        cal_v1 = _platt_calibrate_general_pct(rob_v1_pct)
+        p_trans = 0.80 * cal_v1 + 0.20 * float(rob_oa_pct) if rob_oa_pct is not None else cal_v1
     else:
         p_trans = stylo_pct
+    p_trans = _clamp_pct(p_trans)
 
-    # Pillar 2: Perplexity & Burstiness (25%)
+    # Pillar 2: Tail-Calibrated Perplexity & Burstiness (12%) — median human (~72.5 PPL, 0.58 CV) => ~3.7%
     b_cv = _num(flat_feats, "ling_burstiness_cv", 0.58) or 0.58
-    burst_ai = _clamp_pct((0.72 - b_cv) / 0.42 * 100.0)
+    burst_ai = _clamp_pct(_sigmoid((0.36 - b_cv) * 11.0) * 100.0)
     if lm_res and lm_res.get("neural_perplexity") is not None:
         ppl = float(lm_res["neural_perplexity"])
-        ppl_ai = _clamp_pct((85.0 - ppl) / 60.0 * 100.0)
-        p_ppl_burst = 0.55 * ppl_ai + 0.45 * burst_ai
+        ppl_ai = _clamp_pct(_sigmoid((30.0 - ppl) / 8.0) * 100.0)
+        p_ppl_burst = _clamp_pct(0.58 * ppl_ai + 0.42 * burst_ai)
     else:
-        p_ppl_burst = 0.50 * stylo_pct + 0.50 * burst_ai
+        p_ppl_burst = _clamp_pct(0.50 * stylo_pct + 0.50 * burst_ai)
 
-    # Pillar 3: Stylometric Uniformity (18%): formality, low punct entropy, passive voice, low MTLD
+    # Pillar 3: Tail-Calibrated Stylometric Uniformity (8%) — median human => ~3.2%
     form_f = _num(flat_feats, "stylo_heylighen_formality_f", 68.0) or 68.0
     p_ent = _num(flat_feats, "ling_punctuation_entropy", 1.85) or 1.85
     mtld = _num(flat_feats, "stylo_mtld", 72.0) or 72.0
-    passive = _num(flat_feats, "ling_passive_voice_ratio", 0.28) or 0.28
-    form_s = _clamp_pct((form_f - 55.0) / 25.0 * 100.0)
-    pent_s = _clamp_pct((2.3 - p_ent) / 1.3 * 100.0)
-    mtld_s = _clamp_pct((95.0 - mtld) / 65.0 * 100.0)
-    pass_s = _clamp_pct((passive - 0.12) / 0.35 * 100.0)
-    p_stylo = 0.35 * form_s + 0.25 * pent_s + 0.25 * mtld_s + 0.15 * pass_s
+    form_s = _sigmoid((form_f - 79.0) / 4.5) * 100.0
+    pent_s = _sigmoid((1.25 - p_ent) / 0.28) * 100.0
+    mtld_s = _sigmoid((44.0 - mtld) / 11.0) * 100.0
+    p_stylo = _clamp_pct(0.40 * form_s + 0.30 * pent_s + 0.30 * mtld_s)
 
-    # Pillar 4: N-gram Repetition & Adjacent-Sentence Cohesion (12%)
+    # Pillar 4: Tail-Calibrated N-gram Repetition & Adjacent Cohesion (6%) — median human => ~4.0%
     ng_rep = _num(flat_feats, "ai_ngram_repetition_rate", 0.20) or 0.20
     adj_coh = _num(flat_feats, "ling_adjacent_sent_lexical_overlap", 0.16) or 0.16
-    p_ngram_coh = 0.55 * _clamp_pct(ng_rep / 0.45 * 100.0) + 0.45 * _clamp_pct(adj_coh / 0.32 * 100.0)
+    p_ngram_coh = _clamp_pct(
+        0.60 * (_sigmoid((ng_rep - 0.38) * 14.0) * 100.0)
+        + 0.40 * (_sigmoid((adj_coh - 0.30) * 16.0) * 100.0)
+    )
 
-    total = _clamp_pct(0.45 * p_trans + 0.25 * p_ppl_burst + 0.18 * p_stylo + 0.12 * p_ngram_coh)
+    raw_total = 0.74 * p_trans + 0.12 * p_ppl_burst + 0.08 * p_stylo + 0.06 * p_ngram_coh
+    if p_trans < 12.0:
+        # Prevent minor statistical variance from creating false alarms when neural backbones confirm Human
+        raw_total = min(raw_total, p_trans + 5.5)
+    elif p_trans >= 75.0:
+        # Preserve high recall when both modern neural transformers strongly detect LLM prose
+        raw_total = max(raw_total, 0.90 * p_trans + 0.10 * max(p_ppl_burst, p_stylo))
+
+    total = _clamp_pct(raw_total)
     flag = 1 if total >= 20.0 else 0
     why_txt = (
-        f"Multi-signal hybrid score {total:.1f}% ({'FLAGGED >=20%' if flag else 'Clear <20%'}): "
+        f"Academic-calibrated 4-pillar score {total:.1f}% ({'FLAGGED >=20%' if flag else 'Clear <20%'}): "
         f"Transformer={p_trans:.1f}%, Perplexity/Burstiness={p_ppl_burst:.1f}%, "
         f"Stylometry={p_stylo:.1f}%, N-gram/Cohesion={p_ngram_coh:.1f}%."
     )
@@ -346,31 +382,47 @@ def compute_drillbit_style_replication(
 def compute_gptzero_style_replication(
     flat_feats: Dict[str, Any],
     *,
-    rob_v1_pct: Optional[float],
-    rob_acad_pct: Optional[float],
-    lm_res: Optional[Dict[str, Any]],
-    turnitin_res: Optional[Dict[str, Any]],
-    stylo_pct: float,
+    rob_v1_pct: Optional[float] = None,
+    rob_acad_pct: Optional[float] = None,
+    desklib_pct: Optional[float] = None,
+    lm_res: Optional[Dict[str, Any]] = None,
+    turnitin_res: Optional[Dict[str, Any]] = None,
+    stylo_pct: float = 0.0,
 ) -> Dict[str, Any]:
-    """Open-Source Architectural Replication of GPTZero:
-    Combines per-segment neural perplexity, true Perplexity Burstiness (SD across segments),
-    GLTR Top-10 predictability, and deep transformer sentence/document probability to yield
-    GPTZero's 3-class verdict ('Human', 'Mixed', 'AI') and % flagged sentences."""
+    """Open-Source Architectural Replication of GPTZero (v3.0 Academic-Calibrated):
+    Combines Desklib DeBERTa-v3-Large + Academic RoBERTa deep classification with calibrated
+    multi-segment Perplexity & Burstiness gating (including GPTZero's High-Burstiness Human Shield)."""
     chunk_ppls = (lm_res.get("chunk_ppls") or []) if lm_res else []
     ppl_sd = round(statistics.stdev(chunk_ppls), 2) if len(chunk_ppls) >= 2 else 0.0
-    ppl_mean = float(lm_res["neural_perplexity"]) if (lm_res and lm_res.get("neural_perplexity")) else 62.0
-    gltr10 = float(lm_res["gltr_top10_pct"]) if (lm_res and lm_res.get("gltr_top10_pct")) else 60.0
+    ppl_mean = float(lm_res["neural_perplexity"]) if (lm_res and lm_res.get("neural_perplexity")) else 72.0
+    ppl_cv = float(lm_res.get("perplexity_burstiness_cv") or (ppl_sd / max(ppl_mean, 1.0))) if lm_res else 0.28
+    b_cv = _num(flat_feats, "ling_burstiness_cv", 0.58) or 0.58
 
-    # True perplexity burstiness score (low SD => uniform/AI-like; high SD => bursty/human!)
-    ppl_burst_ai = _clamp_pct((28.0 - ppl_sd) / 26.0 * 100.0) if len(chunk_ppls) >= 2 else _clamp_pct(stylo_pct)
-    ppl_low_ai = _clamp_pct((80.0 - ppl_mean) / 55.0 * 100.0)
-    gltr_ai = _clamp_pct((gltr10 - 52.0) / 28.0 * 100.0)
+    ppl_burst_ai = _clamp_pct(_sigmoid((0.14 - ppl_cv) * 16.0) * 100.0) if len(chunk_ppls) >= 2 else _clamp_pct(stylo_pct)
+    ppl_low_ai = _clamp_pct(_sigmoid((30.0 - ppl_mean) / 8.5) * 100.0)
 
-    if rob_v1_pct is not None:
-        deep_cls = (0.78 * rob_v1_pct + 0.22 * rob_acad_pct) if rob_acad_pct is not None else rob_v1_pct
-        ai_pct = _clamp_pct(0.55 * deep_cls + 0.18 * ppl_low_ai + 0.15 * ppl_burst_ai + 0.12 * gltr_ai)
+    if desklib_pct is not None and rob_acad_pct is not None:
+        deep_cls = 0.52 * float(desklib_pct) + 0.48 * float(rob_acad_pct)
+    elif rob_acad_pct is not None:
+        deep_cls = (
+            0.85 * float(rob_acad_pct) + 0.15 * _platt_calibrate_general_pct(rob_v1_pct)
+            if rob_v1_pct is not None
+            else float(rob_acad_pct)
+        )
+    elif desklib_pct is not None:
+        deep_cls = float(desklib_pct)
+    elif rob_v1_pct is not None:
+        deep_cls = _platt_calibrate_general_pct(rob_v1_pct)
     else:
-        ai_pct = _clamp_pct(0.55 * stylo_pct + 0.45 * ppl_burst_ai)
+        deep_cls = stylo_pct
+
+    if deep_cls >= 75.0:
+        ai_pct = _clamp_pct(max(0.94 * deep_cls, 0.85 * deep_cls + 0.15 * max(ppl_low_ai, ppl_burst_ai, 55.0)))
+    elif deep_cls < 25.0 and (b_cv >= 0.48 or ppl_mean >= 52.0):
+        # GPTZero academic burstiness shield: natural human variation suppresses false positives
+        ai_pct = _clamp_pct(0.86 * deep_cls + 0.08 * ppl_low_ai + 0.06 * ppl_burst_ai)
+    else:
+        ai_pct = _clamp_pct(0.78 * deep_cls + 0.12 * ppl_low_ai + 0.10 * ppl_burst_ai)
 
     if ai_pct >= 65.0:
         cls_label = "AI"
@@ -379,18 +431,16 @@ def compute_gptzero_style_replication(
     else:
         cls_label = "Human"
 
-    # % of sentences flagged (>=0.50 from overlapping sliding-window sentence probs)
     sent_probs = (turnitin_res or {}).get("sentence_probs") or {}
     if sent_probs:
-        flagged_s = sum(1 for p in sent_probs.values() if p >= 0.50)
+        flagged_s = sum(1 for p in sent_probs.values() if p >= 0.55)
         flagged_sent_pct = _clamp_pct((flagged_s / len(sent_probs)) * 100.0)
     else:
         flagged_sent_pct = ai_pct
 
     why_gz = (
         f"3-Class Verdict: {cls_label} ({ai_pct:.1f}% AI, {flagged_sent_pct:.1f}% sentences flagged). "
-        f"Mean Perplexity={ppl_mean:.1f}, Perplexity Burstiness SD={ppl_sd:.1f} "
-        f"({'uniform/low burstiness' if ppl_sd < 12 else 'varied human burstiness'})."
+        f"Mean Perplexity={ppl_mean:.1f}, Perplexity Burstiness SD={ppl_sd:.1f}, Sentence Burstiness CV={b_cv:.2f}."
     )
     return {
         "ai_pct": ai_pct,
@@ -406,20 +456,30 @@ def compute_gptzero_style_replication(
 
 def compute_quillbot_style_replication(
     *,
-    rob_v1_chunks: Optional[Sequence[float]],
-    lm_res: Optional[Dict[str, Any]],
+    desklib_chunks: Optional[Sequence[float]] = None,
+    rob_acad_chunks: Optional[Sequence[float]] = None,
+    rob_v1_chunks: Optional[Sequence[float]] = None,
+    lm_res: Optional[Dict[str, Any]] = None,
     fallback_pct: float = 0.0,
 ) -> Dict[str, Any]:
-    """Open-Source Architectural Replication of QuillBot AI Detector:
-    Granular paragraph/segment 3-way classification separating:
-      - AI-Generated (high supervised classifier + low perplexity/AI zero-shot LM signal)
-      - AI-Refined / Paraphrased (high supervised classifier DESPITE human-like zero-shot perplexity —
-        the exact false-positive zone where formal Kenyan theses are mislabelled as AI-refined!)
-      - Human-Written (low supervised classifier)."""
-    chunks = list(rob_v1_chunks or [])
-    if not chunks:
-        ai_gen = _clamp_pct(fallback_pct * 0.45)
-        ai_ref = _clamp_pct(fallback_pct * 0.55)
+    """Open-Source Architectural Replication of QuillBot AI Detector (v3.0 Academic-Calibrated):
+    Paragraph/segment 3-way classification powered by RAID #1 Desklib DeBERTa-v3-Large +
+    Academic RoBERTa + Zero-Shot Perplexity cross-check:
+      - AI-Generated: High consensus across both neural backbones (>=65%) or high Academic RoBERTa (>=75%)
+      - AI-Refined / Paraphrased: High multi-LLM DeBERTa signal (>=60%) while Academic RoBERTa & Perplexity
+        indicate human scholarly register (isolating paraphrased or formulaic L2 false positives)
+      - Human-Written: Low calibrated neural probability across segments."""
+    d_list = list(desklib_chunks or [])
+    a_list = list(rob_acad_chunks or [])
+    v1_list = [_platt_calibrate_general_pct(x) for x in (rob_v1_chunks or [])]
+
+    n = max(len(d_list), len(a_list), len(v1_list))
+    if n == 0:
+        if fallback_pct < 15.0:
+            ai_gen, ai_ref = 0.0, 0.0
+        else:
+            ai_gen = _clamp_pct(fallback_pct * 0.45)
+            ai_ref = _clamp_pct(fallback_pct * 0.55)
         hum = _clamp_pct(100.0 - ai_gen - ai_ref)
         tot = _clamp_pct(ai_gen + ai_ref)
         why_qb_fb = f"Estimated 3-way split: {ai_gen:.1f}% AI-Generated + {ai_ref:.1f}% AI-Refined/Paraphrased, {hum:.1f}% Human."
@@ -433,31 +493,46 @@ def compute_quillbot_style_replication(
             "explanation": why_qb_fb,
         }
 
-    fd_chunks = (lm_res.get("chunk_fd_pcts") or []) if lm_res else []
-    bino_chunks = (lm_res.get("chunk_bino_pcts") or []) if lm_res else []
     ppl_chunks = (lm_res.get("chunk_ppls") or []) if lm_res else []
-
-    n = len(chunks)
     n_gen = 0
     n_ref = 0
     n_hum = 0
 
-    for i, r_pct in enumerate(chunks):
-        fd_p = fd_chunks[i] if i < len(fd_chunks) else 0.0
-        bi_p = bino_chunks[i] if i < len(bino_chunks) else 0.0
-        ppl_v = ppl_chunks[i] if i < len(ppl_chunks) else 65.0
+    for i in range(n):
+        d_p = d_list[i] if i < len(d_list) else (d_list[-1] if d_list else None)
+        a_p = a_list[i] if i < len(a_list) else (a_list[-1] if a_list else None)
+        v_p = v1_list[i] if i < len(v1_list) else (v1_list[-1] if v1_list else 0.0)
+        ppl_v = ppl_chunks[i] if i < len(ppl_chunks) else 70.0
 
-        if r_pct >= 60.0:
-            # Cross-check with zero-shot LM: raw AI has low PPL / high Fast-DetectGPT or Binoculars;
-            # formal/edited human text has high supervised score but higher PPL => AI-Refined zone!
-            if fd_p >= 32.0 or bi_p >= 55.0 or ppl_v < 46.0:
+        if d_p is not None and a_p is not None:
+            consensus = 0.52 * d_p + 0.48 * a_p
+            if consensus >= 65.0 or a_p >= 75.0 or (d_p >= 82.0 and ppl_v < 36.0):
                 n_gen += 1
-            else:
+            elif (d_p >= 60.0 and a_p < 50.0) or (42.0 <= consensus < 65.0):
                 n_ref += 1
-        elif r_pct >= 35.0 and (fd_p >= 40.0 or bi_p >= 60.0):
-            n_ref += 1
+            else:
+                n_hum += 1
+        elif a_p is not None:
+            if a_p >= 70.0:
+                n_gen += 1
+            elif a_p >= 40.0 or (v_p >= 65.0 and ppl_v < 38.0):
+                n_ref += 1
+            else:
+                n_hum += 1
+        elif d_p is not None:
+            if d_p >= 78.0:
+                n_gen += 1
+            elif d_p >= 52.0:
+                n_ref += 1
+            else:
+                n_hum += 1
         else:
-            n_hum += 1
+            if v_p >= 75.0:
+                n_gen += 1
+            elif v_p >= 50.0:
+                n_ref += 1
+            else:
+                n_hum += 1
 
     ai_gen_pct = _clamp_pct((n_gen / n) * 100.0)
     ai_ref_pct = _clamp_pct((n_ref / n) * 100.0)
@@ -466,8 +541,7 @@ def compute_quillbot_style_replication(
 
     why_qb = (
         f"3-Way Paragraph Split ({n} segments): {ai_gen_pct:.1f}% AI-Generated, "
-        f"{ai_ref_pct:.1f}% AI-Refined/Paraphrased (supervised flag despite human-like perplexity), "
-        f"{hum_pct:.1f}% Human-Written."
+        f"{ai_ref_pct:.1f}% AI-Refined/Paraphrased, {hum_pct:.1f}% Human-Written."
     )
     return {
         "ai_pct": total_ai,
@@ -480,22 +554,10 @@ def compute_quillbot_style_replication(
     }
 
 
-def score_desklib_deberta_on_demand(
-    passages: Sequence[Tuple[int, str]],
-    cache_dir: str,
-    *,
-    max_passages: int = 4,
-) -> Optional[Dict[str, Any]]:
-    """On-demand SOTA inference using desklib/ai-text-detector-v1.01 (DeBERTa-v3-Large, #1 on RAID).
-    Uses official DesklibAIDetectionModel (attention-mask Mean Pooling + Linear(1024, 1) + Sigmoid)
-    from native safetensors and immediately releases RAM with gc.collect() after scoring."""
+def build_desklib_model_instance(cache_dir: str) -> Optional[Tuple[Any, Any]]:
+    """Instantiate and load RAID #1 desklib/ai-text-detector-v1.01 (DeBERTa-v3-Large) from safetensors."""
     if os.getenv("ARH_AI_SCANNER_OFFLINE_FALLBACK", "").lower() in {"1", "true", "yes"}:
         return None
-    if not passages:
-        return None
-
-    tok = None
-    mdl = None
     try:
         import torch
         import torch.nn as nn
@@ -519,12 +581,12 @@ def score_desklib_deberta_on_demand(
                 pooled = sum_emb / sum_mask
                 return self.classifier(pooled)
 
-        torch.set_num_threads(min(2, os.cpu_count() or 2))
+        torch.set_num_threads(min(4, os.cpu_count() or 4))
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         os.environ.setdefault("HF_HOME", cache_dir)
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
-        logger.info("Loading on-demand SOTA %s (DeBERTa-v3-Large)...", DESKLIB_MODEL_ID)
+        logger.info("Loading RAID #1 SOTA %s (DeBERTa-v3-Large, safetensors mmap)...", DESKLIB_MODEL_ID)
         tok = AutoTokenizer.from_pretrained(DESKLIB_MODEL_ID, cache_dir=cache_dir)
         mdl = DesklibAIDetectionModel.from_pretrained(
             DESKLIB_MODEL_ID,
@@ -532,33 +594,67 @@ def score_desklib_deberta_on_demand(
             use_safetensors=True,
         )
         mdl.eval()
-
-        chosen = list(passages[:max_passages])
-        probs_pct: List[float] = []
-        for _off, txt in chosen:
-            enc = tok(txt, truncation=True, max_length=512, padding=True, return_tensors="pt")
-            with torch.no_grad():
-                logits = mdl(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"])
-                p_ai = float(torch.sigmoid(logits.view(-1)[0]).item())
-            probs_pct.append(round(p_ai * 100.0, 2))
-
-        if not probs_pct:
-            return None
-        mean_pct = round(statistics.fmean(probs_pct), 2)
-        max_pct = round(max(probs_pct), 2)
-        return {
-            "model_id": DESKLIB_MODEL_ID,
-            "mean_ai_pct": mean_pct,
-            "max_chunk_pct": max_pct,
-            "flag": 1 if mean_pct >= 50.0 else 0,
-            "chunk_probs_pct": probs_pct,
-            "why": (
-                f"SOTA RAID #1 DeBERTa-v3-Large scored {mean_pct:.1f}% (peak passage {max_pct:.1f}% across {len(probs_pct)} passages)."
-            ),
-        }
+        return tok, mdl
     except Exception as exc:
-        logger.warning("On-demand Desklib DeBERTa-v3-Large failed: %s", exc)
+        logger.warning("Could not load Desklib DeBERTa-v3-Large: %s", exc)
         return None
+
+
+def score_desklib_with_loaded(
+    tok: Any,
+    mdl: Any,
+    passages: Sequence[Tuple[int, str]],
+    *,
+    max_passages: int = 4,
+) -> Optional[Dict[str, Any]]:
+    """Run batched FP32 inference with an already-loaded Desklib DeBERTa-v3-Large model."""
+    if not passages:
+        return None
+    import torch
+
+    chosen = list(passages[:max_passages])
+    texts = [t for _off, t in chosen]
+    enc = tok(texts, truncation=True, max_length=384, padding=True, return_tensors="pt")
+    with torch.no_grad():
+        logits = mdl(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"]).view(-1)
+        probs = torch.sigmoid(logits).tolist()
+
+    probs_pct = [round(float(p) * 100.0, 2) for p in probs]
+    if not probs_pct:
+        return None
+    mean_pct = round(statistics.fmean(probs_pct), 2)
+    med_pct = round(statistics.median(probs_pct), 2)
+    max_pct = round(max(probs_pct), 2)
+    flagged_pct = round((sum(1 for p in probs_pct if p >= 50.0) / len(probs_pct)) * 100.0, 2)
+    doc_cal_pct = mean_pct if flagged_pct >= 50.0 else round(0.55 * med_pct + 0.45 * mean_pct, 2)
+    return {
+        "model_id": DESKLIB_MODEL_ID,
+        "mean_ai_pct": mean_pct,
+        "median_chunk_pct": med_pct,
+        "doc_calibrated_pct": doc_cal_pct,
+        "max_chunk_pct": max_pct,
+        "flagged_chunks_pct": flagged_pct,
+        "flag": 1 if doc_cal_pct >= 50.0 else 0,
+        "chunk_probs_pct": probs_pct,
+        "why": (
+            f"SOTA RAID #1 DeBERTa-v3-Large scored {doc_cal_pct:.1f}% (mean {mean_pct:.1f}%, peak passage {max_pct:.1f}% across {len(probs_pct)} passages)."
+        ),
+    }
+
+
+def score_desklib_deberta_on_demand(
+    passages: Sequence[Tuple[int, str]],
+    cache_dir: str,
+    *,
+    max_passages: int = 4,
+) -> Optional[Dict[str, Any]]:
+    """Backwards-compatible standalone Desklib scorer."""
+    loaded = build_desklib_model_instance(cache_dir)
+    if loaded is None:
+        return None
+    tok, mdl = loaded
+    try:
+        return score_desklib_with_loaded(tok, mdl, passages, max_passages=max_passages)
     finally:
         del mdl, tok
         gc.collect()

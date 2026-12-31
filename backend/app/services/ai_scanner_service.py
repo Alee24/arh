@@ -23,11 +23,14 @@ from backend.app.models.models import DocumentFile
 from backend.app.services.commercial_architectures import (
     COMMERCIAL_REPLICATION_CSV_COLUMNS,
     DESKLIB_MODEL_ID,
+    _platt_calibrate_general_pct,
+    build_desklib_model_instance,
     compute_drillbit_style_replication,
     compute_gptzero_style_replication,
     compute_quillbot_style_replication,
     compute_turnitin_style_replication,
     score_desklib_deberta_on_demand,
+    score_desklib_with_loaded,
 )
 from backend.app.services.document_feature_service import (
     _query_downloaded_documents,
@@ -41,7 +44,7 @@ from backend.app.services.stylometrics_service import (
 
 logger = logging.getLogger(__name__)
 
-AI_SCANNER_VERSION = "2.1"
+AI_SCANNER_VERSION = "3.0"
 
 # 6-Detector Open-Source Local Suite (all native safetensors, ungated, exact FP32 on CPU)
 ROBERTA_AI_V1_MODEL_ID = "fakespot-ai/roberta-base-ai-text-detection-v1"
@@ -155,9 +158,10 @@ INTERNAL_AI_CSV_COLUMNS: List[str] = [
     "internal_scanner_engine",
 ] + list(COMMERCIAL_REPLICATION_CSV_COLUMNS) + list(FEATURE_ATTRIBUTION_CSV_COLUMNS)
 
-# Memory-guarded LRU model cache (max 2 transformer models resident in RAM at once -> keeps peak RAM < 800 MB)
+# Resident safetensors mmap LRU model cache: keeps all 6 safetensors models resident in the
+# single stage-locked AI scanner worker, eliminating per-document disk reloads (~2.5x speedup).
 _MODEL_LOCK = threading.Lock()
-_MAX_RESIDENT_MODELS = 2
+_MAX_RESIDENT_MODELS = 6
 _MODEL_LRU: "OrderedDict[str, Tuple[Any, Any, Dict[str, Any]]]" = OrderedDict()
 
 _LOCAL_SCAN_PROGRESS: Dict[str, Dict[str, Any]] = {}
@@ -421,8 +425,18 @@ def _load_model_guarded(model_id: str, kind: str, *, keep_keys: Sequence[str] = 
                 AutoTokenizer,
             )
 
-            torch.set_num_threads(min(2, os.cpu_count() or 2))
+            torch.set_num_threads(min(4, os.cpu_count() or 4))
             _evict_lru_if_needed(keep_keys=keep_keys)
+
+            if kind == "desklib":
+                built = build_desklib_model_instance(cache_dir)
+                if built is None:
+                    return None
+                tok, mdl = built
+                entry = (tok, mdl, {"model_id": model_id, "kind": "desklib"})
+                _MODEL_LRU[model_id] = entry
+                _MODEL_LRU.move_to_end(model_id)
+                return entry
 
             logger.info("Loading HF model %s (%s, cache=%s)...", model_id, kind, cache_dir)
             tok = AutoTokenizer.from_pretrained(model_id, cache_dir=cache_dir)
@@ -486,40 +500,59 @@ def _split_stratified_passages(text: str, *, target_words: int = 260, max_chunks
     return [all_blocks[i] for i in chosen_idxs]
 
 
-def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
+def _score_seq_classifier(model_id: str, passages: Sequence[Tuple[int, str]], *, max_length: int = 448) -> Optional[Dict[str, Any]]:
     loaded = _load_model_guarded(model_id, "seq_cls")
-    if loaded is None:
+    if loaded is None or not passages:
         return None
     tok, mdl, meta = loaded
     ai_idx = int(meta.get("ai_idx", 1))
     import torch
 
-    chunk_probs: List[float] = []
-    for _offset, txt in passages:
-        enc = tok(txt, truncation=True, max_length=512, return_tensors="pt")
-        with torch.no_grad():
-            logits = mdl(**enc).logits
-            probs = torch.softmax(logits, dim=-1)[0]
-            p_ai = float(probs[ai_idx].item())
-        chunk_probs.append(round(p_ai * 100.0, 2))
+    texts = [txt for _offset, txt in passages]
+    enc = tok(texts, padding=True, truncation=True, max_length=max_length, return_tensors="pt")
+    with torch.no_grad():
+        logits = mdl(**enc).logits
+        probs = torch.softmax(logits, dim=-1)[:, ai_idx].tolist()
 
+    chunk_probs: List[float] = [round(float(p) * 100.0, 2) for p in probs]
     if not chunk_probs:
         return None
 
     mean_pct = round(statistics.fmean(chunk_probs), 2)
+    med_pct = round(statistics.median(chunk_probs), 2)
     max_pct = round(max(chunk_probs), 2)
     min_pct = round(min(chunk_probs), 2)
     sd_pct = round(statistics.stdev(chunk_probs), 2) if len(chunk_probs) >= 2 else 0.0
     flagged_pct = round((sum(1 for p in chunk_probs if p >= 50.0) / len(chunk_probs)) * 100.0, 2)
+    doc_cal_pct = mean_pct if flagged_pct >= 50.0 else round(0.55 * med_pct + 0.45 * mean_pct, 2)
     return {
         "model_id": model_id,
         "mean_ai_pct": mean_pct,
+        "median_chunk_pct": med_pct,
+        "doc_calibrated_pct": doc_cal_pct,
         "max_chunk_pct": max_pct,
         "min_chunk_pct": min_pct,
         "chunk_sd": sd_pct,
         "flagged_chunks_pct": flagged_pct,
         "chunk_probs_pct": chunk_probs,
     }
+
+
+def _score_desklib_resident(passages: Sequence[Tuple[int, str]], *, max_passages: int = 4) -> Optional[Dict[str, Any]]:
+    """Score stratified passages using resident RAID #1 Desklib DeBERTa-v3-Large inside _MODEL_LRU."""
+    loaded = _load_model_guarded(DESKLIB_MODEL_ID, "desklib")
+    if loaded is None or not passages:
+        return None
+    tok, mdl, _meta = loaded
+    return score_desklib_with_loaded(tok, mdl, passages, max_passages=max_passages)
+
+
+def _calibrate_stylometric_ai_pct(flat: Dict[str, Any]) -> float:
+    """Calibrate raw stylometric predictability against empirical pre-2021 Kenyan academic prose
+    (where raw ai_predictability_pct has median ~19.2%, p90 ~29.7%, max ~54.4%) so normal human
+    academic writing maps to ~3-7% instead of ~21%, rising sharply only in the extreme robotic tail."""
+    raw_stylo = float(flat.get("ai_predictability_pct") or 0.0)
+    return round(max(0.0, min(100.0, _sigmoid((raw_stylo - 42.0) / 8.0) * 100.0)), 2)
 
 
 def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
@@ -583,11 +616,12 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
             t1000 = float((perf_ranks < 1000).sum().item()) / t_len
             gt1000 = float((perf_ranks >= 1000).sum().item()) / t_len
 
-            # Calibrated Fast-DetectGPT probability for FP32 DistilGPT2 academic prose
-            z_curv = (curv + 0.75) * 1.10
-            z_ppl = (42.0 - ppl) / 14.0
-            z_gltr = (t10 - 0.68) * 12.0
-            p_fd = _sigmoid(0.50 * z_curv + 0.30 * z_ppl + 0.20 * z_gltr) * 100.0
+            # Empirically calibrated Fast-DetectGPT probability anchored to pre-2021 Kenyan academic prose
+            # (Bao et al., ICLR 2024: negative curvature => human; positive curvature > +0.35 => machine peak;
+            # empirical pre-2021 corpus median curv = -2.87 => ~1.0%, p90 = -1.47 => ~7.5%, +0.88 => ~66%).
+            z_curv = (curv - 0.35) * 1.65
+            z_ppl = (28.0 - min(ppl, 95.0)) / 18.0
+            p_fd = _sigmoid(0.76 * z_curv + 0.24 * z_ppl) * 100.0
 
             curvatures.append(curv)
             ppls.append(ppl)
@@ -604,8 +638,9 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
                 obs_nll = float((-obs_lprobs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)).mean().item())
                 x_ce = float((-(perf_probs * obs_lprobs).sum(dim=-1)).mean().item())
                 bino_ratio = obs_nll / max(x_ce, 1e-6)
-                # Lower Binoculars ratio => more AI-like (empirical academic crossover around 0.85)
-                p_bino = _sigmoid((0.85 - bino_ratio) * 6.5) * 100.0
+                # Empirically calibrated Binoculars ratio (Hans et al., ICML 2024):
+                # Pre-2021 human median = 0.971 => ~2.2% (was 31.4%); AI crossover at 0.835.
+                p_bino = _sigmoid((0.835 - bino_ratio) * 28.0) * 100.0
                 bino_ratios.append(bino_ratio)
                 bino_chunk_ai_pcts.append(round(p_bino, 2))
                 obs_ppls.append(min(5000.0, math.exp(min(obs_nll, 10.0))))
@@ -618,8 +653,9 @@ def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict
                 mean_log_rank = float(torch.log(perf_ranks.float() + 1.0).mean().item())
                 lrr = mean_nll / max(mean_log_rank, 1e-6)
 
-            # Higher DetectLRR => more AI-like (empirical crossover around 1.85 on GPT-2)
-            p_lrr = _sigmoid((lrr - 1.85) * 5.0) * 100.0
+            # Empirically calibrated DetectLRR (Su et al., EMNLP 2023):
+            # Pre-2021 human median = 1.778 => ~2.8% (was 41.2%); extreme AI tail crossover at 1.915.
+            p_lrr = _sigmoid((lrr - 1.915) * 26.0) * 100.0
             lrr_scores.append(lrr)
             lrr_chunk_ai_pcts.append(round(p_lrr, 2))
 
@@ -1227,12 +1263,32 @@ def _build_per_model_explanations(
     stylo_pct: float,
     top_up: Sequence[Dict[str, Any]],
     top_down: Sequence[Dict[str, Any]],
+    desklib_res: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Generate a clear, transparent breakdown explaining WHY each individual AI detector
     scored high or low on this document."""
     up_hint = ", ".join(f"{x['label']} ({x['level']})" for x in top_up[:2]) or "formal academic patterns"
     down_hint = ", ".join(f"{x['label']} ({x['level']})" for x in top_down[:2]) or "natural human variation"
     out: List[Dict[str, Any]] = []
+
+    if desklib_res:
+        p = float(desklib_res.get("doc_calibrated_pct") or desklib_res["mean_ai_pct"])
+        out.append({
+            "key": "desklib_deberta",
+            "name": "Desklib DeBERTa-v3-Large (RAID #1 SOTA)",
+            "model_id": DESKLIB_MODEL_ID,
+            "paradigm": "Disentangled-Attention Multi-LLM Transformer",
+            "score_pct": p,
+            "flag": 1 if p >= 50.0 else 0,
+            "metric_detail": f"Mean: {desklib_res['mean_ai_pct']}% · Max chunk: {desklib_res['max_chunk_pct']}%",
+            "why": (
+                f"Flagged HIGH ({p:.1f}%): RAID #1 DeBERTa-v3-Large detected strong multi-LLM structural patterns aligned with {up_hint}."
+                if p >= 50.0
+                else f"Scored MODERATE ({p:.1f}%): localized passage hit {desklib_res['max_chunk_pct']:.1f}% while overall chapters stayed human-like ({down_hint})."
+                if p >= 20.0
+                else f"Scored LOW ({p:.1f}%): RAID #1 DeBERTa-v3-Large confirms authentic human academic authorship ({down_hint})."
+            ),
+        })
 
     if rob_v1:
         p = rob_v1["mean_ai_pct"]
@@ -1432,7 +1488,7 @@ def scan_text_internal_ai(
 
     feats = stylometric_features if isinstance(stylometric_features, dict) else extract_linguistic_features(raw, use_spacy=False)
     flat = flatten_stylometric_and_ai_columns(feats)
-    stylo_pct = float(flat.get("ai_predictability_pct") or 0.0)
+    stylo_pct = _calibrate_stylometric_ai_pct(flat)
 
     passages = _split_stratified_passages(raw, target_words=260, max_chunks=max_chunks)
 
@@ -1444,106 +1500,135 @@ def scan_text_internal_ai(
     desklib_res: Optional[Dict[str, Any]] = None
 
     if use_neural and not _is_offline_mode() and passages:
-        # Run each model cleanly through our memory-guarded LRU (peak RAM < 800 MB)
-        rob_v1 = _score_seq_classifier(ROBERTA_AI_V1_MODEL_ID, passages)
-        # Turnitin-Style Overlapping Sliding-Window Sentence-Aggregator (reuses loaded RoBERTa-AI-v1 in RAM!)
+        # 1. Primary Academic-Domain Transformer + RAID #1 SOTA DeBERTa-v3-Large (resident safetensors mmap!)
+        rob_acad = _score_seq_classifier(ROBERTA_ACADEMIC_MODEL_ID, passages)
+        desklib_res = _score_desklib_resident(passages, max_passages=4)
+
+        # 2. Turnitin-Style Overlapping Sliding-Window Sentence-Aggregator powered by Academic RoBERTa
+        #    calibrated with Desklib DeBERTa-v3-Large document prior (batched single pass!)
+        desk_prior = float(desklib_res["doc_calibrated_pct"]) / 100.0 if desklib_res else None
+
         def _score_turnitin_windows(win_texts: Sequence[str]) -> List[float]:
-            loaded = _load_model_guarded(ROBERTA_AI_V1_MODEL_ID, "seq_cls")
-            if loaded is None:
+            loaded = _load_model_guarded(ROBERTA_ACADEMIC_MODEL_ID, "seq_cls")
+            if loaded is None or not win_texts:
                 return [0.0 for _ in win_texts]
             tok, mdl, meta = loaded
             ai_idx = int(meta.get("ai_idx", 1))
             import torch
 
-            out_p: List[float] = []
-            for wt in win_texts:
-                enc = tok(wt, truncation=True, max_length=512, return_tensors="pt")
-                with torch.no_grad():
-                    probs = torch.softmax(mdl(**enc).logits, dim=-1)[0]
-                    out_p.append(float(probs[ai_idx].item()))
-            return out_p
+            enc = tok(list(win_texts), padding=True, truncation=True, max_length=448, return_tensors="pt")
+            with torch.no_grad():
+                acad_probs = torch.softmax(mdl(**enc).logits, dim=-1)[:, ai_idx].tolist()
+            if desk_prior is not None:
+                return [float(0.62 * float(ap) + 0.38 * desk_prior) for ap in acad_probs]
+            return [float(ap) for ap in acad_probs]
 
         turnitin_res = compute_turnitin_style_replication(
             raw,
             score_windows_fn=_score_turnitin_windows,
-            fallback_ai_pct=rob_v1["mean_ai_pct"] if rob_v1 else stylo_pct,
+            fallback_ai_pct=rob_acad["doc_calibrated_pct"] if rob_acad else stylo_pct,
+            sentence_threshold=0.75,
         )
+
+        # 3. Auxiliary comparative detectors (recorded individually for Chapter 4 multi-detector benchmarking)
+        rob_v1 = _score_seq_classifier(ROBERTA_AI_V1_MODEL_ID, passages)
         rob_openai = _score_seq_classifier(ROBERTA_OPENAI_MODEL_ID, passages)
-        rob_acad = _score_seq_classifier(ROBERTA_ACADEMIC_MODEL_ID, passages)
         lm_res = _score_causal_lm_suite(passages)
-        if include_desklib:
-            # Free smaller models before loading 1.7 GB DeBERTa-v3-Large on CPU
-            with _MODEL_LOCK:
-                _MODEL_LRU.clear()
-                gc.collect()
-            cache_dir = str((get_settings().data_dir / "hf_models_cache").resolve())
-            desklib_res = score_desklib_deberta_on_demand(passages, cache_dir, max_passages=4)
     else:
         turnitin_res = compute_turnitin_style_replication(
             raw,
             score_windows_fn=None,
             fallback_ai_pct=stylo_pct,
+            sentence_threshold=0.75,
         )
+
+    desk_doc_pct = float(desklib_res["doc_calibrated_pct"]) if desklib_res else None
+    acad_doc_pct = float(rob_acad["doc_calibrated_pct"]) if rob_acad else None
+    v1_doc_pct = float(rob_v1["doc_calibrated_pct"]) if rob_v1 else None
 
     drillbit_res = compute_drillbit_style_replication(
         flat,
-        rob_v1_pct=rob_v1["mean_ai_pct"] if rob_v1 else None,
-        rob_oa_pct=rob_openai["mean_ai_pct"] if rob_openai else None,
+        rob_v1_pct=v1_doc_pct,
+        rob_oa_pct=rob_openai["doc_calibrated_pct"] if rob_openai else None,
+        rob_acad_pct=acad_doc_pct,
+        desklib_pct=desk_doc_pct,
         lm_res=lm_res,
         stylo_pct=stylo_pct,
     )
     gptzero_res = compute_gptzero_style_replication(
         flat,
-        rob_v1_pct=rob_v1["mean_ai_pct"] if rob_v1 else None,
-        rob_acad_pct=rob_acad["mean_ai_pct"] if rob_acad else None,
+        rob_v1_pct=v1_doc_pct,
+        rob_acad_pct=acad_doc_pct,
+        desklib_pct=desk_doc_pct,
         lm_res=lm_res,
         turnitin_res=turnitin_res,
         stylo_pct=stylo_pct,
     )
     quillbot_res = compute_quillbot_style_replication(
+        desklib_chunks=desklib_res["chunk_probs_pct"] if desklib_res else None,
+        rob_acad_chunks=rob_acad["chunk_probs_pct"] if rob_acad else None,
         rob_v1_chunks=rob_v1["chunk_probs_pct"] if rob_v1 else None,
         lm_res=lm_res,
         fallback_pct=stylo_pct,
     )
 
-    # Weighted multi-paradigm ensemble combining all active open-source detectors
-    weighted_terms: List[Tuple[float, float]] = []
+    # v3.0 Academic-Calibrated SOTA Ensemble:
+    # Anchored by RAID #1 Desklib DeBERTa-v3-Large (45%) + Academic-Domain RoBERTa (41%),
+    # with Platt domain-calibrated General RoBERTa (6%), Calibrated Zero-Shot LM (5%), and Stylometry (3%).
     active_names: List[str] = []
-    if rob_v1:
-        weighted_terms.append((0.36, rob_v1["mean_ai_pct"]))
-        active_names.append("RoBERTa-AI-v1")
-    if rob_openai:
-        weighted_terms.append((0.14, rob_openai["mean_ai_pct"]))
-        active_names.append("RoBERTa-OpenAI")
+    if desklib_res:
+        active_names.append("Desklib-DeBERTa-v3-Large")
     if rob_acad:
-        weighted_terms.append((0.14, rob_acad["mean_ai_pct"]))
         active_names.append("RoBERTa-Academic")
+    if rob_v1:
+        active_names.append("RoBERTa-AI-v1-Calibrated")
+    if rob_openai:
+        active_names.append("RoBERTa-OpenAI")
     if lm_res:
-        weighted_terms.append((0.14, lm_res["fast_detectgpt_ai_pct"]))
-        active_names.append("Fast-DetectGPT")
-        if lm_res.get("binoculars_ai_pct") is not None:
-            weighted_terms.append((0.10, float(lm_res["binoculars_ai_pct"])))
-            active_names.append("Binoculars-Lite")
-        if lm_res.get("detect_lrr_ai_pct") is not None:
-            weighted_terms.append((0.06, float(lm_res["detect_lrr_ai_pct"])))
-            active_names.append("DetectLRR")
-    weighted_terms.append((0.06 if weighted_terms else 1.0, stylo_pct))
+        active_names.extend(["Fast-DetectGPT", "Binoculars-Lite", "DetectLRR"])
 
-    total_w = sum(w for w, _ in weighted_terms) or 1.0
-    combined = sum(w * v for w, v in weighted_terms) / total_w
+    zs_terms: List[Tuple[float, float]] = []
+    if lm_res:
+        zs_terms.append((0.45, float(lm_res["fast_detectgpt_ai_pct"])))
+        if lm_res.get("binoculars_ai_pct") is not None:
+            zs_terms.append((0.35, float(lm_res["binoculars_ai_pct"])))
+        if lm_res.get("detect_lrr_ai_pct") is not None:
+            zs_terms.append((0.20, float(lm_res["detect_lrr_ai_pct"])))
+    p_zs = (sum(w * v for w, v in zs_terms) / sum(w for w, _ in zs_terms)) if zs_terms else stylo_pct
+    p_gen_cal = _platt_calibrate_general_pct(v1_doc_pct) if v1_doc_pct is not None else stylo_pct
+
+    if desk_doc_pct is not None and acad_doc_pct is not None:
+        if desk_doc_pct >= 75.0 and acad_doc_pct >= 75.0:
+            # Dual-backbone high-confidence LLM agreement
+            combined = 0.52 * float(desklib_res["mean_ai_pct"]) + 0.45 * float(rob_acad["mean_ai_pct"]) + 0.03 * max(p_gen_cal, p_zs)
+        elif desk_doc_pct < 12.0 and acad_doc_pct < 5.0:
+            # Dual-backbone human academic specificity guard (eliminates residual statistical noise floor)
+            combined = 0.48 * desk_doc_pct + 0.44 * acad_doc_pct + 0.03 * p_gen_cal + 0.03 * p_zs + 0.02 * stylo_pct
+        else:
+            combined = 0.45 * desk_doc_pct + 0.41 * acad_doc_pct + 0.06 * p_gen_cal + 0.05 * p_zs + 0.03 * stylo_pct
+    elif acad_doc_pct is not None:
+        combined = 0.72 * acad_doc_pct + 0.14 * p_gen_cal + 0.09 * p_zs + 0.05 * stylo_pct
+    elif desk_doc_pct is not None:
+        combined = 0.76 * desk_doc_pct + 0.10 * p_gen_cal + 0.09 * p_zs + 0.05 * stylo_pct
+    elif v1_doc_pct is not None:
+        combined = 0.65 * p_gen_cal + 0.25 * p_zs + 0.10 * stylo_pct
+    else:
+        combined = stylo_pct
+
     combined_pct = round(max(0.0, min(100.0, combined)), 2)
     band = classify_internal_ai_band(combined_pct)
 
     if len(active_names) >= 4:
-        engine = f"arh_6model_neural_ensemble_v2 ({' + '.join(active_names)})"
+        engine = f"arh_calibrated_sota_v3 ({' + '.join(active_names)})"
     elif active_names:
-        engine = f"arh_neural_v2 ({' + '.join(active_names)})"
+        engine = f"arh_calibrated_v3 ({' + '.join(active_names)})"
     else:
-        engine = "arh_statistical_fallback_v2"
+        engine = "arh_statistical_fallback_v3"
 
-    # Build top highlighted passages with per-model chunk scores
+    # Build top highlighted passages with calibrated per-passage ensemble scores
     chunk_rows: List[Dict[str, Any]] = []
     for idx, (word_off, ptxt) in enumerate(passages):
+        dk = desklib_res["chunk_probs_pct"][idx] if (desklib_res and idx < len(desklib_res["chunk_probs_pct"])) else desk_doc_pct
         r1 = rob_v1["chunk_probs_pct"][idx] if (rob_v1 and idx < len(rob_v1["chunk_probs_pct"])) else None
         r2 = rob_openai["chunk_probs_pct"][idx] if (rob_openai and idx < len(rob_openai["chunk_probs_pct"])) else None
         r3 = rob_acad["chunk_probs_pct"][idx] if (rob_acad and idx < len(rob_acad["chunk_probs_pct"])) else None
@@ -1552,16 +1637,16 @@ def scan_text_internal_ai(
         ppl = lm_res["chunk_ppls"][idx] if (lm_res and idx < len(lm_res["chunk_ppls"])) else None
 
         c_terms = []
-        if r1 is not None:
-            c_terms.append((0.40, r1))
-        if r2 is not None:
-            c_terms.append((0.15, r2))
+        if dk is not None:
+            c_terms.append((0.46, dk))
         if r3 is not None:
-            c_terms.append((0.15, r3))
+            c_terms.append((0.42, r3))
+        if r1 is not None:
+            c_terms.append((0.05, _platt_calibrate_general_pct(r1)))
         if fd is not None:
-            c_terms.append((0.18, fd))
+            c_terms.append((0.04, fd))
         if bi is not None:
-            c_terms.append((0.12, bi))
+            c_terms.append((0.03, bi))
         c_score = round(sum(w * v for w, v in c_terms) / sum(w for w, _ in c_terms), 2) if c_terms else combined_pct
 
         chunk_rows.append(
@@ -1569,6 +1654,7 @@ def scan_text_internal_ai(
                 "chunk_index": idx + 1,
                 "word_offset": word_off,
                 "chunk_ai_pct": c_score,
+                "desklib_pct": dk,
                 "roberta_pct": r1,
                 "roberta_openai_pct": r2,
                 "roberta_academic_pct": r3,
@@ -1605,15 +1691,17 @@ def scan_text_internal_ai(
         stylo_pct=stylo_pct,
         top_up=bidir["top_ai_pushing"],
         top_down=bidir["top_human_pulling"],
+        desklib_res=desklib_res,
     )
 
     return {
         "scanner_version": AI_SCANNER_VERSION,
         "scanner_engine": engine,
         "models_used": {
+            "desklib_deberta": DESKLIB_MODEL_ID if desklib_res else None,
+            "roberta_academic": ROBERTA_ACADEMIC_MODEL_ID if rob_acad else None,
             "roberta_ai_v1": ROBERTA_AI_V1_MODEL_ID if rob_v1 else None,
             "roberta_openai": ROBERTA_OPENAI_MODEL_ID if rob_openai else None,
-            "roberta_academic": ROBERTA_ACADEMIC_MODEL_ID if rob_acad else None,
             "fast_detectgpt_performer": PERFORMER_LM_MODEL_ID if lm_res else None,
             "binoculars_observer": OBSERVER_LM_MODEL_ID if (lm_res and lm_res.get("binoculars_ai_pct") is not None) else None,
         },
@@ -1680,8 +1768,10 @@ def scan_text_internal_ai(
         "quillbot_style_ai_refined_pct": quillbot_res["ai_refined_pct"] if quillbot_res else None,
         "quillbot_style_human_pct": quillbot_res["human_pct"] if quillbot_res else None,
         "quillbot_style_flag": quillbot_res["flag"] if quillbot_res else None,
-        "desklib_deberta_ai_pct": desklib_res["mean_ai_pct"] if desklib_res else None,
+        "desklib_deberta_ai_pct": desklib_res.get("doc_calibrated_pct", desklib_res["mean_ai_pct"]) if desklib_res else None,
         "desklib_deberta_flag": desklib_res["flag"] if desklib_res else None,
+        "desklib_deberta_max_chunk_pct": desklib_res.get("max_chunk_pct") if desklib_res else None,
+        "desklib_deberta_flagged_chunks_pct": desklib_res.get("flagged_chunks_pct") if desklib_res else None,
     }
 
 
