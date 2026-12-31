@@ -550,9 +550,9 @@ def _score_desklib_resident(passages: Sequence[Tuple[int, str]], *, max_passages
 def _calibrate_stylometric_ai_pct(flat: Dict[str, Any]) -> float:
     """Calibrate raw stylometric predictability against empirical pre-2021 Kenyan academic prose
     (where raw ai_predictability_pct has median ~19.2%, p90 ~29.7%, max ~54.4%) so normal human
-    academic writing maps to ~3-7% instead of ~21%, rising sharply only in the extreme robotic tail."""
+    academic writing maps to ~1-6% instead of ~21%, rising sharply only in the extreme robotic tail."""
     raw_stylo = float(flat.get("ai_predictability_pct") or 0.0)
-    return round(max(0.0, min(100.0, _sigmoid((raw_stylo - 42.0) / 8.0) * 100.0)), 2)
+    return round(max(0.0, min(100.0, _sigmoid((raw_stylo - 50.0) / 6.5) * 100.0)), 2)
 
 
 def _score_causal_lm_suite(passages: Sequence[Tuple[int, str]]) -> Optional[Dict[str, Any]]:
