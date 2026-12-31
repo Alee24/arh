@@ -113,8 +113,11 @@ export const FeatureExtractorPage: React.FC = () => {
   const [jobProgress, setJobProgress] = useState<any | null>(null);
   const [aiScanProgress, setAiScanProgress] = useState<any | null>(null);
   const [startingExtract, setStartingExtract] = useState(false);
+  const [stoppingExtract, setStoppingExtract] = useState(false);
   const [startingAiScan, setStartingAiScan] = useState(false);
   const [stoppingAiScan, setStoppingAiScan] = useState(false);
+  const [bgRunner, setBgRunner] = useState<any | null>(null);
+  const [updatingBgRunner, setUpdatingBgRunner] = useState(false);
   const [savedSnapshots, setSavedSnapshots] = useState<any[]>([]);
   const [savingSnapshot, setSavingSnapshot] = useState(false);
   const [showSnapshots, setShowSnapshots] = useState(false);
@@ -318,20 +321,76 @@ export const FeatureExtractorPage: React.FC = () => {
     }
   };
 
+  const loadBackgroundRunner = async () => {
+    try {
+      const res = await apiRequest<any>('/api/features/background-runner');
+      setBgRunner(res);
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  const handleToggleBackgroundRunner = async (
+    patch: { auto_feature_extraction?: boolean; auto_ai_scan?: boolean; chain_ai_after_features?: boolean }
+  ) => {
+    setError(null);
+    setUpdatingBgRunner(true);
+    try {
+      const res = await apiRequest<any>('/api/features/background-runner', {
+        method: 'PUT',
+        body: JSON.stringify({ ...patch, kick_now: true }),
+      });
+      setBgRunner(res);
+      setStatusBanner(
+        'Updated persistent background pipeline settings. Pending documents will run continuously on the server until finished — safe to close your browser or log out.'
+      );
+      pollJobStatus();
+      pollAiScanStatus();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setUpdatingBgRunner(false);
+    }
+  };
+
+  const handleStopExtraction = async () => {
+    setError(null);
+    setStoppingExtract(true);
+    try {
+      const qs = jobProgress?.job_id ? `?job_id=${encodeURIComponent(jobProgress.job_id)}` : '';
+      const res = await apiRequest<any>(`/api/features/extract/stop${qs}`, {
+        method: 'POST',
+      });
+      setStatusBanner(res.message || 'Feature extraction stop requested.');
+      pollJobStatus(jobProgress?.job_id);
+      loadBackgroundRunner();
+    } catch (err: any) {
+      setError(err.message);
+    } finally {
+      setStoppingExtract(false);
+    }
+  };
+
   const pollJobStatus = async (jid?: string) => {
     try {
       const qs = jid ? `?job_id=${encodeURIComponent(jid)}` : '';
       const st = await apiRequest<any>(`/api/features/extract/status${qs}`);
       if (st && st.status && st.status !== 'idle') {
         setJobProgress(st);
-        if (st.status === 'running') {
+        if (st.status === 'running' || st.status === 'stopping') {
           if (pollTimerRef.current) window.clearTimeout(pollTimerRef.current);
           pollTimerRef.current = window.setTimeout(() => pollJobStatus(st.job_id), 2500);
         } else if (st.status === 'completed') {
           setStatusBanner(
-            `Feature extraction completed in ${st.elapsed_seconds}s: ${st.extracted} extracted, ${st.skipped_cached} cached, ${st.failed} failed out of ${st.total} documents.`
+            `Feature extraction completed: ${st.extracted ?? 0} extracted, ${st.skipped_cached ?? 0} cached, ${st.failed ?? 0} failed out of ${st.total ?? 0} documents.`
           );
-          await loadData();
+          await Promise.all([loadData(), loadBackgroundRunner()]);
+          pollAiScanStatus();
+        } else if (st.status === 'stopped') {
+          setStatusBanner(
+            `Feature extraction stopped safely after ${st.processed ?? 0}/${st.total ?? 0} documents (${st.extracted ?? 0} newly extracted and saved).`
+          );
+          await Promise.all([loadData(), loadBackgroundRunner()]);
         }
       }
     } catch {
@@ -404,17 +463,21 @@ export const FeatureExtractorPage: React.FC = () => {
           if (aiPollTimerRef.current) window.clearTimeout(aiPollTimerRef.current);
           aiPollTimerRef.current = window.setTimeout(() => pollAiScanStatus(st.job_id), 2500);
         } else if (st.status === 'completed') {
-          const snapNote = st.snapshot_filename ? ` Auto-saved CSV snapshot: ${st.snapshot_filename}.` : '';
+          const snapName = st.snapshot_filename || st.saved_snapshot?.filename;
+          const snapNote = snapName ? ` Auto-saved CSV snapshot: ${snapName}.` : '';
+          const cachedCount = st.skipped_cached ?? st.cached ?? 0;
+          const lowCount = st.low_count ?? st.low_human_count ?? 0;
           setStatusBanner(
-            `Internal AI Scanner completed in ${st.elapsed_seconds}s: ${st.scanned} scanned, ${st.skipped_cached} cached (${st.high_fp_count} High FP Risk >=50%, ${st.moderate_fp_count} Moderate 20-49%, ${st.low_count} Human-Like <20%).${snapNote}`
+            `Internal AI Scanner completed: ${st.scanned ?? 0} newly scanned, ${cachedCount} cached (${st.high_fp_count ?? 0} High FP Risk >=50%, ${st.moderate_fp_count ?? 0} Moderate 20-49%, ${lowCount} Human-Like <20%).${snapNote}`
           );
-          await Promise.all([loadData(), loadSavedSnapshots()]);
+          await Promise.all([loadData(), loadSavedSnapshots(), loadBackgroundRunner()]);
         } else if (st.status === 'stopped') {
-          const snapNote = st.snapshot_filename ? ` Saved partial CSV backup: ${st.snapshot_filename}.` : '';
+          const snapName = st.snapshot_filename || st.saved_snapshot?.filename;
+          const snapNote = snapName ? ` Saved partial CSV backup: ${snapName}.` : '';
           setStatusBanner(
-            `Internal AI Scanner stopped safely after ${st.processed}/${st.total} documents (${st.scanned} newly scanned and committed to DB).${snapNote}`
+            `Internal AI Scanner stopped safely after ${st.processed ?? 0}/${st.total ?? 0} documents (${st.scanned ?? 0} newly scanned and committed to DB).${snapNote}`
           );
-          await Promise.all([loadData(), loadSavedSnapshots()]);
+          await Promise.all([loadData(), loadSavedSnapshots(), loadBackgroundRunner()]);
         }
       }
     } catch {
@@ -425,6 +488,7 @@ export const FeatureExtractorPage: React.FC = () => {
   useEffect(() => {
     loadMetadataSources();
     loadSavedSnapshots();
+    loadBackgroundRunner();
     pollJobStatus();
     pollAiScanStatus();
     return () => {
@@ -900,6 +964,64 @@ export const FeatureExtractorPage: React.FC = () => {
         </div>
       )}
 
+      {/* Persistent Background Auto-Pipeline Bar */}
+      {bgRunner && (
+        <div className="card border-indigo-200 bg-indigo-50/40 p-3.5 dark:border-indigo-900/60 dark:bg-indigo-950/20">
+          <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold text-slate-900 dark:text-white">
+                  Continuous Background Server Pipeline
+                </span>
+                {bgRunner.feature_worker_active || bgRunner.ai_worker_active ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Running on Server
+                  </span>
+                ) : (bgRunner.counts?.features_pending ?? 0) === 0 && (bgRunner.counts?.ai_pending ?? 0) === 0 ? (
+                  <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[10px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    All Documents Processed
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-200">
+                    {(bgRunner.counts?.features_pending ?? 0) + (bgRunner.counts?.ai_pending ?? 0)} Pending Tasks
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                Runs continuously in crash-safe batches on the server with a 2-minute auto-resume watchdog — safe to close your browser or switch tabs.
+                {' '}Features: <strong>{bgRunner.counts?.features_completed ?? 0}/{bgRunner.counts?.total_downloaded ?? 0}</strong>
+                {(bgRunner.counts?.features_pending ?? 0) > 0 ? ` (${bgRunner.counts.features_pending} pending)` : ''}
+                {' · '}AI Scan: <strong>{bgRunner.counts?.ai_completed ?? 0}/{bgRunner.counts?.total_downloaded ?? 0}</strong>
+                {(bgRunner.counts?.ai_pending ?? 0) > 0 ? ` (${bgRunner.counts.ai_pending} pending)` : ''}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  disabled={updatingBgRunner}
+                  checked={Boolean(bgRunner.auto_feature_extraction)}
+                  onChange={(e) => handleToggleBackgroundRunner({ auto_feature_extraction: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-300 text-brand-600"
+                />
+                Auto-Extract Features
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  disabled={updatingBgRunner}
+                  checked={Boolean(bgRunner.auto_ai_scan)}
+                  onChange={(e) => handleToggleBackgroundRunner({ auto_ai_scan: e.target.checked })}
+                  className="h-4 w-4 rounded border-slate-300 text-rose-600"
+                />
+                Auto-Run AI Scan
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Live Internal AI Scanner Progress (with Stop Button) */}
       {aiScanProgress && (aiScanProgress.status === 'running' || aiScanProgress.status === 'stopping') && (
         <div className="card border-rose-200 bg-rose-50/60 p-4 dark:border-rose-900 dark:bg-rose-950/30 space-y-2">
@@ -912,7 +1034,7 @@ export const FeatureExtractorPage: React.FC = () => {
             </div>
             <div className="flex flex-wrap items-center gap-3">
               <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
-                High FP (&ge;50%): <b className="text-red-600">{aiScanProgress.high_fp_count}</b> · Mod: {aiScanProgress.moderate_fp_count} · Low: {aiScanProgress.low_count} · {aiScanProgress.elapsed_seconds}s
+                High FP (&ge;50%): <b className="text-red-600">{aiScanProgress.high_fp_count ?? 0}</b> · Mod: {aiScanProgress.moderate_fp_count ?? 0} · Low: {aiScanProgress.low_count ?? aiScanProgress.low_human_count ?? 0} · {aiScanProgress.elapsed_seconds ?? 0}s
               </div>
               <button
                 type="button"
@@ -1002,16 +1124,29 @@ export const FeatureExtractorPage: React.FC = () => {
         )}
       </div>
 
-      {/* Live Feature Extraction Progress */}
-      {jobProgress && jobProgress.status === 'running' && (
+      {/* Live Feature Extraction Progress (with Stop Button) */}
+      {jobProgress && (jobProgress.status === 'running' || jobProgress.status === 'stopping') && (
         <div className="card border-brand-200 bg-brand-50/50 p-4 dark:border-brand-900 dark:bg-brand-950/30 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-semibold text-brand-900 dark:text-brand-200">
               <Loader2 className="h-4 w-4 animate-spin text-brand-600" />
-              Extracting v4.0 Thesis Features: {jobProgress.processed} / {jobProgress.total} ({pctProgress}%)
+              {jobProgress.status === 'stopping'
+                ? `Stopping Feature Extraction (${jobProgress.processed} / ${jobProgress.total})...`
+                : `Extracting v4.0 Thesis Features in Background: ${jobProgress.processed} / ${jobProgress.total} (${pctProgress}%)`}
             </div>
-            <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
-              Extracted: {jobProgress.extracted} · Cached: {jobProgress.skipped_cached} · Failed: {jobProgress.failed} · {jobProgress.elapsed_seconds}s
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                Extracted: {jobProgress.extracted ?? 0} · Cached: {jobProgress.skipped_cached ?? 0} · Failed: {jobProgress.failed ?? 0} · {jobProgress.elapsed_seconds ?? 0}s
+              </div>
+              <button
+                type="button"
+                disabled={stoppingExtract || jobProgress.status === 'stopping'}
+                onClick={handleStopExtraction}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-red-700 disabled:opacity-60"
+              >
+                {stoppingExtract ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5 fill-current" />}
+                {jobProgress.status === 'stopping' ? 'Stopping...' : 'Stop Extraction'}
+              </button>
             </div>
           </div>
           <div className="h-2.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">

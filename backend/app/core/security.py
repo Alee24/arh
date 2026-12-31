@@ -60,10 +60,16 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
         return False
 
 
-def create_access_token(subject: str, role: str, extra: Optional[Dict[str, Any]] = None) -> str:
+def create_access_token(
+    subject: str,
+    role: str,
+    extra: Optional[Dict[str, Any]] = None,
+    expires_minutes: Optional[int] = None,
+) -> str:
     settings = get_settings()
     now = datetime.now(timezone.utc)
-    expire = now + timedelta(minutes=settings.access_token_expire_minutes)
+    ttl_min = expires_minutes if (expires_minutes is not None and expires_minutes > 0) else settings.access_token_expire_minutes
+    expire = now + timedelta(minutes=ttl_min)
     payload: Dict[str, Any] = {
         "sub": subject,
         "role": role,

@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
-from backend.app.api.deps import get_current_user, record_audit_log, require_roles
+from backend.app.api.deps import SESSION_COOKIE_NAME, get_current_user, record_audit_log, require_roles
+from backend.app.core.config import get_settings
 from backend.app.core.security import create_access_token, hash_password, verify_password
 from backend.app.db.session import get_db
 from backend.app.models.models import User
@@ -21,6 +22,44 @@ from backend.app.schemas.schemas import (
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 
+def _issue_session(
+    response: Response,
+    request: Request,
+    user: User,
+    *,
+    remember_me: bool = True,
+) -> TokenResponse:
+    settings = get_settings()
+    ttl_minutes = (
+        max(settings.access_token_expire_minutes, settings.persistent_token_expire_minutes)
+        if remember_me
+        else max(settings.access_token_expire_minutes, 43200)
+    )
+    max_age = int(ttl_minutes * 60)
+    token = create_access_token(
+        str(user.id),
+        user.role,
+        {"email": user.email, "persistent": bool(remember_me)},
+        expires_minutes=ttl_minutes,
+    )
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or "").lower()
+    is_https = request.url.scheme == "https" or forwarded_proto == "https"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=max_age,
+        httponly=True,
+        secure=is_https,
+        samesite="lax",
+        path="/",
+    )
+    return TokenResponse(
+        access_token=token,
+        expires_in_seconds=max_age,
+        user=UserOut.model_validate(user),
+    )
+
+
 @router.get("/status")
 def auth_status(db: Session = Depends(get_db)) -> dict:
     user_count = db.query(User).count()
@@ -31,6 +70,7 @@ def auth_status(db: Session = Depends(get_db)) -> dict:
 def setup_initial_admin(
     payload: SetupAdminRequest,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
 ) -> TokenResponse:
     if db.query(User).count() > 0:
@@ -58,12 +98,16 @@ def setup_initial_admin(
         details={"email": user.email},
     )
     db.commit()
-    token = create_access_token(str(user.id), user.role, {"email": user.email})
-    return TokenResponse(access_token=token, user=UserOut.model_validate(user))
+    return _issue_session(response, request, user, remember_me=True)
 
 
 @router.post("/login", response_model=TokenResponse)
-def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)) -> TokenResponse:
+def login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> TokenResponse:
     user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
     if not user or not verify_password(payload.password, user.password_hash):
         record_audit_log(
@@ -89,8 +133,23 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
         request=request,
     )
     db.commit()
-    token = create_access_token(str(user.id), user.role, {"email": user.email})
-    return TokenResponse(access_token=token, user=UserOut.model_validate(user))
+    return _issue_session(response, request, user, remember_me=payload.remember_me)
+
+
+@router.post("/refresh", response_model=TokenResponse)
+def refresh_session(
+    request: Request,
+    response: Response,
+    user: User = Depends(get_current_user),
+) -> TokenResponse:
+    """Sliding persistent session refresh: extends JWT and HttpOnly cookie by another 90 days."""
+    return _issue_session(response, request, user, remember_me=True)
+
+
+@router.post("/logout")
+def logout(response: Response) -> dict:
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"status": "logged_out"}
 
 
 @router.get("/me", response_model=UserOut)

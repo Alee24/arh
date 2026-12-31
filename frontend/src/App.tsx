@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
-import { apiRequest, getToken, setToken } from './lib/api';
+import { apiRequest, getLastRefreshTimestamp, getToken, refreshAuthSession, setToken } from './lib/api';
 import type { User } from './types';
 import { Layout } from './components/Layout';
 import { AuthPage } from './pages/AuthPage';
@@ -40,22 +40,50 @@ export const App: React.FC = () => {
     const onUnauthorized = () => setUser(null);
     window.addEventListener('arh:unauthorized', onUnauthorized);
 
-    if (getToken()) {
-      apiRequest<User>('/api/auth/me')
-        .then(setUser)
-        .catch(() => {
-          setToken(null);
-          setUser(null);
-        })
-        .finally(() => setCheckingAuth(false));
-    } else {
-      setCheckingAuth(false);
-    }
+    // Attempt persistent session restoration via localStorage JWT OR HttpOnly cookie
+    refreshAuthSession()
+      .then((res) => {
+        if (res?.user) {
+          setUser(res.user);
+          return;
+        }
+        if (getToken()) {
+          return apiRequest<User>('/api/auth/me')
+            .then(setUser)
+            .catch(() => {
+              setToken(null);
+              setUser(null);
+            });
+        }
+      })
+      .finally(() => setCheckingAuth(false));
 
-    return () => window.removeEventListener('arh:unauthorized', onUnauthorized);
+    // Silently roll the 90-day persistent session forward every 6 hours & when returning to tab
+    const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+    const interval = window.setInterval(() => {
+      if (getToken()) {
+        refreshAuthSession().catch(() => {});
+      }
+    }, SIX_HOURS_MS);
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && getToken()) {
+        if (Date.now() - getLastRefreshTimestamp() > SIX_HOURS_MS) {
+          refreshAuthSession().catch(() => {});
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      window.removeEventListener('arh:unauthorized', onUnauthorized);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(interval);
+    };
   }, []);
 
   const handleLogout = () => {
+    apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     setToken(null);
     setUser(null);
   };

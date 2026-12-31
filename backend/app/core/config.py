@@ -28,7 +28,8 @@ class Settings(BaseSettings):
         alias="ARH_SECRET_KEY",
     )
     jwt_algorithm: str = Field(default="HS256", alias="ARH_JWT_ALGORITHM")
-    access_token_expire_minutes: int = Field(default=720, alias="ARH_ACCESS_TOKEN_EXPIRE_MINUTES")
+    access_token_expire_minutes: int = Field(default=43200, alias="ARH_ACCESS_TOKEN_EXPIRE_MINUTES")  # 30 days
+    persistent_token_expire_minutes: int = Field(default=129600, alias="ARH_PERSISTENT_TOKEN_EXPIRE_MINUTES")  # 90 days
     allowed_origins: str = Field(
         default="http://localhost:5173,http://localhost:3000,http://localhost:8080",
         alias="ARH_ALLOWED_ORIGINS",

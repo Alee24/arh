@@ -29,6 +29,7 @@ class SetupAdminRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str = Field(min_length=5, max_length=255, pattern=EMAIL_PATTERN)
     password: str
+    remember_me: bool = True
 
 
 class CreateUserRequest(BaseModel):
@@ -41,6 +42,7 @@ class CreateUserRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    expires_in_seconds: Optional[int] = None
     user: UserOut
 
 

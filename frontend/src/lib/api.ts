@@ -1,6 +1,7 @@
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
 
 const TOKEN_KEY = 'arh_access_token';
+const TOKEN_REFRESHED_KEY = 'arh_token_refreshed_at';
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -9,14 +10,55 @@ export function getToken(): string | null {
 export function setToken(token: string | null): void {
   if (token) {
     localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(TOKEN_REFRESHED_KEY, String(Date.now()));
   } else {
     localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(TOKEN_REFRESHED_KEY);
   }
+}
+
+export function getLastRefreshTimestamp(): number {
+  const raw = localStorage.getItem(TOKEN_REFRESHED_KEY);
+  const parsed = raw ? Number(raw) : 0;
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+let inflightRefresh: Promise<{ access_token: string; user: any } | null> | null = null;
+
+export async function refreshAuthSession(): Promise<{ access_token: string; user: any } | null> {
+  if (inflightRefresh) return inflightRefresh;
+  inflightRefresh = (async () => {
+    try {
+      const token = getToken();
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      const resp = await fetch(`${API_BASE}/api/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (data?.access_token) {
+        setToken(data.access_token);
+        return data;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      inflightRefresh = null;
+    }
+  })();
+  return inflightRefresh;
 }
 
 export async function apiRequest<T = any>(
   path: string,
-  options: RequestInit = {}
+  options: RequestInit = {},
+  _retriedAfterRefresh = false
 ): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
@@ -31,12 +73,25 @@ export async function apiRequest<T = any>(
 
   const resp = await fetch(`${API_BASE}${path}`, {
     ...options,
+    credentials: 'include',
     headers,
   });
 
   if (resp.status === 401) {
-    setToken(null);
-    window.dispatchEvent(new Event('arh:unauthorized'));
+    const isAuthEndpoint =
+      path.startsWith('/api/auth/login') ||
+      path.startsWith('/api/auth/setup') ||
+      path.startsWith('/api/auth/refresh');
+    if (!isAuthEndpoint && !_retriedAfterRefresh) {
+      const refreshed = await refreshAuthSession();
+      if (refreshed?.access_token) {
+        return apiRequest<T>(path, options, true);
+      }
+    }
+    if (!isAuthEndpoint) {
+      setToken(null);
+      window.dispatchEvent(new Event('arh:unauthorized'));
+    }
   }
 
   if (!resp.ok) {
@@ -94,6 +149,7 @@ export async function apiDownloadBlob(
 
   const resp = await fetch(`${API_BASE}${path}`, {
     ...options,
+    credentials: 'include',
     headers,
   });
   if (!resp.ok) {

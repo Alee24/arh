@@ -33,5 +33,9 @@ celery_app.conf.update(
             "task": "workers.tasks.cleanup_temp_files",
             "schedule": crontab(minute="30", hour="*"),
         },
+        "background-scan-watchdog": {
+            "task": "workers.tasks.background_scan_watchdog",
+            "schedule": 120.0,
+        },
     },
 )

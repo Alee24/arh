@@ -43,6 +43,12 @@ from backend.app.services.ai_scanner_service import (
     save_scan_snapshot_csv,
     scan_document_internal_ai,
 )
+from backend.app.services.background_pipeline_service import (
+    get_background_runner_status,
+    mark_stage_desired,
+    run_background_pipeline_watchdog,
+    save_pipeline_config,
+)
 from backend.app.services.document_feature_service import (
     AI_DETECTOR_SPECS,
     THESIS_AI_DETECTOR_COLUMNS,
@@ -59,6 +65,7 @@ from backend.app.services.document_feature_service import (
     get_feature_job_progress,
     import_detector_predictions_csv,
     iter_thesis_features_csv,
+    request_cancel_feature_extraction,
 )
 from backend.app.services.streaming_zip import StreamingZip64Builder, store_download_ticket
 from backend.app.services.stylometrics_service import (
@@ -86,6 +93,13 @@ class ExtractFeaturesRequest(BaseModel):
     included_only: bool = False
     force_reextract: bool = False
     use_spacy: bool = True
+
+
+class BackgroundRunnerUpdateRequest(BaseModel):
+    auto_feature_extraction: Optional[bool] = None
+    auto_ai_scan: Optional[bool] = None
+    chain_ai_after_features: Optional[bool] = None
+    kick_now: bool = True
 
 
 class AiScanRequest(BaseModel):
@@ -757,6 +771,15 @@ def trigger_bulk_internal_ai_scan(
         )
 
     job_id = f"aiscan_{uuid.uuid4().hex[:12]}"
+    mark_stage_desired(
+        "ai",
+        desired_running=True,
+        scope={
+            "repository_id": payload.repository_id,
+            "campaign_id": payload.campaign_id,
+            "included_only": payload.included_only,
+        },
+    )
     task_id = dispatch_internal_ai_scan(
         job_id=job_id,
         repository_id=payload.repository_id,
@@ -1111,6 +1134,15 @@ def trigger_bulk_feature_extraction(
         )
 
     job_id = f"feat_{uuid.uuid4().hex[:12]}"
+    mark_stage_desired(
+        "feature",
+        desired_running=True,
+        scope={
+            "repository_id": payload.repository_id,
+            "campaign_id": payload.campaign_id,
+            "included_only": payload.included_only,
+        },
+    )
     task_id = dispatch_document_feature_extraction(
         job_id=job_id,
         repository_id=payload.repository_id,
@@ -1149,6 +1181,74 @@ def get_extraction_status(
 ) -> Dict[str, Any]:
     prog = get_feature_job_progress(job_id)
     return prog or {"status": "idle", "total": 0, "processed": 0}
+
+
+@router.post("/extract/stop")
+def stop_feature_extraction(
+    request: Request,
+    job_id: Optional[str] = None,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Cleanly stop an active background feature extraction job after the current document."""
+    res = request_cancel_feature_extraction(job_id)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.bulk_extraction_stopped",
+        resource_type="feature_extraction_job",
+        resource_id=str(res.get("job_id") or "latest"),
+        request=request,
+        details=res,
+    )
+    db.commit()
+    return res
+
+
+@router.get("/background-runner")
+def get_background_runner(
+    _user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return persistent background auto-runner settings, live worker state, and corpus progress."""
+    return get_background_runner_status(db)
+
+
+@router.put("/background-runner")
+def update_background_runner(
+    payload: BackgroundRunnerUpdateRequest,
+    request: Request,
+    user: User = Depends(require_roles("admin", "researcher")),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    """Toggle persistent automatic background Feature Extraction / AI Scanning and optionally kick off immediately."""
+    updates: Dict[str, Any] = {}
+    if payload.auto_feature_extraction is not None:
+        updates["auto_feature_extraction"] = bool(payload.auto_feature_extraction)
+    if payload.auto_ai_scan is not None:
+        updates["auto_ai_scan"] = bool(payload.auto_ai_scan)
+    if payload.chain_ai_after_features is not None:
+        updates["chain_ai_after_features"] = bool(payload.chain_ai_after_features)
+    if updates:
+        save_pipeline_config(db, updates, user_id=user.id)
+    record_audit_log(
+        db,
+        user_id=user.id,
+        action="features.background_runner_updated",
+        resource_type="application_setting",
+        resource_id="background_scan_pipeline",
+        request=request,
+        details=updates,
+    )
+    db.commit()
+
+    watchdog_res = None
+    if payload.kick_now and not get_settings().celery_task_always_eager:
+        watchdog_res = run_background_pipeline_watchdog(allow_dispatch=True)
+    status_out = get_background_runner_status(db)
+    if watchdog_res is not None:
+        status_out["watchdog"] = watchdog_res
+    return status_out
 
 
 @router.get("/report")

@@ -13,18 +13,23 @@ from backend.app.models.models import AuditLog, User
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
+SESSION_COOKIE_NAME = "arh_session"
+
+
 def get_current_user(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> User:
-    if not credentials or not credentials.credentials:
+    raw_token = (credentials.credentials if credentials and credentials.credentials else None) or request.cookies.get(SESSION_COOKIE_NAME)
+    if not raw_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication credentials were not provided.",
             headers={"WWW-Authenticate": "Bearer"},
         )
     try:
-        payload = decode_access_token(credentials.credentials)
+        payload = decode_access_token(raw_token)
     except SecurityError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

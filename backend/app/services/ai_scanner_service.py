@@ -191,6 +191,8 @@ def _clear_scan_cancel(job_id: str) -> None:
 def request_cancel_ai_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
     """Signal any active Internal AI Scanner job to stop cleanly after the current document
     while preserving all documents already scanned and saved to PostgreSQL."""
+    from backend.app.services.background_pipeline_service import mark_stage_desired
+
     latest = get_ai_scan_job_progress(job_id)
     target_id = job_id or (latest.get("job_id") if latest else None)
     _LOCAL_SCAN_CANCEL.add("__ALL__")
@@ -204,6 +206,8 @@ def request_cancel_ai_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
                 r.setex(f"arh:ai_scan_cancel:{target_id}", 600, "1")
         except Exception:
             pass
+    # Also turn off desired_running & auto_ai_scan so Beat watchdog respects Stop
+    mark_stage_desired("ai", desired_running=False, disable_auto=True)
     if latest and latest.get("status") in {"running", "queued"}:
         latest["status"] = "stopping"
         latest["current_file"] = "Stopping cleanly after current document (completed docs preserved)..."
@@ -215,6 +219,7 @@ def request_cancel_ai_scan(job_id: Optional[str] = None) -> Dict[str, Any]:
         "job_id": target_id,
         "processed_so_far": (latest or {}).get("processed", 0),
         "scanned_so_far": (latest or {}).get("scanned", 0),
+        "message": "Stop signal sent. Already-scanned documents remain saved in PostgreSQL, a CSV backup will be written, and background auto-scanning has been paused until you click Start or re-enable it.",
     }
 
 
@@ -315,15 +320,19 @@ def _get_redis():
         return None
 
 
-def _save_scan_progress(job_id: str, state: Dict[str, Any]) -> None:
+def _save_scan_progress(job_id: str, state: Dict[str, Any], *, persist_db: bool = True) -> None:
     _LOCAL_SCAN_PROGRESS[job_id] = dict(state)
     r = _get_redis()
     if r is not None:
         try:
-            r.setex(f"arh:ai_scan_job:{job_id}", 7200, json.dumps(state))
-            r.setex("arh:ai_scan_job:latest", 7200, job_id)
+            r.setex(f"arh:ai_scan_job:{job_id}", 86400, json.dumps(state))
+            r.setex("arh:ai_scan_job:latest", 86400, job_id)
         except Exception:
             pass
+    if persist_db:
+        from backend.app.services.background_pipeline_service import save_persistent_stage_state
+
+        save_persistent_stage_state("ai", state)
 
 
 def get_ai_scan_job_progress(job_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -343,6 +352,17 @@ def get_ai_scan_job_progress(job_id: Optional[str] = None) -> Optional[Dict[str,
         return dict(_LOCAL_SCAN_PROGRESS[target_id])
     if not target_id and _LOCAL_SCAN_PROGRESS:
         return dict(_LOCAL_SCAN_PROGRESS[list(_LOCAL_SCAN_PROGRESS.keys())[-1]])
+    # Fallback to durable PostgreSQL checkpoint if Redis expired or restarted
+    try:
+        from backend.app.services.background_pipeline_service import load_pipeline_config
+
+        with SessionLocal() as db:
+            cfg = load_pipeline_config(db)
+            st = cfg.get("ai_last_state")
+            if isinstance(st, dict) and (not job_id or st.get("job_id") == job_id):
+                return dict(st)
+    except Exception:
+        pass
     return None
 
 
@@ -2199,122 +2219,233 @@ def run_bulk_internal_ai_scan(
     included_only: bool = False,
     force_rescan: bool = False,
     use_neural: bool = True,
+    batch_size: int = 25,
+    auto_chain: bool = True,
 ) -> Dict[str, Any]:
-    """Background Celery worker job to scan all matching downloaded documents with the
-    6-model Open-Source Neural Ensemble AI Scanner and bidirectional feature attribution."""
+    """Self-healing, memory-safe chunked background Celery worker job to scan all matching
+    downloaded documents with the 6-model Open-Source Neural Ensemble AI Scanner. Processes
+    safe batches (default 25 docs), commits every document immediately, clears memory, and
+    automatically chains the next batch until 100% of pending documents complete."""
+    from backend.app.services.background_pipeline_service import (
+        acquire_stage_lock,
+        mark_stage_desired,
+        refresh_stage_lock,
+        release_stage_lock,
+    )
+
     jid = job_id or f"aiscan_{uuid.uuid4().hex[:12]}"
+    lock_owner = f"{jid}:{uuid.uuid4().hex[:6]}"
+    if not acquire_stage_lock("ai", lock_owner, ttl_seconds=600):
+        existing = get_ai_scan_job_progress()
+        return existing or {"job_id": jid, "status": "running", "note": "Another AI scanner worker is already active."}
+
     _clear_scan_cancel(jid)
     t0 = time.monotonic()
     started_iso = datetime.now(timezone.utc).isoformat()
+    settings = get_settings()
+    should_chain_next = False
+    final_state: Dict[str, Any] = {}
 
-    with SessionLocal() as db:
-        q = _query_downloaded_documents(
-            db,
+    try:
+        with SessionLocal() as db:
+            base_q = _query_downloaded_documents(
+                db,
+                repository_id=repository_id,
+                campaign_id=campaign_id,
+                document_ids=document_ids,
+                included_only=included_only,
+            )
+            total_corpus = base_q.count()
+            already_scanned = base_q.filter(DocumentFile.internal_ai_score_pct.isnot(None)).count()
+            existing_high = base_q.filter(DocumentFile.internal_ai_score_pct >= 50.0).count()
+            existing_mod = base_q.filter(
+                DocumentFile.internal_ai_score_pct >= 20.0,
+                DocumentFile.internal_ai_score_pct < 50.0,
+            ).count()
+            existing_low = base_q.filter(
+                DocumentFile.internal_ai_score_pct.isnot(None),
+                DocumentFile.internal_ai_score_pct < 20.0,
+            ).count()
+
+            if force_rescan:
+                target_q = base_q
+            else:
+                target_q = base_q.filter(
+                    DocumentFile.internal_ai_score_pct.is_(None),
+                    DocumentFile.feature_extraction_error.is_(None),
+                )
+
+            effective_batch = (
+                max(1, batch_size)
+                if (auto_chain and not settings.celery_task_always_eager and not force_rescan)
+                else max(total_corpus, 1)
+            )
+            doc_ids = [
+                row[0]
+                for row in target_q.with_entities(DocumentFile.id).order_by(DocumentFile.id.asc()).limit(effective_batch).all()
+            ]
+            corpus_baselines = _get_corpus_feature_baselines(db)
+
+            prev_state = get_ai_scan_job_progress(jid) or {}
+            prev_scanned = int(prev_state.get("scanned", 0)) if prev_state.get("job_id") == jid else 0
+            prev_failed = int(prev_state.get("failed", 0)) if prev_state.get("job_id") == jid else 0
+            base_processed = 0 if force_rescan else already_scanned
+
+            state: Dict[str, Any] = {
+                "job_id": jid,
+                "status": "running",
+                "started_at": prev_state.get("started_at") or started_iso,
+                "updated_at": started_iso,
+                "total": total_corpus,
+                "processed": base_processed,
+                "scanned": prev_scanned,
+                "cached": 0 if force_rescan else already_scanned,
+                "skipped_cached": 0 if force_rescan else already_scanned,
+                "failed": prev_failed,
+                "high_fp_count": 0 if force_rescan else existing_high,
+                "moderate_fp_count": 0 if force_rescan else existing_mod,
+                "low_human_count": 0 if force_rescan else existing_low,
+                "low_count": 0 if force_rescan else existing_low,
+                "current_file": "Initializing 6-model neural ensemble..." if doc_ids else "",
+                "scanner_engine": prev_state.get("scanner_engine") or "initializing",
+                "elapsed_seconds": 0.0,
+                "background_persistent": True,
+                "scope": {
+                    "repository_id": repository_id,
+                    "campaign_id": campaign_id,
+                    "included_only": included_only,
+                    "force_rescan": force_rescan,
+                },
+            }
+            _save_scan_progress(jid, state, persist_db=True)
+
+            was_cancelled = False
+            for idx, doc_id in enumerate(doc_ids, start=1):
+                if _is_scan_cancelled(jid):
+                    was_cancelled = True
+                    break
+                doc = db.get(DocumentFile, doc_id)
+                if not doc:
+                    continue
+                fname = Path(doc.local_path).name if doc.local_path else doc.original_filename
+                state["current_file"] = fname
+                refresh_stage_lock("ai", lock_owner, ttl_seconds=600)
+                _save_scan_progress(jid, state, persist_db=False)
+                try:
+                    ok, code, res = scan_document_internal_ai(
+                        db,
+                        doc,
+                        force_rescan=force_rescan,
+                        use_neural=use_neural,
+                        corpus_baselines=corpus_baselines,
+                    )
+                    if ok and res:
+                        if code == "cached":
+                            state["cached"] += 1
+                            state["skipped_cached"] = state["cached"]
+                        else:
+                            state["scanned"] += 1
+                            db.commit()
+                        state["scanner_engine"] = res.get("scanner_engine", state["scanner_engine"])
+                        band = res.get("internal_ai_band")
+                        if band == "high_fp_risk":
+                            state["high_fp_count"] += 1
+                        elif band == "moderate_fp_risk":
+                            state["moderate_fp_count"] += 1
+                        else:
+                            state["low_human_count"] += 1
+                            state["low_count"] = state["low_human_count"]
+                    else:
+                        if code in {"insufficient_text", "empty_text", "parse_error"} and not doc.feature_extraction_error:
+                            doc.feature_extraction_error = f"AI_SCAN_SKIPPED:{code.upper()}"
+                            db.commit()
+                        state["failed"] += 1
+                except Exception as exc:
+                    logger.warning("Internal AI scan failed on doc %s: %s", doc_id, exc)
+                    db.rollback()
+                    state["failed"] += 1
+
+                state["processed"] = min(total_corpus, base_processed + idx)
+                state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+                state["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+                if idx % 3 == 0 or idx == len(doc_ids):
+                    try:
+                        db.commit()
+                    except Exception:
+                        db.rollback()
+                    _save_scan_progress(jid, state, persist_db=True)
+                if idx % 5 == 0:
+                    gc.collect()
+
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+
+            remaining_pending = (
+                0
+                if force_rescan
+                else base_q.filter(
+                    DocumentFile.internal_ai_score_pct.is_(None),
+                    DocumentFile.feature_extraction_error.is_(None),
+                ).count()
+            )
+
+            snapshot_meta = None
+            if was_cancelled or remaining_pending == 0 or not auto_chain or settings.celery_task_always_eager:
+                if state["scanned"] > 0 or state["cached"] > 0:
+                    try:
+                        snapshot_meta = save_scan_snapshot_csv(
+                            db,
+                            job_id=jid,
+                            repository_id=repository_id,
+                            campaign_id=campaign_id,
+                            included_only=included_only,
+                            label="stopped_partial" if was_cancelled else "completed",
+                        )
+                    except Exception as snap_exc:
+                        logger.warning("Could not write scan CSV snapshot: %s", snap_exc)
+
+            if was_cancelled:
+                _clear_scan_cancel(jid)
+                state["status"] = "stopped"
+                state["current_file"] = ""
+                state["completed_at"] = datetime.now(timezone.utc).isoformat()
+                mark_stage_desired("ai", desired_running=False, disable_auto=True)
+            elif remaining_pending > 0 and auto_chain and not settings.celery_task_always_eager:
+                state["status"] = "running"
+                state["current_file"] = f"Continuing background AI scan ({remaining_pending} remaining)..."
+                should_chain_next = True
+            else:
+                _clear_scan_cancel(jid)
+                state["status"] = "completed"
+                state["processed"] = total_corpus
+                state["current_file"] = ""
+                state["completed_at"] = datetime.now(timezone.utc).isoformat()
+                mark_stage_desired("ai", desired_running=False)
+
+            state["saved_snapshot"] = snapshot_meta
+            state["snapshot_filename"] = snapshot_meta["filename"] if isinstance(snapshot_meta, dict) else None
+            state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _save_scan_progress(jid, state, persist_db=True)
+            final_state = dict(state)
+    finally:
+        release_stage_lock("ai", lock_owner)
+        gc.collect()
+
+    if should_chain_next:
+        from workers.tasks import dispatch_internal_ai_scan
+
+        dispatch_internal_ai_scan(
+            job_id=jid,
             repository_id=repository_id,
             campaign_id=campaign_id,
             document_ids=document_ids,
             included_only=included_only,
+            force_rescan=False,
+            use_neural=use_neural,
         )
-        doc_ids = [row[0] for row in q.with_entities(DocumentFile.id).order_by(DocumentFile.id.asc()).all()]
-        corpus_baselines = _get_corpus_feature_baselines(db)
 
-        state: Dict[str, Any] = {
-            "job_id": jid,
-            "status": "running",
-            "started_at": started_iso,
-            "updated_at": started_iso,
-            "total": len(doc_ids),
-            "processed": 0,
-            "scanned": 0,
-            "cached": 0,
-            "failed": 0,
-            "high_fp_count": 0,
-            "moderate_fp_count": 0,
-            "low_human_count": 0,
-            "current_file": "Initializing 6-model neural ensemble...",
-            "scanner_engine": "initializing",
-            "elapsed_seconds": 0.0,
-        }
-        _save_scan_progress(jid, state)
-
-        was_cancelled = False
-        for idx, doc_id in enumerate(doc_ids, start=1):
-            if _is_scan_cancelled(jid):
-                was_cancelled = True
-                break
-            doc = db.get(DocumentFile, doc_id)
-            if not doc:
-                continue
-            fname = Path(doc.local_path).name if doc.local_path else doc.original_filename
-            state["current_file"] = fname
-            _save_scan_progress(jid, state)
-            try:
-                ok, code, res = scan_document_internal_ai(
-                    db,
-                    doc,
-                    force_rescan=force_rescan,
-                    use_neural=use_neural,
-                    corpus_baselines=corpus_baselines,
-                )
-                if ok and res:
-                    if code == "cached":
-                        state["cached"] += 1
-                    else:
-                        state["scanned"] += 1
-                        # Commit every freshly scanned document immediately so Stop or restart loses zero work
-                        db.commit()
-                    state["scanner_engine"] = res.get("scanner_engine", state["scanner_engine"])
-                    band = res.get("internal_ai_band")
-                    if band == "high_fp_risk":
-                        state["high_fp_count"] += 1
-                    elif band == "moderate_fp_risk":
-                        state["moderate_fp_count"] += 1
-                    else:
-                        state["low_human_count"] += 1
-                else:
-                    state["failed"] += 1
-            except Exception as exc:
-                logger.warning("Internal AI scan failed on doc %s: %s", doc_id, exc)
-                db.rollback()
-                state["failed"] += 1
-
-            state["processed"] = idx
-            state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
-            state["updated_at"] = datetime.now(timezone.utc).isoformat()
-
-            if idx % 3 == 0 or idx == len(doc_ids):
-                try:
-                    db.commit()
-                except Exception:
-                    db.rollback()
-                _save_scan_progress(jid, state)
-
-        try:
-            db.commit()
-        except Exception:
-            db.rollback()
-
-        # Automatically save a durable 289-column Master CSV snapshot on completion or partial stop
-        snapshot_meta = None
-        if state["scanned"] > 0 or state["cached"] > 0:
-            try:
-                snapshot_meta = save_scan_snapshot_csv(
-                    db,
-                    job_id=jid,
-                    repository_id=repository_id,
-                    campaign_id=campaign_id,
-                    included_only=included_only,
-                    label="stopped_partial" if was_cancelled else "completed",
-                )
-            except Exception as snap_exc:
-                logger.warning("Could not write scan CSV snapshot: %s", snap_exc)
-
-        _clear_scan_cancel(jid)
-        state["status"] = "stopped" if was_cancelled else "completed"
-        state["current_file"] = ""
-        state["saved_snapshot"] = snapshot_meta
-        state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
-        state["completed_at"] = datetime.now(timezone.utc).isoformat()
-        state["updated_at"] = state["completed_at"]
-        _save_scan_progress(jid, state)
-        return state
+    return final_state

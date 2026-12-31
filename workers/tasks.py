@@ -9,6 +9,7 @@ from backend.app.core.config import get_settings
 from backend.app.db.session import SessionLocal
 from backend.app.models.models import HarvestingJob, Repository
 from backend.app.services.ai_scanner_service import run_bulk_internal_ai_scan
+from backend.app.services.background_pipeline_service import run_background_pipeline_watchdog
 from backend.app.services.corpus_pipeline import cleanup_abandoned_temp_files
 from backend.app.services.dataset_service import build_research_dataset
 from backend.app.services.document_feature_service import run_bulk_document_feature_extraction
@@ -22,6 +23,13 @@ logger = logging.getLogger(__name__)
 @celery_app.task(name="workers.tasks.cleanup_temp_files")
 def cleanup_temp_files_task() -> Dict[str, Any]:
     return cleanup_abandoned_temp_files(max_age_seconds=3600)
+
+
+@celery_app.task(name="workers.tasks.background_scan_watchdog")
+def background_scan_watchdog_task() -> Dict[str, Any]:
+    """Periodic 2-minute watchdog that automatically starts or resumes background
+    Feature Extraction and Internal AI Scanning until all downloaded documents finish."""
+    return run_background_pipeline_watchdog(allow_dispatch=True)
 
 
 @celery_app.task(name="workers.tasks.run_harvest_job", bind=True)

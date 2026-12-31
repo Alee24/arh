@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import gc
 import io
 import json
 import logging
@@ -197,8 +198,9 @@ THESIS_DOCUMENT_FEATURES_WITH_INTERNAL_AI_CSV_COLUMNS: List[str] = (
     THESIS_METADATA_COLUMNS + STYLOMETRIC_AI_CSV_COLUMNS + INTERNAL_AI_CSV_COLUMNS + THESIS_AI_DETECTOR_COLUMNS
 )
 
-# Progress tracking store (Redis-backed with process-local fallback for SQLite tests)
+# Progress tracking store (Redis-backed with process-local & PostgreSQL fallback)
 _LOCAL_JOB_PROGRESS: Dict[str, Dict[str, Any]] = {}
+_LOCAL_FEAT_CANCEL: set[str] = set()
 
 
 def _get_redis():
@@ -212,15 +214,76 @@ def _get_redis():
         return None
 
 
-def _save_job_progress(job_id: str, state: Dict[str, Any]) -> None:
+def _is_feature_job_cancelled(job_id: str) -> bool:
+    if "__ALL__" in _LOCAL_FEAT_CANCEL or job_id in _LOCAL_FEAT_CANCEL:
+        return True
+    r = _get_redis()
+    if r is not None:
+        try:
+            if r.get("arh:doc_feat_cancel:__ALL__") or r.get(f"arh:doc_feat_cancel:{job_id}"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _clear_feature_job_cancel(job_id: str) -> None:
+    _LOCAL_FEAT_CANCEL.discard(job_id)
+    _LOCAL_FEAT_CANCEL.discard("__ALL__")
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.delete(f"arh:doc_feat_cancel:{job_id}", "arh:doc_feat_cancel:__ALL__")
+        except Exception:
+            pass
+
+
+def request_cancel_feature_extraction(job_id: Optional[str] = None) -> Dict[str, Any]:
+    """Stop an active background feature extraction job cleanly after the current document."""
+    from backend.app.services.background_pipeline_service import mark_stage_desired
+
+    latest = get_feature_job_progress(job_id)
+    target_id = job_id or (latest.get("job_id") if latest else None)
+    _LOCAL_FEAT_CANCEL.add("__ALL__")
+    if target_id:
+        _LOCAL_FEAT_CANCEL.add(target_id)
+    r = _get_redis()
+    if r is not None:
+        try:
+            r.setex("arh:doc_feat_cancel:__ALL__", 600, "1")
+            if target_id:
+                r.setex(f"arh:doc_feat_cancel:{target_id}", 600, "1")
+        except Exception:
+            pass
+    # Also turn off desired_running & auto_feature_extraction so Beat watchdog respects Stop
+    mark_stage_desired("feature", desired_running=False, disable_auto=True)
+    if latest and latest.get("status") in {"running", "queued"}:
+        latest["status"] = "stopping"
+        latest["current_file"] = "Stopping cleanly after current document (completed features preserved)..."
+        latest["updated_at"] = datetime.now(timezone.utc).isoformat()
+        if target_id:
+            _save_job_progress(target_id, latest)
+    return {
+        "status": "stopping",
+        "job_id": target_id,
+        "processed_so_far": (latest or {}).get("processed", 0),
+        "message": "Feature extraction stop requested. Already extracted documents remain saved, and auto-background extraction has been paused until you click Start or re-enable it.",
+    }
+
+
+def _save_job_progress(job_id: str, state: Dict[str, Any], *, persist_db: bool = True) -> None:
     _LOCAL_JOB_PROGRESS[job_id] = dict(state)
     r = _get_redis()
     if r is not None:
         try:
-            r.setex(f"arh:doc_feat_job:{job_id}", 7200, json.dumps(state))
-            r.setex("arh:doc_feat_job:latest", 7200, job_id)
+            r.setex(f"arh:doc_feat_job:{job_id}", 86400, json.dumps(state))
+            r.setex("arh:doc_feat_job:latest", 86400, job_id)
         except Exception:
             pass
+    if persist_db:
+        from backend.app.services.background_pipeline_service import save_persistent_stage_state
+
+        save_persistent_stage_state("feature", state)
 
 
 def get_feature_job_progress(job_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -241,6 +304,17 @@ def get_feature_job_progress(job_id: Optional[str] = None) -> Optional[Dict[str,
     if not target_id and _LOCAL_JOB_PROGRESS:
         latest_key = list(_LOCAL_JOB_PROGRESS.keys())[-1]
         return dict(_LOCAL_JOB_PROGRESS[latest_key])
+    # Fallback to durable PostgreSQL checkpoint if Redis expired or restarted
+    try:
+        from backend.app.services.background_pipeline_service import load_pipeline_config
+
+        with SessionLocal() as db:
+            cfg = load_pipeline_config(db)
+            st = cfg.get("feature_last_state")
+            if isinstance(st, dict) and (not job_id or st.get("job_id") == job_id):
+                return dict(st)
+    except Exception:
+        pass
     return None
 
 
@@ -528,78 +602,186 @@ def run_bulk_document_feature_extraction(
     included_only: bool = False,
     force_reextract: bool = False,
     use_spacy: bool = True,
+    batch_size: int = 100,
+    auto_chain: bool = True,
 ) -> Dict[str, Any]:
-    """Batch-extract v4.0 thesis stylometric/linguistic features across all matching downloaded
-    documents with durable periodic commits and live Redis progress reporting."""
+    """Self-healing, chunked background Celery feature extraction across matching downloaded
+    documents. Processes safe batches (default 100 docs), commits durably, releases memory,
+    and automatically chains the next batch until 100% of pending documents finish."""
+    from backend.app.services.background_pipeline_service import (
+        acquire_stage_lock,
+        load_pipeline_config,
+        mark_stage_desired,
+        refresh_stage_lock,
+        release_stage_lock,
+    )
+
     jid = job_id or f"feat_{uuid.uuid4().hex[:12]}"
+    lock_owner = f"{jid}:{uuid.uuid4().hex[:6]}"
+    if not acquire_stage_lock("feature", lock_owner, ttl_seconds=600):
+        existing = get_feature_job_progress()
+        return existing or {"job_id": jid, "status": "running", "note": "Another feature extraction worker is already active."}
+
+    _clear_feature_job_cancel(jid)
     t0 = time.monotonic()
     started_iso = datetime.now(timezone.utc).isoformat()
+    settings = get_settings()
+    should_chain_next = False
+    should_trigger_ai = False
+    final_state: Dict[str, Any] = {}
 
-    with SessionLocal() as db:
-        q = _query_downloaded_documents(
-            db,
+    try:
+        with SessionLocal() as db:
+            base_q = _query_downloaded_documents(
+                db,
+                repository_id=repository_id,
+                campaign_id=campaign_id,
+                document_ids=document_ids,
+                included_only=included_only,
+            )
+            total_corpus = base_q.count()
+            already_done = base_q.filter(DocumentFile.feature_schema_version == FEATURE_SCHEMA_VERSION).count()
+
+            if force_reextract:
+                target_q = base_q
+            else:
+                target_q = base_q.filter(
+                    or_(
+                        DocumentFile.feature_schema_version.is_(None),
+                        DocumentFile.feature_schema_version != FEATURE_SCHEMA_VERSION,
+                    ),
+                    DocumentFile.feature_extraction_error.is_(None),
+                )
+
+            effective_batch = max(1, batch_size) if (auto_chain and not settings.celery_task_always_eager and not force_reextract) else max(total_corpus, 1)
+            doc_ids = [
+                row[0]
+                for row in target_q.with_entities(DocumentFile.id).order_by(DocumentFile.id.asc()).limit(effective_batch).all()
+            ]
+
+            prev_state = get_feature_job_progress(jid) or {}
+            prev_extracted = int(prev_state.get("extracted", 0)) if prev_state.get("job_id") == jid else 0
+            prev_failed = int(prev_state.get("failed", 0)) if prev_state.get("job_id") == jid else 0
+            base_processed = 0 if force_reextract else already_done
+
+            state: Dict[str, Any] = {
+                "job_id": jid,
+                "status": "running",
+                "total": total_corpus,
+                "processed": base_processed,
+                "extracted": prev_extracted,
+                "skipped_cached": 0 if force_reextract else already_done,
+                "failed": prev_failed,
+                "current_file": "Initializing spaCy & View A background worker..." if doc_ids else "",
+                "started_at": prev_state.get("started_at") or started_iso,
+                "updated_at": started_iso,
+                "completed_at": None,
+                "elapsed_seconds": 0.0,
+                "background_persistent": True,
+                "scope": {
+                    "repository_id": repository_id,
+                    "campaign_id": campaign_id,
+                    "included_only": included_only,
+                    "force_reextract": force_reextract,
+                },
+            }
+            _save_job_progress(jid, state, persist_db=True)
+
+            was_cancelled = False
+            for idx, did in enumerate(doc_ids, start=1):
+                if _is_feature_job_cancelled(jid):
+                    was_cancelled = True
+                    break
+                doc = db.get(DocumentFile, did)
+                if not doc:
+                    continue
+                state["current_file"] = doc.original_filename or f"DOC_{did:06d}"
+                refresh_stage_lock("feature", lock_owner, ttl_seconds=600)
+                ok, code = extract_features_for_document(
+                    db,
+                    doc,
+                    force_reextract=force_reextract,
+                    use_spacy=use_spacy,
+                )
+                if ok and code == "cached":
+                    state["skipped_cached"] += 1
+                elif ok:
+                    state["extracted"] += 1
+                else:
+                    state["failed"] += 1
+
+                state["processed"] = min(total_corpus, base_processed + idx)
+                state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+                state["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+                if idx % 5 == 0 or idx == len(doc_ids):
+                    db.commit()
+                    _save_job_progress(jid, state, persist_db=(idx % 20 == 0 or idx == len(doc_ids)))
+                    gc.collect()
+
+            db.commit()
+
+            # Check how many pending documents still remain in scope
+            remaining_pending = (
+                0
+                if force_reextract
+                else base_q.filter(
+                    or_(
+                        DocumentFile.feature_schema_version.is_(None),
+                        DocumentFile.feature_schema_version != FEATURE_SCHEMA_VERSION,
+                    ),
+                    DocumentFile.feature_extraction_error.is_(None),
+                ).count()
+            )
+
+            cfg = load_pipeline_config(db)
+            if was_cancelled:
+                state["status"] = "stopped"
+                state["current_file"] = ""
+                state["completed_at"] = datetime.now(timezone.utc).isoformat()
+                mark_stage_desired("feature", desired_running=False, disable_auto=True)
+            elif remaining_pending > 0 and auto_chain and not settings.celery_task_always_eager:
+                state["status"] = "running"
+                state["current_file"] = f"Continuing background extraction ({remaining_pending} remaining)..."
+                should_chain_next = True
+            else:
+                state["status"] = "completed"
+                state["processed"] = total_corpus
+                state["current_file"] = ""
+                state["completed_at"] = datetime.now(timezone.utc).isoformat()
+                mark_stage_desired("feature", desired_running=False)
+                if cfg.get("chain_ai_after_features", True) and cfg.get("auto_ai_scan", True):
+                    should_trigger_ai = True
+
+            state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
+            state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            _save_job_progress(jid, state, persist_db=True)
+            final_state = dict(state)
+    finally:
+        release_stage_lock("feature", lock_owner)
+        gc.collect()
+
+    if should_chain_next:
+        from workers.tasks import dispatch_document_feature_extraction
+
+        dispatch_document_feature_extraction(
+            job_id=jid,
             repository_id=repository_id,
             campaign_id=campaign_id,
             document_ids=document_ids,
             included_only=included_only,
+            force_reextract=False,
+            use_spacy=use_spacy,
         )
-        doc_ids = [row[0] for row in q.with_entities(DocumentFile.id).order_by(DocumentFile.id.asc()).all()]
+    elif should_trigger_ai and not settings.celery_task_always_eager:
+        from backend.app.services.background_pipeline_service import run_background_pipeline_watchdog
 
-        state: Dict[str, Any] = {
-            "job_id": jid,
-            "status": "running",
-            "total": len(doc_ids),
-            "processed": 0,
-            "extracted": 0,
-            "skipped_cached": 0,
-            "failed": 0,
-            "current_file": "",
-            "started_at": started_iso,
-            "updated_at": started_iso,
-            "completed_at": None,
-            "elapsed_seconds": 0.0,
-            "scope": {
-                "repository_id": repository_id,
-                "campaign_id": campaign_id,
-                "included_only": included_only,
-                "force_reextract": force_reextract,
-            },
-        }
-        _save_job_progress(jid, state)
+        try:
+            run_background_pipeline_watchdog(allow_dispatch=True)
+        except Exception:
+            pass
 
-        for idx, did in enumerate(doc_ids, start=1):
-            doc = db.get(DocumentFile, did)
-            if not doc:
-                continue
-            state["current_file"] = doc.original_filename or f"DOC_{did:06d}"
-            ok, code = extract_features_for_document(
-                db,
-                doc,
-                force_reextract=force_reextract,
-                use_spacy=use_spacy,
-            )
-            if ok and code == "cached":
-                state["skipped_cached"] += 1
-            elif ok:
-                state["extracted"] += 1
-            else:
-                state["failed"] += 1
-
-            state["processed"] = idx
-            state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
-            state["updated_at"] = datetime.now(timezone.utc).isoformat()
-
-            if idx % 10 == 0 or idx == len(doc_ids):
-                db.commit()
-                _save_job_progress(jid, state)
-
-        state["status"] = "completed"
-        state["current_file"] = ""
-        state["elapsed_seconds"] = round(time.monotonic() - t0, 2)
-        state["completed_at"] = datetime.now(timezone.utc).isoformat()
-        state["updated_at"] = state["completed_at"]
-        _save_job_progress(jid, state)
-        return state
+    return final_state
 
 
 def _compute_detector_summary(det_scores: Optional[Dict[str, Any]], threshold_pct: float = 20.0) -> Dict[str, Any]:

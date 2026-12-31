@@ -8,6 +8,7 @@ export const AuthPage: React.FC<{ onAuthenticated: (user: User) => void }> = ({ 
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -25,7 +26,7 @@ export const AuthPage: React.FC<{ onAuthenticated: (user: User) => void }> = ({ 
       const endpoint = needsSetup ? '/api/auth/setup' : '/api/auth/login';
       const payload = needsSetup
         ? { email, full_name: fullName, password }
-        : { email, password };
+        : { email, password, remember_me: rememberMe };
       const res = await apiRequest<{ access_token: string; user: User }>(endpoint, {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -113,6 +114,18 @@ export const AuthPage: React.FC<{ onAuthenticated: (user: User) => void }> = ({ 
               className="input-field"
             />
           </div>
+
+          {!needsSetup && (
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={rememberMe}
+                onChange={(e) => setRememberMe(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+              />
+              Keep me signed in on this browser (90-day persistent session)
+            </label>
+          )}
 
           <button type="submit" disabled={submitting || needsSetup === null} className="btn-primary w-full py-2.5">
             {submitting
